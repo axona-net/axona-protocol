@@ -1713,7 +1713,7 @@ export const wireHandlersMethods = {
       this._log('info', 'tombstone-advanced', { msgId: String(target).slice(0, 12), killAuthorTs: proof.ts });
       this._fanout(role, { del: true, msgId: target, killTs: existing.killTs, signer: existing.signer, publishTs: existing.killTs, seq: existing.seq, kill: proof, ...(existing.claims?.size ? { claims: [...existing.claims.values()] } : {}) }, null);
       if (role.isRoot && this._rootReplicas) { const bridge = (typeof this.dht.bridgeId === 'function') ? this.dht.bridgeId() : null; this._replicateRole(topicBig, role, bridge, this._now(), null, -1, EAGER).catch(() => {}); }
-      this._confirmPending(topicBig, target);          // Orion RAK-APP(c): the advanced kill confirms and reaches the app
+      this._confirmPendingKill(topicBig, target);      // Orion RAK-APP(c): the advanced kill confirms and reaches the app (the KILL's entry only: Aster 2e611e33)
       this._deliverKillToApp(topicBig, target, existing.killTs, existing.seq);
       return;
     }
@@ -1771,13 +1771,13 @@ export const wireHandlersMethods = {
               });
               return;                 // leave pending → the killer keeps retrying
             }
-            this._confirmPending(topicBig, target);
+            this._confirmPendingKill(topicBig, target);
           });
         this._deliverKillToApp(topicBig, target, killTs, seq);
         return;
       }
     }
-    this._confirmPending(topicBig, target);            // our own kill landed → stop retrying it
+    this._confirmPendingKill(topicBig, target);        // our own kill landed → stop retrying it. The pending PUBLISH is cancelled above, and only by a deletion that covers its envelope.
     this._deliverKillToApp(topicBig, target, killTs, seq);
   },
 

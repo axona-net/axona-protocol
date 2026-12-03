@@ -1389,6 +1389,13 @@ export const repairPlaneMethods = {
   // the same body published to another. Every caller names the topic it saw.
   // A caller without a topic (none today) falls back to the old msgId-wide
   // confirm rather than leaving entries to run out their tries.
+  /** An applied KILL confirms the kill's own pending entry and nothing else
+   *  (Aster 2e611e33): _applyKill is reached by deletions nobody authorized for
+   *  the pending envelope, and `_confirmPending` would delete that publish too. */
+  _confirmPendingKill(topicBig, msgId) {
+    if (!msgId || topicBig === null || topicBig === undefined) return;
+    this._pendingKill?.delete(pendingKey(topicBig, msgId));
+  },
   _confirmPending(topicBig, msgId) {
     if (!msgId) return;
     if (topicBig !== null && topicBig !== undefined) {

@@ -240,6 +240,35 @@ console.log('fence_kill_cancels_pending_pub: a killed body is never sent again b
   { const X = await mk();
     X.am._applyKill(X.role, topicId, { msgId: e.msgId, killTs: X.now(), signer: good.signerPubkey, kill: good, del: true });
     check('D11 applying the author\'s current kill cancels it', !X.am._pendingPub.has(key)); }
+  // E (Aster 2e611e33, 11-30): the three _confirmPending calls at the END of
+  // _applyKill. D8–D10 read the map in the same turn; the root's confirm runs
+  // after the eager replicate settles, a turn later. Read it AFTER that.
+  const settleE = async () => { for (let k = 0; k < 8; k++) await new Promise((r) => setImmediate(r)); };
+  { const X = await mk();
+    X.am._applyKill(X.role, topicId, { msgId: e.msgId, killTs: X.now(), signer: forged.signerPubkey, del: true }); await settleE();
+    check('E1 a proof-less deletion applied at a root: the pending publish is still there after the replicate settles', X.am._pendingPub.has(key)); }
+  { const X = await mk();
+    X.am._applyKill(X.role, topicId, { msgId: e.msgId, killTs: X.now(), signer: forged.signerPubkey, kill: forged, del: true }); await settleE();
+    check('E2 ANOTHER signer\'s kill applied at a root: still there after the replicate settles', X.am._pendingPub.has(key)); }
+  { const X = await mk();
+    X.am._applyKill(X.role, topicId, { msgId: e.msgId, killTs: X.now(), signer: stale.signerPubkey, kill: stale, del: true }); await settleE();
+    check('E3 the author\'s OLDER kill applied at a root: still there after the replicate settles', X.am._pendingPub.has(key)); }
+  { const X = await mk(); X.role.isRoot = false;                       // the synchronous tail (no replicate)
+    X.am._applyKill(X.role, topicId, { msgId: e.msgId, killTs: X.now(), signer: forged.signerPubkey, kill: forged, del: true });
+    check('E4 the same at a NON-root role (the synchronous tail): still there', X.am._pendingPub.has(key)); }
+  { const X = await mk();                                              // the advance path: a standing tombstone by bob, bob's newer kill arrives
+    const forged2 = await K({ seq: 7, ts: t0 + 20, identity: bob });
+    X.am._killProofs = true;
+    tomb(X, { kill: forged, signer: forged.signerPubkey.toLowerCase() });
+    X.am._applyKill(X.role, topicId, { msgId: e.msgId, killTs: X.now() + 1, signer: forged2.signerPubkey, kill: forged2, del: true }); await settleE();
+    check('E5 a foreign signer\'s NEWER kill advancing its own tombstone leaves the pending publish', X.am._pendingPub.has(key) && X.role.tombstones.get(e.msgId)?.kill === forged2, String(X.role.tombstones.get(e.msgId)?.kill === forged2)); }
+  { const X = await mk();
+    X.am._pendingKill = new Map([[key, { topicBig: topicId, msgId: e.msgId, kill: forged, at: X.now(), tries: 0, via: null }]]);
+    X.am._applyKill(X.role, topicId, { msgId: e.msgId, killTs: X.now(), signer: forged.signerPubkey, kill: forged, del: true }); await settleE();
+    check('E6 the applied kill still confirms its OWN pending entry (the kill stops retrying), and only that', !X.am._pendingKill.has(key) && X.am._pendingPub.has(key)); }
+  { const X = await mk();
+    X.am._applyKill(X.role, topicId, { msgId: e.msgId, killTs: X.now(), signer: good.signerPubkey, kill: good, del: true }); await settleE();
+    check('E7 the author\'s current kill still cancels the pending publish', !X.am._pendingPub.has(key)); }
   check('D12 the judge alone: no kills, a malformed body, a kill for another topic', (() => {
     const X = new AxonaManager({ dht: sealTestDht({ getSelfId: () => 1n, onRoutedMessage: () => {}, verdictsSupported: false, routeMessage: () => {}, findKClosest: async () => [] }), now: () => t0 });
     const j = JSON.stringify(e);
