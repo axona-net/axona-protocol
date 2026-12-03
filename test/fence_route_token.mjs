@@ -391,6 +391,29 @@ const X = 0xabc1n, Y = 0xabc2n;
     check('J15c the terminal death clears the parent', pDied.length === 1 && parent.routeOf(X) === null);
   }
 
+  // ── K. the SWITCH POLICY (4.162.0; Orion DRB-4, Aster 5ef7590c) ──────
+  {
+    const { comp, door, mesh, bound, died } = mk();
+    const asked = []; let allow = false;
+    comp.setSwitchPolicy((n, sub, tok) => { asked.push({ n, sub: sub.name, tok }); return allow; });
+    door.bind(X, 'c7');
+    check('K1 the switch policy is not asked for a new route', asked.length === 0 && comp.routeOf(X)?.sub === door);
+    const rs = mesh.bind(X, 'm-1');
+    check('K2 a refused switch is asked once, with the mesh sub and its token, and the sub sees the bind rejected', asked.length === 1 && asked[0].sub === 'mesh' && asked[0].tok === 'm-1' && rs[0] === false);
+    check('K3 the socket stays the admitted route: not superseded, routing unchanged, no switch counted', comp.routeOf(X)?.sub === door && comp.routeOf(X)?.token === 'c7' && door.superseded.length === 0 && comp._routeFor(X) === door && comp.routeStats.switched === 0 && comp.routeStats.switchRefused === 1);
+    check('K4 no kernel handler fired for the refused bind', bound.length === 1);
+    mesh.die(X, 'closeConnection');
+    check('K5 the refused channel\'s death does not kill the identity: nothing forwarded, the socket route stands', died.length === 0 && comp.routeOf(X)?.sub === door && comp._routeFor(X) === door);
+    allow = true;
+    mesh.bind(X, 'm-2');
+    check('K6 a later bind the policy passes switches as usual', comp.routeOf(X)?.sub === mesh && comp.routeOf(X)?.token === 'm-2' && door.superseded.length === 1 && comp.routeStats.switched === 1);
+    const c2 = mk(); c2.comp.setSwitchPolicy(() => { throw new Error('boom'); });
+    c2.door.bind(X, 'c1'); c2.mesh.bind(X, 'm-1');
+    check('K7 a policy that throws refuses (fail closed): the socket route stands', c2.comp.routeOf(X)?.sub === c2.door && c2.comp.routeStats.switchRefused === 1);
+    c2.comp.setSwitchPolicy(null); c2.mesh.bind(X, 'm-1');
+    check('K8 cleared, the same bind switches; a non-function is refused at install', c2.comp.routeOf(X)?.sub === c2.mesh && (() => { try { c2.comp.setSwitchPolicy(3); return false; } catch { return true; } })());
+  }
+
   console.log(`\nfence_route_token: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -249,6 +249,21 @@ export class CompositeTransport extends Transport {
     const oldBoot = rec.admitted.sub.isBootstrap === true;
     const newBoot = t.isBootstrap === true;
     if (oldBoot && !newBoot) {                              // (b) socket → mesh: the switch
+      // 4.162.0 SWITCH POLICY (Orion DRB-4, Aster 5ef7590c): asked BEFORE the
+      // socket route is superseded. A refusal changes nothing: the socket
+      // stays the admitted route, the refused sub is neither admitted nor
+      // superseded (so its later death cannot kill the identity), and the
+      // policy owner closes the channel it refused. A throw refuses.
+      if (this._switchPolicy) {
+        let ok = true;
+        try { ok = this._switchPolicy(nodeId, t, tok) !== false; }
+        catch (err) { ok = false; this._log('switch-policy-threw', { err: err?.message }); }
+        if (!ok) {
+          this.routeStats.switchRefused = (this.routeStats.switchRefused ?? 0) + 1;
+          this._log('switch-refused-by-policy', { nodeId: String(nodeId), to: t.constructor?.name, token: tok });
+          return 'ignore';
+        }
+      }
       this._supersede(rec, nodeId, rec.admitted.sub, rec.admitted.token, 'switch');
       rec.admitted = { sub: t, token: tok };
       this.routeStats.switched++;
@@ -277,6 +292,20 @@ export class CompositeTransport extends Transport {
   setBindPolicy(fn) {
     if (fn !== null && typeof fn !== 'function') throw new TypeError('setBindPolicy: fn must be a function or null');
     this._bindPolicy = fn;
+  }
+
+  /**
+   * 4.162.0: a SWITCH POLICY, consulted when an identity admitted on a
+   * bootstrap sub binds on a non-bootstrap one (verdict (b), socket → mesh),
+   * before the socket route is superseded. `fn(nodeIdBig, sub, token) →
+   * boolean`; false leaves the admitted route where it is. The bind policy is
+   * NOT asked for a switch (the identity is already admitted), so a rule that
+   * must hold for both, such as a bridge's retired-identity cooldown, is
+   * installed in both. Null clears it.
+   */
+  setSwitchPolicy(fn) {
+    if (fn !== null && typeof fn !== 'function') throw new TypeError('setSwitchPolicy: fn must be a function or null');
+    this._switchPolicy = fn;
   }
 
   /**
