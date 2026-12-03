@@ -112,6 +112,17 @@ export class AttemptGuard {
     if (s.attempts === 0 && !s.expired && !s.inflight) this._state.delete(key);
     return true;
   }
+  /** 4.161.0 (Connection-Headroom v0.6 item 2a): the far end asked us not to
+   *  dial `id` again for `ms` (an sdp-reject's retryAfterMs). A passive
+   *  not-before time: no attempt counted, no timer; allow() refuses until it
+   *  passes. Returns the not-before time. */
+  notBefore(id, ms, t = Date.now()) {
+    const key = identitySuffix(id);
+    if (key === null || !Number.isFinite(ms) || ms <= 0) return 0;
+    const s = this._s(key);
+    s.nextAt = Math.max(s.nextAt, t + ms);
+    return s.nextAt;
+  }
   noPathOf(id) { return this._state.get(identitySuffix(id))?.noPath ?? 0; }
   pathUntilOf(id) { return this._state.get(identitySuffix(id))?.pathUntil ?? 0; }
 

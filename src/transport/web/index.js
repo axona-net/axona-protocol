@@ -376,6 +376,10 @@ export function webTransport({
       for (const h of socketEvents.open) try { h(); } catch (e) { log('open-handler-threw', { err: e.message }); }
     });
     socket.addEventListener('close', (ev) => {
+      // 4.161.0 (Connection-Headroom v0.6, Aster 30837d12 point 3): a door
+      // retry lives only while THIS bootstrap socket does. Its close (a
+      // release, a reconnect, a new door epoch) cancels every pending retry.
+      try { mesh.cancelBootRetries?.(); } catch { /* mesh not yet built */ }
       socketOpen = false;
       stopBridgePingLoop();
       const code = ev && typeof ev.code === 'number' ? ev.code : null;

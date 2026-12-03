@@ -876,7 +876,11 @@ export class AxonaPeer extends DHT {
             try { rej = transport.lastRejectFor?.(peerBig) ?? null; } catch { rej = null; }
             this._poolStats.rejectsDeferred++;
             try { this._attemptGuard?.release?.(peerBig); } catch { /* bookkeeping only */ }
-            this._emitLog?.('info', 'negotiation-rejected-deferred', { peer: toHex(peerBig), reason: rej?.reason ?? null });
+            // 4.161.0: the far end's retryAfterMs becomes a passive not-before
+            // time in the dial guard. With the guard disabled it is ignored:
+            // no other owner records it and no timer is started.
+            if (Number.isFinite(rej?.retryAfterMs)) { try { this._attemptGuard?.notBefore?.(peerBig, rej.retryAfterMs); } catch { /* bookkeeping only */ } }
+            this._emitLog?.('info', 'negotiation-rejected-deferred', { peer: toHex(peerBig), reason: rej?.reason ?? null, retryAfterMs: rej?.retryAfterMs ?? null });
             return;
           }
           let ended = true;
