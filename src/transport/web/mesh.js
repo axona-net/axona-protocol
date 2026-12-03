@@ -174,7 +174,9 @@ export function hasRemoteDescription(pc) {
   return !!(rd && rd.type);
 }
 
-const NEGOTIATION_FAILED_REASONS = new Set(['negotiation-timeout', 'pc-closed', 'peer-left', 'disconnect', 'rejected', 'retry-refused']);
+// 'not-sent' (4.162.0): the transport had NO path for the offer (no mesh route
+// taken, no door sink, no bridge socket). Nothing reached the far node.
+const NEGOTIATION_FAILED_REASONS = new Set(['negotiation-timeout', 'pc-closed', 'peer-left', 'disconnect', 'rejected', 'retry-refused', 'not-sent']);
 // G2 (two-pool packet, axona-docs ca52384): replacements of an UNBOUND
 // negotiation on one key are bounded. Past this many within the key's
 // negotiation window the key SHEDS further attempts (refused on the wire
@@ -1524,7 +1526,16 @@ export class MeshManager {
       // A continuation validates its captured attempt before any effect: the
       // state it started under must still be the key's current one.
       if (this._peers.get(peerId) !== state) { this._log('offer-continuation-stale', { peerId, attempt: state.attempt }); return; }
-      this._sendSignal(peerId, { kind: 'sdp-offer', sdp: offer.sdp, attempt: state.attempt });
+      const sent = this._sendSignal(peerId, { kind: 'sdp-offer', sdp: offer.sdp, attempt: state.attempt });
+      if (sent === false) {
+        // 4.162.0: the offer never left this node. End the attempt NOW with
+        // its own reason, so nobody waits out a deadline and no failure is
+        // charged to the far node (it was never asked).
+        this._notSent = (this._notSent ?? 0) + 1;
+        this._log('offer-not-sent', { peerId, inc: state.inc, attempt: state.attempt ?? null });
+        this._retire(peerId, 'not-sent');
+        return;
+      }
       // Signal trace (4.120.0): the dialer's join key — this PC's incarnation
       // (which every later pc-state/teardown carries) bound to the wire attempt
       // id (which the answering side's offer-recv carries). No SDP is logged.

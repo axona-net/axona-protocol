@@ -82,6 +82,11 @@ async function main() {
     const R = await makePeer(net, domain, 6, 6, {});                     // relay stand-in, bound to A
     await R.transport.openConnection(A.hex); await wait(15);
     const C = await makePeer(net, domain, 7, 7, { presence: { announceOnStart: false } });
+    // 4.162.0: every armed peer now refills an exhausted identity once per
+    // window (fence_bridge_island D, fence_no_path_defer G). This smoke is
+    // about the PRESENCE valve, so it holds the window refill off here to see
+    // the valve alone.
+    A.peer._attemptGuard.expiryRefill = false;
     let bindable = false, probes = 0; const times = [];
     C.transport._acceptConnection = () => { probes++; times.push(Date.now()); return bindable; };
 

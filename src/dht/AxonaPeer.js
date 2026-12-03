@@ -532,7 +532,10 @@ export class AxonaPeer extends DHT {
     this._domain = domain ?? engine;
     // P3 (MPSH-1): with the flag on, the guard's exhaustion ends at its refill
     // window (the mark table's R_refill rule), not at process death.
-    if (this._attemptGuard && this._domain?.NO_PATH_DEFER === true) this._attemptGuard.expiryRefill = true;
+    // 4.162.0: ALWAYS. It was tied to NO_PATH_DEFER, which the bridges do not
+    // carry: an exhausted identity was never dialed again for the life of the
+    // process, and a cache of them stopped both production bridges' fills.
+    if (this._attemptGuard) this._attemptGuard.expiryRefill = true;
     this._node   = node;
     this._axonaManager = axonaManager;
     // The NODE identity — the connection/transport keypair (its pubkey forms the
@@ -854,6 +857,20 @@ export class AxonaPeer extends DHT {
           // G5: a CAPACITY REJECT from the far end is a deferral, not a
           // failure of the identity: the token is RELEASED (no attempt
           // counted, no mark advanced) and the candidate stays eligible.
+          // 4.162.0: 'not-sent' — the transport had no path for the offer, so
+          // nothing reached the far node. Like a capacity reject it is NOT a
+          // failure of the identity: the token is released and no attempt is
+          // counted. The guard's PATH backoff (30 s doubling to 10 min, reset
+          // by a delivered offer or a bind) spaces the retries, so a node with
+          // no signalling path neither exhausts its candidates nor hammers.
+          if (reason === 'not-sent' && !open) {
+            this._poolStats.notSentDeferred = (this._poolStats.notSentDeferred ?? 0) + 1;
+            try { this._attemptGuard?.release?.(peerBig); } catch { /* bookkeeping only */ }
+            let coolMs = 0;
+            try { coolMs = this._attemptGuard?.deferPath?.(peerBig) ?? 0; } catch { coolMs = 0; }
+            this._emitLog?.('info', 'negotiation-not-sent-deferred', { peer: toHex(peerBig), coolMs });
+            return;
+          }
           if (reason === 'rejected' && !open) {
             let rej = null;
             try { rej = transport.lastRejectFor?.(peerBig) ?? null; } catch { rej = null; }
@@ -2088,7 +2105,21 @@ export class AxonaPeer extends DHT {
       for (const [k, r] of this._fillCache) if (r.src === 'pex') { n++; if (!oldest || r.at < oldest.r.at) oldest = { k, r }; }
       if (n >= pexCap && oldest) { this._fillCache.delete(oldest.k); this._pexStats.evicted++; }
     }
-    if (this._fillCache.size >= this._maintainCfg.kCache) { this._fillStats.nominateRefusedFull++; return false; }
+    if (this._fillCache.size >= this._maintainCfg.kCache) {
+      // 4.162.0: a full cache makes room by dropping the OLDEST candidate that
+      // has EXHAUSTED its attempts. Before, exhausted candidates were kept for
+      // ever and a cache of them refused every new nominee (west: 14026
+      // refusals, 3 of 50 admitted). A candidate still on its schedule is
+      // never evicted; with none exhausted the refusal stands.
+      let victim = null;
+      const g = this._attemptGuard;
+      if (g && typeof g.expiredOf === 'function') {
+        for (const [k, r] of this._fillCache) if (g.expiredOf(k) && !g.inflightOf?.(k) && (!victim || r.at < victim.r.at)) victim = { k, r };
+      }
+      if (!victim) { this._fillStats.nominateRefusedFull++; return false; }
+      this._fillCache.delete(victim.k);
+      this._fillStats.evictedExhausted = (this._fillStats.evictedExhausted ?? 0) + 1;
+    }
     this._fillCache.set(id, { src, at: Date.now() });
     this._fillStats.nominated++;
     return true;

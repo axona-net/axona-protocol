@@ -599,7 +599,10 @@ export function webTransport({
         signalStats.dropMsgs++;
         log('signal-drop-no-bridge', { to: toPeerId });
         trace('dropped');
-        return;
+        // 4.162.0: say so. The mesh ends an OFFER that never left as
+        // 'not-sent' at once; before, it waited 30 s and the kernel counted a
+        // negotiation timeout against a node that was never asked.
+        return false;
       }
       try {
         sendToBridge({ type: 'signal', to: toPeerId, payload });

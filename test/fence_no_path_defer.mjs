@@ -128,7 +128,10 @@ const stopAll = async (...xs) => { for (const x of xs) { try { await x.peer.stop
     const net = new SimNetwork();
     const on = await makePeer(net, new AxonaDomain({ NO_PATH_DEFER: true }), 0, 1);
     const off = await makePeer(net, new AxonaDomain({ NO_PATH_DEFER: false }), 0, 2);
-    check('D the guard\'s expiryRefill follows the flag (on → true, off → false)', on.peer._attemptGuard.expiryRefill === true && off.peer._attemptGuard.expiryRefill === false);
+    // 4.162.0: the refill no longer follows the flag. It is on for every armed
+    // peer (the bridges do not carry NO_PATH_DEFER and their fills stopped for
+    // good on exhausted candidates; fence_bridge_island D).
+    check('D the guard\'s expiryRefill is on with the flag on AND off (4.162.0)', on.peer._attemptGuard.expiryRefill === true && off.peer._attemptGuard.expiryRefill === true);
     await stopAll(on, off);
   }
 
