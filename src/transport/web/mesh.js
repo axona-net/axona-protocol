@@ -212,6 +212,20 @@ import { bigintReplacer, bigintReviver } from '../wire.js';
 // Bounded mesh degree (4.95.0) — the pure choice of which channel to release.
 import { selectMeshRetire } from './mesh_degree.js';
 import { ChannelLedger } from './channel_ledger.js';
+
+// 4.161.0 door reserve. A node id on the mesh's signalling plane is 66
+// lowercase hex; a bootstrap handle (c-self-<epoch>) is not.
+const HEX_NODE_ID = /^[0-9a-f]{66}$/;
+// retryAfterMs is clamped by every receiver so no responder can make it
+// hammer or wait for ever (v0.6 item 2a).
+const RETRY_AFTER_MIN_MS = 1000;
+const RETRY_AFTER_MAX_MS = 30_000;
+const BOOT_RETRY_MAX = 15;
+function clampRetryAfter(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(RETRY_AFTER_MAX_MS, Math.max(RETRY_AFTER_MIN_MS, Math.round(n)));
+}
 import { RttEstimator } from '../rtt.js';
 
 // ── ICE configuration ───────────────────────────────────────────────
@@ -374,6 +388,16 @@ export class MeshManager {
     this._degreePolicy  = null;   // { isProvisional(peerId), maxProvisional, bindDeadlineMs } or null
     this._makeRoomRetired = 0;
     this._provisionalRefused = 0;
+    // 4.161.0 DOOR RESERVE (Connection-Headroom v0.6, Orion a20b9e5b, Aster
+    // 45f3ba3d). Null until a bridge installs it (setReservePolicy); every
+    // other node is unaffected. See setReservePolicy and _retireOne.
+    this._reserve = null;
+    /** inc → { peerId, caller, at }: channels retired for capacity whose close the ledger has not yet confirmed GONE. */
+    this._pendingRetire = new Map();
+    this._restoreTimer = null;
+    this._reserveStats = { retiredToTarget: 0, retiredByDegree: 0, headroomShort: 0, lastShort: null, restoreStarts: 0 };
+    /** key → { attempt, tries, timer, gen }: the ONE door-retry timer per bootstrap key (v0.6 item 2a, Aster 30837d12 point 3). */
+    this._bootRetry = new Map();
     this._bindTimeouts  = 0;
     /** @type {Map<string, PeerState>} */
     this._peers = new Map();
@@ -761,6 +785,10 @@ export class MeshManager {
 
   /** Disconnect from everyone and stop all timers. */
   dispose() {
+    if (this._restoreTimer) { clearInterval(this._restoreTimer); this._restoreTimer = null; }
+    for (const r of this._bootRetry.values()) if (r.timer) clearTimeout(r.timer);
+    this._bootRetry.clear();
+    this._pendingRetire.clear();
     for (const id of [...this._peers.keys()]) {
       this._retire(id, 'dispose', { immediateClose: true });
     }
@@ -890,6 +918,13 @@ export class MeshManager {
     // time-based cache: a stale duty set is the failure this protection exists
     // to prevent, and a pass boundary is the only honest place to refresh.
     const passId = ++this._degreePass;
+    // 4.161.0: with a door reserve installed, the degree path retires ONLY
+    // through the common step (v0.6 item 3a), which applies the trial and the
+    // path rule and records the close as pending. Its need is the cap test
+    // above, unchanged: `_retire` deletes the `_peers` entry at once, so the
+    // open count already excludes closes the ledger still charges (Aster
+    // 45f3ba3d). Without a reserve this pass is exactly as before.
+    if (this._reserve) { this._retireOne('degree', { passId, open: open.length }); return; }
     const pick = selectMeshRetire(open.map((st) => ({
       id:          st.peerId,
       region:      this._degreeRegionOf(st.peerId),
@@ -917,6 +952,221 @@ export class MeshManager {
         if (now - t > this._degreeCooldown) this._retiredRecently.delete(k);
       }
     }
+  }
+
+  // ── 4.161.0 DOOR RESERVE (Connection-Headroom v0.6) ─────────────────
+
+  /**
+   * Install the door-reserve policy. A BRIDGE calls this; nothing else does.
+   *   isDoorKey(key)          true for a key this bridge's door minted (its own epoch)
+   *   retryAfterMs(why, door) the hint for an sdp-reject, or null
+   *   minPaths                other usable peers a door client must report (3)
+   *   freshMs                 how old a paths report may be (default 2×ping + 2×tick)
+   * null removes it. The ledger's profile carries the target (iTarget).
+   */
+  setReservePolicy(policy) {
+    if (!policy) { this._reserve = null; if (this._restoreTimer) { clearInterval(this._restoreTimer); this._restoreTimer = null; } return; }
+    const minPaths = Number.isInteger(policy.minPaths) && policy.minPaths >= 1 ? policy.minPaths : 3;
+    const dfltFresh = 2 * this._hb.pingIntervalMs + 2 * this._hb.tickMs;
+    const freshMs = Number.isFinite(policy.freshMs) && policy.freshMs > 0 ? policy.freshMs : dfltFresh;
+    this._reserve = Object.freeze({
+      isDoorKey: typeof policy.isDoorKey === 'function' ? policy.isDoorKey : () => false,
+      retryAfterMs: typeof policy.retryAfterMs === 'function' ? policy.retryAfterMs : () => null,
+      minPaths, freshMs,
+    });
+    this._kickRestore();
+  }
+
+  _isDoorKey(key) { try { return !!this._reserve?.isDoorKey(key); } catch { return false; } }
+  _retryAfterFor(why, door) {
+    if (!this._reserve) return null;
+    try { const v = this._reserve.retryAfterMs(why, door); return Number.isFinite(v) && v > 0 ? v : null; } catch { return null; }
+  }
+
+  /**
+   * paths (v0.6 item 3a): DISTINCT peers other than `state`'s own, each with
+   * an OPEN channel, an identity bound on it, a frame received inside the
+   * heartbeat stale bound, and a node id outside the 0xFF (bridge) region.
+   * Counted here because the transport's boundPeers() returns binding keys
+   * only (Aster 30837d12). A hint for the far end's retirement choice; it is
+   * no topology, root or custody claim.
+   */
+  _pathsFor(state, now = Date.now()) {
+    let n = 0;
+    for (const s of this._peers.values()) {
+      if (s === state) continue;
+      if (!(s.openedAt > 0) || !(s.boundAt > 0)) continue;
+      if (s.state !== 'open') continue;
+      if (!(now - (s.lastRxAt || 0) <= this._hb.staleMs)) continue;
+      if (!HEX_NODE_ID.test(s.peerId) || s.peerId.startsWith('ff')) continue;
+      n++;
+    }
+    return n;
+  }
+
+  /** Keep the latest paths report on THIS channel incarnation's state. */
+  _recordPaths(state, msg, now) {
+    if (!('paths' in msg)) return;
+    state.pathsSeen = true;
+    state.pathsRpt = (Number.isInteger(msg.paths) && msg.paths >= 0 && msg.paths <= 10_000)
+      ? { n: msg.paths, inc: state.inc, at: now }
+      : null;   // invalid clears eligibility
+  }
+
+  /** Why a door client may not be retired now, or null when it may. */
+  _pathBlock(st, now) {
+    const pol = this._reserve;
+    if (!pol) return null;
+    if (!st.pathsSeen) return 'legacy';
+    const r = st.pathsRpt;
+    if (!r || r.inc !== st.inc || now - r.at > pol.freshMs) return 'stale';
+    if (r.n < pol.minPaths) return 'bridgeOnly';
+    return null;
+  }
+
+  /** May this door client be chosen? (exposed for the bridge and the fences) */
+  pathEligible(key, now = Date.now()) {
+    const st = this._peers.get(key);
+    return !!st && this._pathBlock(st, now) === null;
+  }
+
+  /** Restore need: class-I charged + reserved, minus closes the ledger still charges, above the target. */
+  _restoreNeed() {
+    const L = this._ledger;
+    if (!this._reserve || !L || L.iTarget === null) return 0;
+    return L.chargedOf('I') + L.reservedOf('I') - L.closingOf('I') - L.iTarget;
+  }
+
+  /** Start the restore timer if the bridge is above its target (v0.6 item 3). */
+  _kickRestore() {
+    if (!this._reserve || this._restoreTimer) return;
+    if (this._restoreNeed() <= 0) return;
+    this._reserveStats.restoreStarts++;
+    this._retireOne('restore');
+    if (this._restoreNeed() <= 0) return;
+    this._restoreTimer = setInterval(() => {
+      if (this._restoreNeed() <= 0) { clearInterval(this._restoreTimer); this._restoreTimer = null; return; }
+      this._retireOne('restore');
+    }, this._degreeInterval);
+    this._restoreTimer.unref?.();
+  }
+  /** The bridge calls this at a door bind (admit or switch): it starts the pass, it retires nothing itself. */
+  kickRestore() { this._kickRestore(); }
+
+  /**
+   * THE common retirement step (v0.6 item 3a). On a node with a door reserve
+   * it is the only way a channel is retired for capacity: the degree pass
+   * and the restore pass both call it. Clock, need, eligibility, choice,
+   * close-and-record, shortfall. Returns the retired key or null.
+   */
+  _retireOne(caller, { passId = null, open = null } = {}) {
+    const now = Date.now();
+    if (now - this._lastRetireAt < this._degreeInterval) return null;          // 1. clock, shared by every caller
+    if (caller === 'restore' && this._restoreNeed() <= 0) return null;          // 2. need (degree: its own cap test, by the caller)
+    const pid = passId ?? ++this._degreePass;
+    const pol = this._reserve;
+    const promoteMs = this._ledger?.pools?.promoteMs ?? 30_000;
+    const short = { trial: 0, legacy: 0, bridgeOnly: 0, stale: 0 };
+    // Every open, non-provisional channel goes to the selector, because its
+    // region-balance rule counts occupancy over ALL of them (mesh_degree.js:
+    // "including the ones that are not eligible"). A channel this step must
+    // not take is passed as PROTECTED, never left out.
+    const rows = [];
+    let cands = 0;
+    for (const st of this._peers.values()) {                                    // 3. eligibility
+      if (!(st.openedAt > 0) || this._isProvisional(st.peerId)) continue;
+      let held = false;
+      if (st.inc && this._pendingRetire.has(st.inc)) held = true;
+      else if (caller === 'restore' && this._ledger?.armed && this.classOf(st.peerId) !== 'I') held = true;
+      else if (pol && this._isDoorKey(st.peerId)) {
+        if (st.boundAt > 0 && now - st.boundAt < promoteMs) { short.trial++; held = true; }
+        else { const why = this._pathBlock(st, now); if (why) { short[why]++; held = true; } }
+      }
+      if (!held) cands++;
+      rows.push({
+        id:          st.peerId,
+        region:      this._degreeRegionOf(st.peerId),
+        openedAt:    st.openedAt,
+        rttMs:       this.getLatency(st.peerId),
+        inCooldown:  this._retiredRecently.has(st.peerId),
+        isProtected: held || !!this._degreeProtected(st.peerId, pid),
+        cls:         this.classOf(st.peerId),
+      });
+    }
+    const pick = selectMeshRetire(rows, { now, minUptimeMs: this._degreeMinUptime });   // 4. choice, unchanged order
+    if (!pick) {                                                                // 6. shortfall
+      this._reserveStats.headroomShort++;
+      this._reserveStats.lastShort = { at: now, caller, candidates: cands, ...short };
+      this._log('headroom-short', { caller, need: caller === 'restore' ? this._restoreNeed() : open, candidates: cands, ...short });
+      return null;
+    }
+    const st = this._peers.get(pick.id);                                        // 5. record BEFORE the close
+    if (st?.inc) this._pendingRetire.set(st.inc, { peerId: pick.id, caller, at: now });
+    this._retiredRecently.set(pick.id, now);
+    this._lastRetireAt = now;
+    if (caller === 'restore') this._reserveStats.retiredToTarget++; else { this._reserveStats.retiredByDegree++; this._degreeRetired++; }
+    this._log(caller === 'restore' ? 'mesh-reserve-retire' : 'mesh-degree-retire', {
+      peerId: pick.id, region: pick.region, ageMs: pick.ageMs, rttMs: pick.rttMs, basis: pick.basis,
+      caller, open, need: caller === 'restore' ? this._restoreNeed() : null, cap: this._degreeMax,
+    });
+    this._retire(pick.id, caller === 'restore' ? 'door-reserve' : 'degree-cap');
+    return pick.id;
+  }
+
+  /** Door-reserve accounting for /healthz. null when no reserve is installed. */
+  reserveStats() {
+    if (!this._reserve) return null;
+    const L = this._ledger;
+    const I = L?.pools?.I ?? null;
+    const charged = L ? L.chargedOf('I') : null, reserved = L ? L.reservedOf('I') : null, closing = L ? L.closingOf('I') : null;
+    let doorClients = 0; const held = { trial: 0, legacy: 0, bridgeOnly: 0, stale: 0 };
+    const now = Date.now(); const promoteMs = L?.pools?.promoteMs ?? 30_000;
+    for (const st of this._peers.values()) {
+      if (!(st.openedAt > 0) || !this._isDoorKey(st.peerId)) continue;
+      doorClients++;
+      if (st.boundAt > 0 && now - st.boundAt < promoteMs) { held.trial++; continue; }
+      const why = this._pathBlock(st, now); if (why) held[why]++;
+    }
+    return {
+      target: L?.iTarget ?? null, I, charged, reserved, closing,
+      reserveFree: (I !== null && charged !== null) ? Math.max(0, I - charged - reserved) : null,
+      need: this._restoreNeed(), restoreTimerOn: !!this._restoreTimer, pending: this._pendingRetire.size,
+      minPaths: this._reserve.minPaths, freshMs: this._reserve.freshMs,
+      doorClients, held, ...this._reserveStats,
+    };
+  }
+
+  /** Item 2a: ONE retry timer per bootstrap key, armed by a matching rejection. */
+  _scheduleBootRetry(key, attempt, ms) {
+    const prev = this._bootRetry.get(key);
+    if (prev && prev.attempt !== attempt) { if (prev.timer) clearTimeout(prev.timer); }   // superseded: one timer per key
+    const tries = (prev?.tries ?? 0) + 1;
+    if (tries > BOOT_RETRY_MAX) { this._bootRetry.delete(key); this._log('door-retry-exhausted', { key, tries: tries - 1 }); return; }
+    if (prev?.timer) clearTimeout(prev.timer);
+    const delay = Math.round(ms * (1 + Math.random() * 0.2));
+    const gen = this._generation;
+    const rec = { attempt, tries, gen, timer: null };
+    rec.timer = setTimeout(() => {
+      rec.timer = null;
+      if (this._bootRetry.get(key) !== rec || this._generation !== gen) return;
+      const cur = this._peers.get(key);
+      if (cur && cur.openedAt > 0) { this._bootRetry.delete(key); return; }
+      this._log('door-retry', { key, tries, afterMs: delay });
+      this._initiateTo(key).catch?.(() => {});
+    }, delay);
+    rec.timer.unref?.();
+    this._bootRetry.set(key, rec);
+  }
+  _bootRetryDone(key) {
+    const r = this._bootRetry.get(key);
+    if (!r) return;
+    if (r.timer) clearTimeout(r.timer);
+    this._bootRetry.delete(key);
+  }
+  /** The transport calls this when its bootstrap socket generation changes: every door retry is cancelled. */
+  cancelBootRetries() {
+    for (const r of this._bootRetry.values()) if (r.timer) clearTimeout(r.timer);
+    this._bootRetry.clear();
   }
 
   /** Degree accounting for /diag and the tests. Zeroes when no cap is set. */
@@ -949,6 +1199,8 @@ export class MeshManager {
       st.boundAt = Date.now();
       if (st.bindTimer) { clearTimeout(st.bindTimer); st.bindTimer = null; }
     }
+    this._bootRetryDone(meshId);
+    this._kickRestore();
   }
   /** Row 3: the binding for `meshId` was dropped. */
   ledgerUnbind(meshId) { this._ledger?.unbind(meshId); }
@@ -1047,10 +1299,14 @@ export class MeshManager {
             }
           }
           if (this._ledger) {
-            const r = this._ledger.reserve({ cls: 'I', dir: 'in', attempt: payload.attempt ?? null, generation: this._generation });
+            // 4.161.0: the reserve flag is decided HERE from the local key
+            // the signal arrived on, never from the payload (CH-1, CH3-1).
+            const door = this._isDoorKey(from);
+            const r = this._ledger.reserve({ cls: 'I', dir: 'in', attempt: payload.attempt ?? null, generation: this._generation, reserve: door ? 'door' : null });
             if (!r.ok) {
-              this._log('offer-refused', { from, why: r.why, replacing, ledger: this._ledger.stats() });
-              this._sendReject(from, payload.attempt, r.why);
+              const retryAfterMs = this._retryAfterFor(r.why, door);
+              this._log('offer-refused', { from, why: r.why, replacing, door, retryAfterMs, ledger: this._ledger.stats() });
+              this._sendReject(from, payload.attempt, r.why, retryAfterMs);
               return;   // the key keeps whatever it held
             }
             reservation = r.token;
@@ -1094,9 +1350,16 @@ export class MeshManager {
           || payload.attempt == null || payload.attempt !== peer.attempt;
         if (stale) { this.attemptStats.rejectStale++; this._log('reject-stale', { from, attempt: payload.attempt ?? null, current: peer?.attempt ?? null, reason: payload.reason ?? null }); return; }
         this.attemptStats.rejectRecv++;
-        this._lastReject = { peerId: from, reason: payload.reason ?? null, generation: payload.generation ?? null };
-        this._log('offer-rejected', { peerId: from, inc: peer.inc, attempt: peer.attempt, reason: payload.reason ?? null, generation: payload.generation ?? null });
+        const retryAfterMs = clampRetryAfter(payload.retryAfterMs);
+        this._lastReject = { peerId: from, reason: payload.reason ?? null, generation: payload.generation ?? null, retryAfterMs };
+        this._log('offer-rejected', { peerId: from, inc: peer.inc, attempt: peer.attempt, reason: payload.reason ?? null, generation: payload.generation ?? null, retryAfterMs });
+        const rejectedAttempt = peer.attempt;
         this._retire(from, 'rejected');
+        // 4.161.0 item 2a: a BOOTSTRAP handle (not a node id) is retried here,
+        // because its failure never reaches the kernel's dial guard
+        // (negotiation-failed-anonymous, webrtc.js). A node id's hint goes to
+        // the dial guard through lastRejectFor; no timer is started for it.
+        if (retryAfterMs != null && !HEX_NODE_ID.test(from)) this._scheduleBootRetry(from, rejectedAttempt, retryAfterMs);
       } else if (payload.kind === 'ice') {
         const peer = this._peers.get(from);
         if (!peer) {
@@ -1199,10 +1462,11 @@ export class MeshManager {
    * carries an attempt id (a legacy peer gets today's silence and the
    * bounded timeout). The frame binds the attempt and this generation.
    */
-  _sendReject(to, attempt, reason) {
+  _sendReject(to, attempt, reason, retryAfterMs = null) {
     if (attempt == null) return false;
     this.attemptStats.rejectSent++;
-    try { this._sendSignal(to, { kind: 'sdp-reject', v: 1, attempt, generation: this._generation, reason: reason ?? 'refused' }); }
+    const extra = Number.isFinite(retryAfterMs) ? { retryAfterMs } : {};
+    try { this._sendSignal(to, { kind: 'sdp-reject', v: 1, attempt, generation: this._generation, reason: reason ?? 'refused', ...extra }); }
     catch (err) { this._log('reject-send-failed', { to, err: err?.message }); return false; }
     return true;
   }
@@ -1655,6 +1919,13 @@ export class MeshManager {
       // 156d2e1d): a continuation validates its captured state at the effect
       // and starts no timers on a retired one.
       if (this._peers.get(state.peerId) !== state) return;
+      // 4.161.0 door reserve: an open channel ends its door retry, and the
+      // restore pass is started if the bridge is now above its target. Both
+      // are inert unless a reserve is installed; the pass may retire THIS
+      // channel, so the state is re-validated once more.
+      this._bootRetryDone(state.peerId);
+      this._kickRestore();
+      if (this._peers.get(state.peerId) !== state) return;
       // Dump the nominated candidate pair so we can see what
       // address family / protocol the data path is actually using —
       // and keep polling so we notice ICE renegotiations later on.
@@ -1759,7 +2030,7 @@ export class MeshManager {
         if (state.dc?.readyState === 'open') {
           try {
             state.dc.send(JSON.stringify({
-              type: 'pong', t: msg.t, peerT: now,
+              type: 'pong', t: msg.t, peerT: now, paths: this._pathsFor(state, now),
             }));
           } catch (err) {
             this._log('pong-send-failed', {
@@ -1768,6 +2039,7 @@ export class MeshManager {
           }
         }
         if (state.state === 'stale') state.state = 'open';
+        this._recordPaths(state, msg, now);
         this._emitPingTraffic(state.peerId, 'recv');
         this._notify();
       } else if (msg.type === 'pong') {
@@ -1780,6 +2052,7 @@ export class MeshManager {
         if (state.rttBuffer.length > RTT_WINDOW) state.rttBuffer.shift();
         state.rttEst?.sample(rtt, { now, source: 'own' });
         if (state.state === 'stale') state.state = 'open';
+        this._recordPaths(state, msg, now);
         this._emitPingTraffic(state.peerId, 'recv');
         this._notify();
       } else {
@@ -1856,7 +2129,7 @@ export class MeshManager {
       // activity decides a crossing; see the 'ping' handler);
       // rtt: my last measured round trip, for the ponger's latency.
       const since = now - Math.max(state.lastPingRxAt, state.openedAt || now);
-      state.dc.send(JSON.stringify({ type: 'ping', hb: 1, t: now, since, ...(typeof last === 'number' ? { rtt: last } : {}) }));
+      state.dc.send(JSON.stringify({ type: 'ping', hb: 1, t: now, since, paths: this._pathsFor(state, now), ...(typeof last === 'number' ? { rtt: last } : {}) }));
       state.lastPingTxAt = now;
       state.pings++;
       state.sendFailures = 0;          // a successful send clears the streak
@@ -1982,7 +2255,7 @@ export class MeshManager {
       // _retire) or unprompted (the involuntary row), the record goes GONE
       // and its capacity is released here and only here. Escalation forces a
       // second close and releases nothing.
-      if (state.inc) { this._ledger?.gone(state.inc); this._closingPcs.delete(state.inc); }
+      if (state.inc) { this._ledger?.gone(state.inc); this._closingPcs.delete(state.inc); this._pendingRetire.delete(state.inc); }
       this._notify();
     }
   }

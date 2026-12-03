@@ -1805,6 +1805,11 @@
       "file": "fence_replicate_delta.mjs",
       "class": "default",
       "note": "4.160.0 (David 2026-11-20 'build the delta replicate fix'; council 0a2320e8; Howard #77). Every publish a root ingests runs the eager cohort replicate, and before this each run pushed the WHOLE cache to every replica (P publishes = P growing snapshots per replica; testnet TQ3: one host took 10,030 ingest entries in 29 s, JS heap 584 MB). REPLICATE_DELTA (option replicateDelta / env, DEFAULT OFF): on the eager path a credited replica with a recorded stamp, no failed push since, and a full push inside ROOT_REPLICATE_FULL_MS gets only messages newer than its stamp; the receiver's REPLICATE ingest is a union, so a partial push adds and never erases. A delta round does not advance role.sync.sig, so the periodic sweep still sends one full snapshot. Fences: unarmed unchanged (P squared), armed linear, durability evidence kept, sweep full, backstop full, new member full, a member after a failed push full."
+    },
+    {
+      "file": "fence_door_reserve.mjs",
+      "class": "default",
+      "note": "4.161.0, Connection-Headroom v0.6 (axona-docs 06965ef4; Orion a20b9e5b, Aster 45f3ba3d): the class-I TARGET (iTarget) refuses 'target-I' to any reservation without reserve:'door', door reservations fill to I and are refused 'pool-I' past it; the mesh decides the door flag from the LOCAL key through the bridge's policy (a payload field and an old epoch are ignored); a capacity sdp-reject carries retryAfterMs (door 2000, target-I 30000), clamped [1000, 30000] by the receiver; a bootstrap handle gets ONE retry timer per key (stale attempt arms nothing, socket close cancels, 15 max), a node id gets none and AttemptGuard.notBefore holds allow(); paths on every ping and pong counts open, bound, fresh, non-0xFF other peers; legacy/stale/bridgeOnly/replaced-incarnation reports block retirement; the ONE retirement step shares one clock between restore and degree, passes held channels to the selector as protected, never takes a newcomer in its trial or a door client without paths 3, records the victim pending until GONE, subtracts CLOSING from the restore need only, and the timer alone drains to the target. Mutants (run 2026-12-03): drop the door exemption -> A4; drop the path rule -> E7, E8; stop subtracting closing -> E4, E6."
     }
   ]
 }
