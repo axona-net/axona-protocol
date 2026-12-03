@@ -615,6 +615,12 @@ export function webTransport({
       } catch (err) {
         log('signal-send-failed', { to: toPeerId, err: err.message });
         trace('send-failed');
+        // 4.162.0 (Aster a14617db): a send that threw did not leave either.
+        // Answer false, as for the no-path drop above, so the mesh ends the
+        // offer as 'not-sent' instead of holding it to its deadline and
+        // charging the far node for a local failure.
+        signalStats.dropMsgs++;
+        return false;
       }
     },
     log,

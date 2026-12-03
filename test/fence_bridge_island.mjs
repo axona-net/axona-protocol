@@ -142,6 +142,36 @@ import { AttemptGuard } from '../src/dht/attemptGuard.js';
     check('B5 the not-sent branch releases the token, defers by path, and returns before any attempt is ended', /_attemptGuard\?\.release\?\.\(peerBig\)/.test(blk) && /_attemptGuard\?\.deferPath\?\.\(peerBig\)/.test(blk) && /return;/.test(blk) && !/\.end\(/.test(blk));
     const ix = readFileSync(new URL('../src/transport/web/index.js', import.meta.url), 'utf8');
     check('B6 the web transport answers false when it drops a signal for want of any path', /log\('signal-drop-no-bridge', \{ to: toPeerId \}\);\s*trace\('dropped'\);[\s\S]{0,400}return false;/.test(ix));
+    // B7–B9 (Aster a14617db): the REAL web transport, a fake socket. A send
+    // that THROWS is a confirmed local failure and must answer false too.
+    {
+      const { webTransport } = await import('../src/transport/web/index.js');
+      class FakeWS {
+        constructor() { this.sent = []; this._l = new Map(); this.readyState = 0; queueMicrotask(() => { this.readyState = 1; this._fire('open'); }); }
+        addEventListener(t, h) { if (!this._l.has(t)) this._l.set(t, new Set()); this._l.get(t).add(h); }
+        send(d) { this.sent.push(d); }
+        close() { this.readyState = 3; this._fire('close'); }
+        _fire(t, ev = {}) { for (const h of this._l.get(t) ?? []) { try { h(ev); } catch {} } }
+      }
+      const idn = await createNodeIdentity({ lat: 40.71, lng: -74.0 });
+      const tlog = [];
+      const wt = webTransport({ bridgeUrl: 'wss://test.example', identity: idn, WebSocketImpl: FakeWS, handshakeTimeoutMs: 300, reconnect: false, log: (e, c) => tlog.push([e, c]) });
+      wt.start().catch(() => {});
+      await new Promise((r) => setTimeout(r, 10));
+      const far = 'ab'.repeat(33);
+      const offer = { kind: 'sdp-offer', sdp: 'v=0', attempt: 1 };
+      const n0 = wt.socket.sent.length;
+      const okRet = wt.mesh._sendSignal(far, offer);
+      check('B7 an offer the socket accepts: a signal frame leaves and the answer is NOT false (legacy contract kept)', okRet !== false && wt.socket.sent.length === n0 + 1 && JSON.parse(wt.socket.sent[n0]).type === 'signal');
+      wt.socket.send = () => { throw new Error('boom'); };
+      const thrown = wt.mesh._sendSignal(far, offer);
+      check('B8 a bridge send that THROWS answers false and logs signal-send-failed (the mesh then retires it not-sent: B1, B2; no attempt charged: B4)', thrown === false && tlog.some(([e]) => e === 'signal-send-failed'), String(thrown));
+      wt.socket.close();
+      await new Promise((r) => setTimeout(r, 10));
+      const closed = wt.mesh._sendSignal(far, offer);
+      check('B9 with the socket closed the same call answers false and logs signal-drop-no-bridge', closed === false && tlog.some(([e]) => e === 'signal-drop-no-bridge'), String(closed));
+      try { await wt.stop?.(); } catch {}
+    }
   }
 
   // ── C. D3: exhausted candidates must not block the fill for ever ───────

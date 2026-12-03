@@ -434,8 +434,8 @@
       "rowType": "pubsub:rehome"
     },
     {
-      "identity": "transport/web/index.js:1237|hello|notification|composite._b2door",
-      "callSite": "transport/web/index.js:1237",
+      "identity": "transport/web/index.js:1243|hello|notification|composite._b2door",
+      "callSite": "transport/web/index.js:1243",
       "primitive": "registerFrame",
       "receiver": "composite._b2door",
       "wire": "hello",
@@ -444,8 +444,8 @@
       "rowType": "transport:hello"
     },
     {
-      "identity": "transport/web/index.js:1238|hello-ack|notification|composite._b2door",
-      "callSite": "transport/web/index.js:1238",
+      "identity": "transport/web/index.js:1244|hello-ack|notification|composite._b2door",
+      "callSite": "transport/web/index.js:1244",
       "primitive": "registerFrame",
       "receiver": "composite._b2door",
       "wire": "hello-ack",
@@ -454,8 +454,8 @@
       "rowType": "transport:hello-ack"
     },
     {
-      "identity": "transport/web/index.js:1280|hello|notification|composite._b3door",
-      "callSite": "transport/web/index.js:1280",
+      "identity": "transport/web/index.js:1286|hello|notification|composite._b3door",
+      "callSite": "transport/web/index.js:1286",
       "primitive": "registerFrame",
       "receiver": "composite._b3door",
       "wire": "hello",
@@ -464,8 +464,8 @@
       "rowType": "mesh:hello"
     },
     {
-      "identity": "transport/web/index.js:1281|hello-sig|notification|composite._b3door",
-      "callSite": "transport/web/index.js:1281",
+      "identity": "transport/web/index.js:1287|hello-sig|notification|composite._b3door",
+      "callSite": "transport/web/index.js:1287",
       "primitive": "registerFrame",
       "receiver": "composite._b3door",
       "wire": "hello-sig",
@@ -474,8 +474,8 @@
       "rowType": "mesh:hello-sig"
     },
     {
-      "identity": "transport/web/index.js:1285|cap-attest|notification|composite._b2door",
-      "callSite": "transport/web/index.js:1285",
+      "identity": "transport/web/index.js:1291|cap-attest|notification|composite._b2door",
+      "callSite": "transport/web/index.js:1291",
       "primitive": "registerFrame",
       "receiver": "composite._b2door",
       "wire": "cap-attest",
