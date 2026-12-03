@@ -50,7 +50,7 @@ import { regionCenter } from '../src/utils/region-names.js';
 import { sealTestDht } from './lib/testCapability.mjs';
 
 const LOC = regionCenter('useast');
-const EXPECT = 23;
+const EXPECT = 30;
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
 process.on('exit', (code) => { if (code === 0 && passed + failed < EXPECT) { console.log(`  ✗ exited after ${passed + failed} of ${EXPECT} checks`); process.exitCode = 1; } });
