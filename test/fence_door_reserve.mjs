@@ -61,16 +61,16 @@ const hex = (n, region = '89') => (region + n.toString(16).padStart(64, '0')).sl
 const isDoor = (k) => typeof k === 'string' && k.startsWith('d7:');
 const doorRetry = (why, door) => door ? (['pool-I', 'inbound', 'phys'].includes(why) ? 2000 : null) : (why === 'target-I' ? 30000 : null);
 
-function mkBridge({ I = 10, iTarget = 8, intervalMs = 40, minUptimeMs = 0, policy = true, maxPeers = 0, cInbound = 50 } = {}) {
+function mkBridge({ I = 10, iTarget = 8, intervalMs = 40, minUptimeMs = 0, policy = true, maxPeers = 0, cInbound = 50, cooldownMs = 0, onRetire = null } = {}) {
   const sent = [];
   const logs = [];
   const mesh = new MeshManager({
     sendSignal: (to, payload) => sent.push({ to, payload }),
     log: (ev, d) => logs.push({ ev, d }),
     ledger: { pools: makePoolProfile({ M: 1, I, H: I + 1, cInbound: Math.min(cInbound, I), iTarget, promoteMs: 200 }), enforce: true, closeEscalateMs: 0 },
-    degree: { maxPeers, slack: 0, intervalMs, minUptimeMs, cooldownMs: 0, regionOf: (k) => (isDoor(k) ? 'aa' : k.slice(0, 2)) },
+    degree: { maxPeers, slack: 0, intervalMs, minUptimeMs, cooldownMs, regionOf: (k) => (isDoor(k) ? 'aa' : k.slice(0, 2)) },
   });
-  if (policy) mesh.setReservePolicy({ isDoorKey: isDoor, retryAfterMs: doorRetry, minPaths: 3, freshMs: 6000 });
+  if (policy) mesh.setReservePolicy({ isDoorKey: isDoor, retryAfterMs: doorRetry, minPaths: 3, freshMs: 6000, ...(onRetire ? { onRetire } : {}) });
   return { mesh, sent, logs };
 }
 /** An inbound channel from `key`, opened, optionally bound. */
@@ -255,6 +255,87 @@ const report = (st, paths, { at = Date.now() } = {}) => { st.pathsSeen = true; s
     m3.dispose();
     check('E13 dispose clears the restore timer and the pending set', m3._restoreTimer === null && m3._pendingRetire.size === 0);
     mesh.dispose(); m2.dispose();
+  }
+
+  // ── F. Orion DRB-1: paths is judged by the BOUND identity ─────────
+  {
+    const { mesh } = mkBridge({ I: 12, iTarget: 12 });
+    const ownId = hex(900);
+    const b = await inbound(mesh, 'd7:c1', { nodeHex: ownId });
+    // Channels signalled through the socket are keyed by a handle, not a node id.
+    const c1 = await inbound(mesh, 'c1', { nodeHex: hex(21) });
+    const c2 = await inbound(mesh, 'c2', { nodeHex: hex(22) });
+    const c3 = await inbound(mesh, 'c3', { nodeHex: hex(23).toUpperCase() });
+    const now = Date.now();
+    for (const st of [c1, c2, c3]) st.lastRxAt = now;
+    check('F1 (DRB-1a) three bound 0x89 channels keyed by socket handles c1..c3 count as 3 (they counted 0 by key)', mesh._pathsFor(b, now) === 3, String(mesh._pathsFor(b, now)));
+    const dup = await inbound(mesh, 'c4', { nodeHex: hex(21) }); dup.lastRxAt = now;
+    check('F2 (DRB-1b) a second channel to the SAME identity adds nothing: DISTINCT peers', mesh._pathsFor(b, now) === 3, String(mesh._pathsFor(b, now)));
+    const self = await inbound(mesh, 'c5', { nodeHex: ownId }); self.lastRxAt = now;
+    const br = await inbound(mesh, 'c6', { nodeHex: hex(24, 'ff') }); br.lastRxAt = now;
+    check('F3 a channel bound to the asking channel\'s own identity, and one bound in the 0xFF region, are not counted', mesh._pathsFor(b, now) === 3, String(mesh._pathsFor(b, now)));
+    c3.dc.readyState = 'closing';
+    check('F4 (check 16a) a channel whose data channel is no longer open is not counted, though its state still reads open', c3.state === 'open' && mesh._pathsFor(b, now) === 2, String(mesh._pathsFor(b, now)));
+    mesh.ledgerUnbind('c2');
+    check('F5 (DRB-1b) ledgerUnbind clears boundAt and the identity: the channel stops counting at once', c2.boundAt === 0 && c2.boundNodeId === null && mesh._pathsFor(b, now) === 1, J({ at: c2.boundAt, n: mesh._pathsFor(b, now) }));
+    mesh.dispose();
+  }
+
+  // ── G. Orion DRB-2: the retire cooldown expires, and is enforced ──
+  {
+    const fsG = await import('node:fs');
+    const retired = [];
+    const { mesh, sent, logs } = mkBridge({ I: 10, iTarget: 4, intervalMs: 20, minUptimeMs: 1e9, cooldownMs: 150, onRetire: (k, nid) => retired.push([k, nid]) });
+    const R1 = hex(301), R2 = hex(302);   // one region: the selector never takes a region's last channel
+    await inbound(mesh, R1); await inbound(mesh, R2);
+    for (let i = 1; i <= 3; i++) { const d = await inbound(mesh, `d7:g${i}`); d.boundAt = Date.now() - 1000; }   // past the trial, never reported: held as legacy
+    if (mesh._restoreTimer) { clearInterval(mesh._restoreTimer); mesh._restoreTimer = null; }
+    mesh._degreeMinUptime = 0; mesh._lastRetireAt = 0;
+    const v1 = mesh._retireOne('restore');
+    await tick(); await tick();
+    check('G1 a relay is retired for the target, and the policy owner is told who (key and bound identity)', (v1 === R1 || v1 === R2) && retired.length === 1 && retired[0][0] === v1 && retired[0][1] === v1, J({ v1, retired, need: mesh._restoreNeed(), short: mesh.reserveStats().lastShort, peers: [...mesh._peers.keys()].map((k) => k.slice(0, 8)) }));
+    mesh._retire('d7:g3', 'fence'); await tick(); await tick();   // room below the target, so the refusal below is the cooldown's alone
+    const n0 = sent.length;
+    await mesh.onSignal(v1, { kind: 'sdp-offer', sdp: 'v=0 b', attempt: 'again-1' }); await tick();
+    const rej = sent.slice(n0).find((x) => x.payload?.kind === 'sdp-reject');
+    check('G2 (check 8) its re-dial INSIDE the cooldown is refused "cooldown" with a retryAfterMs in [1000, 30000], and takes no slot', !mesh._peers.has(v1) && rej?.payload?.reason === 'cooldown' && rej.payload.retryAfterMs >= 1000 && rej.payload.retryAfterMs <= 30000 && mesh.reserveStats().refusedCooldown === 1, J(rej?.payload));
+    await sleep(170);
+    const back = await inbound(mesh, v1);
+    check('G3 after the cooldown the same relay is admitted again', !!back && mesh._peers.has(v1));
+    check('G4 (DRB-2a) and it is NOT exempt from retirement for the life of the bridge: the cooldown read has expired and removed the entry', mesh._cooldownActive(v1) === false && !mesh._retiredRecently.has(v1));
+    // Second cycle, by the restore timer itself: the other relay is cooling, so
+    // the returned one is the only candidate. Before DRB-2 its old entry never
+    // expired and it could never be chosen again.
+    const other = v1 === R1 ? R2 : R1;
+    mesh._retiredRecently.set(other, Date.now() + 10_000);   // cooling throughout
+    mesh._lastRetireAt = 0;
+    { const d = await inbound(mesh, 'd7:g4'); d.boundAt = Date.now() - 1000; }   // a newcomer takes a reserve slot: one above the target
+    await sleep(80);
+    check('G5 (DRB-2a) second cycle: the returned relay is retired a SECOND time; the relay still cooling is not taken', !mesh._peers.has(v1) && mesh._peers.has(other) && retired.length === 2 && retired[1][0] === v1, J({ retired: retired.map((r) => r[0].slice(-3)), peers: [...mesh._peers.keys()].map((k) => k.slice(-4)), short: mesh.reserveStats().lastShort }));
+    check('G6 the three source sites read the EXPIRING cooldown, never a bare has()', (() => { const src = fsG.readFileSync(new URL('../src/transport/web/mesh.js', import.meta.url), 'utf8'); return !/inCooldown:\s+this\._retiredRecently\.has\(/.test(src) && (src.match(/this\._cooldownActive\(st\.peerId, now\)/g) || []).length === 3; })());
+    mesh.dispose();
+  }
+
+  // ── H. Orion DRB-3: a not-before hold survives a late pathDelivered ──
+  {
+    const { AttemptGuard } = await import('../src/dht/attemptGuard.js');
+    const g = new AttemptGuard({});
+    const id = BigInt('0x' + hex(777));
+    const t0 = 1_000_000;
+    const k = g.begin(id, undefined, t0);
+    g.release(id, k, t0 + 5);                 // the reject came back: token released...
+    g.notBefore(id, 30_000, t0 + 5);          // ...with a 30 s hint
+    g.pathDelivered(id, t0 + 9);              // the routed send that carried the offer settles AFTER the reject
+    check('H1 (DRB-3) notBefore then pathDelivered: allow() is still false inside the hold', g.allow(id, t0 + 1000) === false && g.allow(id, t0 + 29_000) === false);
+    check('H2 and true once the not-before time has passed', g.allow(id, t0 + 30_010) === true);
+    const id2 = BigInt('0x' + hex(778));
+    g.notBefore(id2, 30_000, t0);
+    const k2 = g.begin(id2, undefined, t0 + 31_000);
+    g.notBefore(id2, 30_000, t0 + 31_001);
+    g.release(id2, k2, t0 + 31_002);
+    check('H3 (DRB-3) release after a hint keeps the hold too', g.allow(id2, t0 + 40_000) === false && g.allow(id2, t0 + 61_010) === true);
+    g.pathDelivered(id, t0 + 31_000);
+    check('H4 with no hold left the idle entry is dropped as before', g.attemptsOf(id) === 0 && g._state.size === 1, String(g._state.size));
   }
 
   console.log(`\nfence_door_reserve: ${passed} passed, ${failed} failed`);

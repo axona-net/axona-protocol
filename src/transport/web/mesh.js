@@ -397,7 +397,7 @@ export class MeshManager {
     /** inc → { peerId, caller, at }: channels retired for capacity whose close the ledger has not yet confirmed GONE. */
     this._pendingRetire = new Map();
     this._restoreTimer = null;
-    this._reserveStats = { retiredToTarget: 0, retiredByDegree: 0, headroomShort: 0, lastShort: null, restoreStarts: 0 };
+    this._reserveStats = { retiredToTarget: 0, retiredByDegree: 0, headroomShort: 0, lastShort: null, restoreStarts: 0, refusedCooldown: 0 };
     /** key → { attempt, tries, timer, gen }: the ONE door-retry timer per bootstrap key (v0.6 item 2a, Aster 30837d12 point 3). */
     this._bootRetry = new Map();
     this._bindTimeouts  = 0;
@@ -877,6 +877,21 @@ export class MeshManager {
    * Inert when no cap is configured: nothing is ever retired, so nothing is
    * ever in cooldown.
    */
+  /** 4.162.0 (Orion DRB-2): is `peerId` inside its retire cooldown NOW? A
+   *  read that expires: an entry past the cooldown is deleted, so a channel
+   *  retired once is not exempt from retirement for the life of the node.
+   *  Counts nothing (unlike `_inRetireCooldown`, which counts a refusal). */
+  _cooldownActive(peerId, now = Date.now()) {
+    const at = this._retiredRecently.get(peerId);
+    if (at == null) return false;
+    if ((now - at) < this._degreeCooldown) return true;
+    this._retiredRecently.delete(peerId);
+    return false;
+  }
+  _cooldownLeftMs(peerId, now = Date.now()) {
+    const at = this._retiredRecently.get(peerId);
+    return at == null ? 0 : Math.max(0, this._degreeCooldown - (now - at));
+  }
   _inRetireCooldown(peerId) {
     const at = this._retiredRecently.get(peerId);
     if (at == null) return false;
@@ -932,7 +947,7 @@ export class MeshManager {
       region:      this._degreeRegionOf(st.peerId),
       openedAt:    st.openedAt,
       rttMs:       this.getLatency(st.peerId),
-      inCooldown:  this._retiredRecently.has(st.peerId),
+      inCooldown:  this._cooldownActive(st.peerId, now),
       isProtected: !!this._degreeProtected(st.peerId, passId),
       cls:         this.classOf(st.peerId),   // G6: I before M (ingress fairness before coverage)
     })), { now, minUptimeMs: this._degreeMinUptime });
@@ -974,6 +989,7 @@ export class MeshManager {
     this._reserve = Object.freeze({
       isDoorKey: typeof policy.isDoorKey === 'function' ? policy.isDoorKey : () => false,
       retryAfterMs: typeof policy.retryAfterMs === 'function' ? policy.retryAfterMs : () => null,
+      onRetire: typeof policy.onRetire === 'function' ? policy.onRetire : null,   // DRB-2: (peerId, boundNodeIdHex|null)
       minPaths, freshMs,
     });
     this._kickRestore();
@@ -994,16 +1010,24 @@ export class MeshManager {
    * no topology, root or custody claim.
    */
   _pathsFor(state, now = Date.now()) {
-    let n = 0;
+    // 4.162.0 (Orion DRB-1): judged by the identity the handshake BOUND on
+    // the channel, never by its signalling key. A channel signalled through
+    // the socket is keyed by a handle ('c2'), and counted as 0 before this.
+    // DISTINCT identities; the data channel itself must be open.
+    const own = state?.boundNodeId ?? null;
+    const seen = new Set();
     for (const s of this._peers.values()) {
       if (s === state) continue;
       if (!(s.openedAt > 0) || !(s.boundAt > 0)) continue;
       if (s.state !== 'open') continue;
+      if (s.dc && s.dc.readyState !== 'open') continue;
       if (!(now - (s.lastRxAt || 0) <= this._hb.staleMs)) continue;
-      if (!HEX_NODE_ID.test(s.peerId) || s.peerId.startsWith('ff')) continue;
-      n++;
+      const nid = s.boundNodeId;
+      if (typeof nid !== 'string' || !HEX_NODE_ID.test(nid) || nid.startsWith('ff')) continue;
+      if (nid === own) continue;
+      seen.add(nid);
     }
-    return n;
+    return seen.size;
   }
 
   /** Keep the latest paths report on THIS channel incarnation's state. */
@@ -1084,13 +1108,14 @@ export class MeshManager {
         if (st.boundAt > 0 && now - st.boundAt < promoteMs) { short.trial++; held = true; }
         else { const why = this._pathBlock(st, now); if (why) { short[why]++; held = true; } }
       }
-      if (!held) cands++;
+      const cooling = this._cooldownActive(st.peerId, now);   // DRB-2: expires; a cooling channel is no candidate
+      if (!held && !cooling) cands++;
       rows.push({
         id:          st.peerId,
         region:      this._degreeRegionOf(st.peerId),
         openedAt:    st.openedAt,
         rttMs:       this.getLatency(st.peerId),
-        inCooldown:  this._retiredRecently.has(st.peerId),
+        inCooldown:  cooling,
         isProtected: held || !!this._degreeProtected(st.peerId, pid),
         cls:         this.classOf(st.peerId),
       });
@@ -1105,6 +1130,10 @@ export class MeshManager {
     const st = this._peers.get(pick.id);                                        // 5. record BEFORE the close
     if (st?.inc) this._pendingRetire.set(st.inc, { peerId: pick.id, caller, at: now });
     this._retiredRecently.set(pick.id, now);
+    if (this._retiredRecently.size > 1000) for (const [k, t] of this._retiredRecently) { if (now - t > this._degreeCooldown) this._retiredRecently.delete(k); }
+    // DRB-2: tell the policy owner WHO was retired (the bound identity), so a
+    // bridge can hold that identity out of its door for the cooldown too.
+    try { this._reserve?.onRetire?.(pick.id, st?.boundNodeId ?? null); } catch (err) { this._log('reserve-on-retire-threw', { err: err?.message }); }
     this._lastRetireAt = now;
     if (caller === 'restore') this._reserveStats.retiredToTarget++; else { this._reserveStats.retiredByDegree++; this._degreeRetired++; }
     this._log(caller === 'restore' ? 'mesh-reserve-retire' : 'mesh-degree-retire', {
@@ -1199,13 +1228,18 @@ export class MeshManager {
     const st = this._peers.get(meshId);
     if (st) {
       st.boundAt = Date.now();
+      st.boundNodeId = typeof nodeIdHex === 'string' ? nodeIdHex.toLowerCase() : null;
       if (st.bindTimer) { clearTimeout(st.bindTimer); st.bindTimer = null; }
     }
     this._bootRetryDone(meshId);
     this._kickRestore();
   }
   /** Row 3: the binding for `meshId` was dropped. */
-  ledgerUnbind(meshId) { this._ledger?.unbind(meshId); }
+  ledgerUnbind(meshId) {
+    this._ledger?.unbind(meshId);
+    const st = this._peers.get(meshId);          // DRB-1: an unbound channel is no path
+    if (st) { st.boundAt = 0; st.boundNodeId = null; }
+  }
 
   degreeStats() {
     let open = 0;
@@ -1304,6 +1338,17 @@ export class MeshManager {
             // 4.161.0: the reserve flag is decided HERE from the local key
             // the signal arrived on, never from the payload (CH-1, CH3-1).
             const door = this._isDoorKey(from);
+            // DRB-2 (v0.6 check 8): a channel this node retired for capacity
+            // may not take a slot back inside the cooldown. Under a reserve
+            // policy only; a door key is the bridge's to judge (its identity
+            // cooldown), since a returning client arrives on a new key.
+            if (this._reserve && !door && this._cooldownActive(from)) {
+              const left = Math.min(30_000, Math.max(1000, this._cooldownLeftMs(from)));
+              this._reserveStats.refusedCooldown = (this._reserveStats.refusedCooldown ?? 0) + 1;
+              this._log('offer-refused', { from, why: 'cooldown', replacing, door, retryAfterMs: left });
+              this._sendReject(from, payload.attempt, 'cooldown', left);
+              return;
+            }
             const r = this._ledger.reserve({ cls: 'I', dir: 'in', attempt: payload.attempt ?? null, generation: this._generation, reserve: door ? 'door' : null });
             if (!r.ok) {
               const retryAfterMs = this._retryAfterFor(r.why, door);
@@ -1433,6 +1478,7 @@ export class MeshManager {
       cls: null,              // G1: the class this channel was reserved in ('M' | 'I' | null)
       reservation: null,      // G1: the ledger token held between reserve() and _attachPc's allocate()
       bindTimer: null,        // bind deadline (provisional policy's, or the every-channel one)
+      boundNodeId: null,      // the identity ledgerBind bound here (lower-case hex), null = unbound
       boundAt: 0,             // epoch ms the handshake bound an identity on this channel (ledgerBind); 0 = unbound
     };
   }
@@ -1582,7 +1628,7 @@ export class MeshManager {
       region:      this._degreeRegionOf(st.peerId),
       openedAt:    st.openedAt,
       rttMs:       this.getLatency(st.peerId),
-      inCooldown:  this._retiredRecently.has(st.peerId),
+      inCooldown:  this._cooldownActive(st.peerId, now),
       isProtected: !!this._degreeProtected(st.peerId, passId),
       cls:         this.classOf(st.peerId),   // G6
     })), { now, minUptimeMs: this._degreeMinUptime });
