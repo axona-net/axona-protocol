@@ -268,6 +268,50 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     await r2.peer.stop?.();
   }
 
+  console.log('P. the bridge\'s order, and the next name when one is dead');
+  {
+    const r = await makePeer(net, domain, { ...ARMED, bridgeReturn: BR({ trialBindMs: 400 }) });
+    fillTo(r, 10);
+    const bridgeId = craft(r, 1n << 250n);
+    const mk = (n) => r.big ^ (1n << 262n) ^ (1n << BigInt(n));
+    const dead1 = mk(21), dead2 = mk(22), live = mk(23), fourth = mk(24);
+    r.ctl.session = async () => ({ outcome: 'bound', bridgeId, sample: [toHex(dead1), toHex(dead2), toHex(live), toHex(fourth)], peersOffered: 4 });
+    const p = r.peer._bridgeReturnTick();
+    await wait(20);
+    check('P1 the first name in the bridge\'s order is dialled first', r.ctl.relay.length === 1 && r.ctl.relay[0] === toHex(dead1), r.ctl.relay.map((x) => x.slice(-4)).join(','));
+    r.peer._onNoPath(dead1, toHex(dead1), { kind: 'sdp-offer', attempt: 'a' }, 'not-sent');   // the offer found no path
+    await wait(20);
+    check('P2 a name whose offer found no path gives way to the next at once', r.ctl.relay.length === 2 && r.ctl.relay[1] === toHex(dead2) && r.peer._isReturnCandidate(dead2) && !r.peer._isReturnCandidate(dead1));
+    check('P3 the bridge no longer carries signals for the name given up', !r.peer._brVia.has(toHex(dead1)) && r.peer._brVia.has(toHex(dead2)) && r.peer._brVia.size === 1);
+    r.peer._onNoPath(dead2, toHex(dead2), { kind: 'sdp-offer', attempt: 'b' }, 'not-sent');
+    await wait(20);
+    check('P4 the third name is dialled', r.ctl.relay.length === 3 && r.ctl.relay[2] === toHex(live));
+    r.ctl.boundCb(live, 'mesh-p', 'inc-1');
+    const out = await p;
+    check('P5 the name that binds is kept; the dead ones cost under a second', out === 'promoted' && r.node.synaptome.has(live) && !r.node.synaptome.has(dead1) && !r.node.synaptome.has(dead2), out);
+    check('P6 the fourth name was never dialled', r.ctl.relay.length === 3 && !r.ctl.relay.includes(toHex(fourth)));
+    await r.peer.stop?.();
+    // Three dead names: three dials, no fourth, and the bridge channel is held to the end of the bound.
+    const r2 = await makePeer(net, domain, { ...ARMED, bridgeReturn: BR({ trialBindMs: 300 }) });
+    fillTo(r2, 10);
+    const b2 = craft(r2, 1n << 250n);
+    const mk2 = (n) => r2.big ^ (1n << 262n) ^ (1n << BigInt(n));
+    const names = [mk2(31), mk2(32), mk2(33), mk2(34)];
+    r2.ctl.session = async () => ({ outcome: 'bound', bridgeId: b2, sample: names.map((x) => toHex(x)), peersOffered: 4 });
+    const t0 = Date.now();
+    const p2 = r2.peer._bridgeReturnTick();
+    for (let i = 0; i < 3; i++) { await wait(20); r2.peer._onNoPath(names[i], toHex(names[i]), { kind: 'sdp-offer' }, 'not-sent'); }
+    await wait(20);
+    const heldMidway = !r2.ctl.closed.some((x) => x === b2) && r2.peer._brTrial !== null;
+    const out2 = await p2;
+    check('P7 at most three names in one return', r2.ctl.relay.length === 3 && !r2.ctl.relay.includes(toHex(names[3])), String(r2.ctl.relay.length));
+    check('P8 with nothing bound the bridge channel is held to the end of the bound, then given back', heldMidway && out2 === 'usable-sample' && Date.now() - t0 >= 280 && r2.ctl.closed.some((x) => x === b2), `${out2} ${Date.now() - t0} held ${heldMidway}`);
+    check('P9 the three bounds are one bound, not three', Date.now() - t0 < 300 + 250, String(Date.now() - t0));
+    await r2.peer.stop?.();
+    let threw = false; try { new AxonaPeer({ domain, node: r.node, nodeIdentity: r.id, transport: r.node.transport, bridgeReturn: { seeds: [A], maxCandidates: 0 } }); } catch { threw = true; }
+    check('P10 maxCandidates outside 1..8 refuses construction', threw);
+  }
+
   console.log('F. a verdict of promote; a bridge already held');
   {
     let asked = null;

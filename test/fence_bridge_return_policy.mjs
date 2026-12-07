@@ -169,6 +169,13 @@ console.log('E. the exploratory name');
   for (let i = 0; i < 2000; i++) { t += P; const c = chooseExploratory(fleet, { recent: r3, now: t, rnd }); if (c === null) nulls++; else r3.add(c, t); }
   check('E6 a 58-node fleet is never exhausted for ever', nulls < 2000 * 0.75 && chooseExploratory(fleet, { recent: r3, now: t + D.recentTtlMs + 1, rnd }) !== null, `nulls ${nulls}`);
   check('E7 a sample that is not an array gives null', chooseExploratory(null) === null && chooseExploratory({}) === null);
+  // PREFER THE BRIDGE'S ORDER: a bridge lists the peers it holds a channel to first.
+  const ordered = ['live1', 'live2', 'old1', 'old2'];
+  const firsts = new Set(); for (let i = 0; i < 100; i++) firsts.add(chooseExploratory(ordered, { rnd, prefer: 'first' }));
+  check('E8 prefer first: always the first eligible entry, never a later one', firsts.size === 1 && firsts.has('live1'));
+  check('E9 prefer first skips self, held and recent entries in order', chooseExploratory(['SELF', 'held', 'c-self-9', 'tried', 'next', 'last'], { self: 'self', isHeld: (x) => x === 'held', recent: (() => { const r = new RecentAttempts(); r.add('tried', 5); return r; })(), now: 6, rnd, prefer: 'first' }) === 'next');
+  const spread = new Set(); for (let i = 0; i < 200; i++) spread.add(chooseExploratory(ordered, { rnd }));
+  check('E10 without prefer the draw is still uniform over the eligible entries', spread.size === 4);
 }
 
 console.log('F. the counters');
