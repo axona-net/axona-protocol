@@ -361,9 +361,10 @@ export class AxonaPeer extends DHT {
     //                   the fallback or when it is the only seed
     //   periodMs, sessionMs, trialBindMs, reserve — see BRIDGE_RETURN_DEFAULTS
     //   decide          async ({ cand, bridgeId }) => 'promote' | 'release';
-    //                   the reach trial. Without one a bound candidate is
-    //                   released: an introduction is a reason to try a peer,
-    //                   never by itself a reason to keep it (5.6).
+    //                   the reach trial, asked ONLY when keeping the candidate
+    //                   would retire an incumbent. A candidate that fits a free
+    //                   slot is kept without it; with no free slot and no
+    //                   `decide` it is released (5.6).
     //   now, rnd, phaseMs — injected by fences
     this._brCfg = (bridgeReturn && typeof bridgeReturn === 'object') ? {
       periodMs:    bridgeReturn.periodMs    ?? BRIDGE_RETURN_DEFAULTS.periodMs,
@@ -2303,10 +2304,21 @@ export class AxonaPeer extends DHT {
     const didBind = await Promise.race([boundP, new Promise((resolve) => { timer = setTimeout(() => resolve(false), c.trialBindMs); if (typeof timer?.unref === 'function') timer.unref(); })]);
     clearTimeout(timer);
     if (didBind !== true || this._brStopped) return finish('usable-sample');
-    let verdict = 'release';
-    if (c.decide) { try { verdict = await c.decide({ cand, bridgeId, peer: this }); } catch { verdict = 'release'; } }
+    // THE VERDICT. An introduction is a reason to try a peer; it is never
+    // by itself a reason to retire one. So:
+    //   * a FREE slot: the candidate is kept. Nobody is retired, so no
+    //     evidence of added reach is owed, and this is the edge that joins
+    //     two halves when the table has room (the fill stops two short);
+    //   * no free slot: only `decide` (the reach trial) may rule a swap.
+    //     Without one the candidate is released and every incumbent stays.
+    let verdict = 'release', freeSlot = false;
+    try { const d = this.gatePreflight(cand); freeSlot = d?.admit === true && d.how !== 'gate-swap'; } catch { freeSlot = false; }
+    if (freeSlot) verdict = 'promote';
+    else if (c.decide) { try { verdict = await c.decide({ cand, bridgeId, peer: this }); } catch { verdict = 'release'; } }
     trial.done = true;                                                    // the hold ends; from here the gate rules as for any peer
     if (verdict === 'promote') {
+      // No await sits between the free-slot read above and this commit, so a
+      // free-slot verdict cannot turn into a swap here.
       let admitted = false; try { admitted = this._admitOrImprove(cand) === true; } catch { admitted = false; }
       if (admitted) return finish('promoted');
     }

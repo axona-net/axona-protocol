@@ -204,21 +204,55 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     await r.peer.stop?.();
   }
 
+  console.log('M. a free slot keeps the candidate; no free slot and no verdict releases it');
+  {
+    let asked = 0;
+    const r = await makePeer(net, domain, { ...ARMED, bridgeReturn: BR({ decide: async () => { asked++; return 'release'; } }) });
+    fillTo(r, 10);
+    const bridgeId = craft(r, 1n << 250n);
+    const cand = r.big ^ (1n << 262n) ^ (1n << 5n), candHex = toHex(cand);
+    r.ctl.session = async () => ({ outcome: 'bound', bridgeId, sample: [candHex], peersOffered: 1 });
+    const before = [...r.node.synaptome.keys()];
+    const p = r.peer._bridgeReturnTick();
+    await wait(30);
+    r.ctl.boundCb(cand, 'mesh-m', 'inc-1');
+    const out = await p;
+    check('M1 with room in the table the candidate is kept, and the reach trial is not asked', out === 'promoted' && r.node.synaptome.has(cand) && asked === 0, `${out} asked ${asked}`);
+    check('M2 nobody was retired for it', before.every((k) => r.node.synaptome.has(k)) && r.node.synaptome.size === before.length + 1 && !r.ctl.closed.some((x) => x === cand));
+    check('M3 the bridge channel the return opened is still given back', r.ctl.closed.some((x) => x === bridgeId));
+    await r.peer.stop?.();
+    // At the cap, a NEAR candidate is one the gate would admit by retiring a
+    // peer. Without a reach trial that swap must not happen.
+    const r2 = await makePeer(net, domain, { ...ARMED, bridgeReturn: BR() });
+    fillTo(r2, M - 1);
+    const b2 = craft(r2, 1n << 250n);
+    const near = r2.big ^ (1n << 9n), nearHex = toHex(near);
+    r2.ctl.session = async () => ({ outcome: 'bound', bridgeId: b2, sample: [nearHex], peersOffered: 1 });
+    const before2 = members(r2);
+    const p2 = r2.peer._bridgeReturnTick();
+    await wait(30);
+    check('M4 setup: at the cap the gate WOULD admit this candidate by a swap', r2.peer.gatePreflight(near).admit === true && r2.peer.gatePreflight(near).how === 'gate-swap', JSON.stringify(r2.peer.gatePreflight(near), (k, v) => (typeof v === 'bigint' ? 'big' : v)).slice(0, 160));
+    r2.ctl.boundCb(near, 'mesh-n', 'inc-1');
+    const out2 = await p2;
+    check('M5 no free slot and no reach trial: released, every incumbent kept', out2 === 'released' && members(r2) === before2 && r2.ctl.closed.some((x) => x === near), out2);
+    await r2.peer.stop?.();
+  }
+
   console.log('F. a verdict of promote; a bridge already held');
   {
     let asked = null;
     const r = await makePeer(net, domain, { ...ARMED, bridgeReturn: BR({ decide: async (x) => { asked = x; return 'promote'; } }) });
-    fillTo(r, 10);
+    fillTo(r, M - 1);
     const bridgeId = craft(r, 1n << 250n);
-    const candHex = hexOf(r, 92), cand = fromHex(candHex);
+    const cand = r.big ^ (1n << 11n), candHex = toHex(cand);   // near, at the cap: keeping it retires a peer, so the trial is asked
     r.ctl.session = async () => ({ outcome: 'already-held', bridgeId, sample: [candHex], peersOffered: 1 });
     const p = r.peer._bridgeReturnTick();
     await wait(30);
     r.ctl.boundCb(cand, 'mesh-y', 'inc-1');
     const out = await p;
     check('F1 the verdict is asked with the candidate and the bridge', asked !== null && asked.cand === cand && asked.bridgeId === bridgeId);
-    check('F2 promote admits the candidate through the gate', out === 'promoted' && r.node.synaptome.has(cand), out);
-    check('F3 a bridge this node already held is not closed', !r.ctl.closed.some((x) => x === bridgeId) && !r.ctl.closed.some((x) => x === cand));
+    check('F2 at the cap, a promote verdict admits the candidate through the gate, by a swap', out === 'promoted' && r.node.synaptome.has(cand) && r.node.synaptome.size === M, `${out} size ${r.node.synaptome.size}`);
+    check('F3 a bridge this node already held is not closed, nor the promoted candidate', !r.ctl.closed.some((x) => x === bridgeId) && !r.ctl.closed.some((x) => x === cand));
     await r.peer.stop?.();
   }
 
@@ -227,7 +261,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     const r = await makePeer(net, domain, { ...ARMED, bridgeReturn: BR() });
     fillTo(r, 10);
     const bridgeId = craft(r, 1n << 250n);
-    const candHex = hexOf(r, 93);
+    const candHex = toHex(r.big ^ (1n << 262n) ^ (1n << 6n));
     r.ctl.session = async () => ({ outcome: 'bound', bridgeId, sample: [candHex], peersOffered: 1 });
     const before = members(r);
     const t0 = Date.now();
