@@ -2334,7 +2334,12 @@ export class AxonaPeer extends DHT {
   _brRelease(id) {
     let ok = false; try { ok = this.mayRetire(id).ok === true; } catch { ok = false; }
     if (!ok) { this._emitLog?.('info', 'bridge-return-release-blocked', { peer: toHex(id).slice(0, 10) }); return false; }
-    try { const p = this._node?.transport?.closeConnection?.(id); p?.catch?.(() => { /* best-effort */ }); } catch { /* closing */ }
+    // The table entry goes with the channel, as at the gate's swap: a member
+    // with no channel is a dead hop every lookup would have to step around.
+    const node = this._node;
+    node?.synaptome?.delete(id);
+    node?.connections?.delete(id);
+    try { const p = node?.transport?.closeConnection?.(id); p?.catch?.(() => { /* best-effort */ }); } catch { /* closing */ }
     return true;
   }
 

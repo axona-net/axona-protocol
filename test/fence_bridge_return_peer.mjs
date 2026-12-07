@@ -189,12 +189,13 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     await r.peer._relayMeshSignal(cand, candHex, { kind: 'sdp-offer', attempt: 'a-1' });
     check('I1 a signal to the candidate is routed with the bridge as its first hop', routed !== null && routed.to === cand && Array.isArray(routed.opts?.rpath) && routed.opts.rpath[0] === toHex(bridgeId) && routed.opts.rpath[1] === candHex, JSON.stringify(routed?.opts));
     r.ctl.boundCb(cand, 'mesh-x', 'inc-1');                 // the candidate binds
+    const heldNotAdmitted = !r.node.synaptome.has(cand) && members(r) === before;   // read in the same step as the bind, before the verdict
     await wait(10);
-    check('E3 bound, the candidate is HELD: not a member, and no incumbent was touched', !r.node.synaptome.has(cand) && members(r) === before);
+    check('E3 bound, the candidate is HELD: not a member, and no incumbent was touched', heldNotAdmitted && !r.node.synaptome.has(cand));
     const out = await p;
     check('E4 without a verdict it is released and its channel closed', out === 'released' && r.ctl.closed.some((x) => x === cand), `${out} closed ${r.ctl.closed.length}`);
-    check('E5 the channel the return opened to the bridge is given back', r.ctl.closed.some((x) => x === bridgeId));
-    check('E6 every incumbent is still held', members(r) === before && r.node.synaptome.size === M);
+    check('E5 the channel the return opened to the bridge is given back, and its table entry with it', r.ctl.closed.some((x) => x === bridgeId) && !r.node.synaptome.has(bridgeId));
+    check('E6 every other incumbent is still held', before.split(',').filter((k) => k !== String(bridgeId)).every((k) => r.node.synaptome.has(BigInt(k))) && r.node.synaptome.size === M - 1);
     check('J2 after the trial the bridge is not on service duty', r.peer.retentionOf(bridgeId).service === false);
     routed = null;
     r.peer._relayReachable = async () => false;             // the own lookup cannot find it
@@ -218,8 +219,8 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     r.ctl.boundCb(cand, 'mesh-m', 'inc-1');
     const out = await p;
     check('M1 with room in the table the candidate is kept, and the reach trial is not asked', out === 'promoted' && r.node.synaptome.has(cand) && asked === 0, `${out} asked ${asked}`);
-    check('M2 nobody was retired for it', before.every((k) => r.node.synaptome.has(k)) && r.node.synaptome.size === before.length + 1 && !r.ctl.closed.some((x) => x === cand));
-    check('M3 the bridge channel the return opened is still given back', r.ctl.closed.some((x) => x === bridgeId));
+    check('M2 nobody was retired for it', before.filter((k) => k !== bridgeId).every((k) => r.node.synaptome.has(k)) && r.node.synaptome.size === before.length && !r.ctl.closed.some((x) => x === cand));
+    check('M3 the bridge channel the return opened is still given back', r.ctl.closed.some((x) => x === bridgeId) && !r.node.synaptome.has(bridgeId));
     await r.peer.stop?.();
     // At the cap, a NEAR candidate is one the gate would admit by retiring a
     // peer. Without a reach trial that swap must not happen.
@@ -234,7 +235,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     check('M4 setup: at the cap the gate WOULD admit this candidate by a swap', r2.peer.gatePreflight(near).admit === true && r2.peer.gatePreflight(near).how === 'gate-swap', JSON.stringify(r2.peer.gatePreflight(near), (k, v) => (typeof v === 'bigint' ? 'big' : v)).slice(0, 160));
     r2.ctl.boundCb(near, 'mesh-n', 'inc-1');
     const out2 = await p2;
-    check('M5 no free slot and no reach trial: released, every incumbent kept', out2 === 'released' && members(r2) === before2 && r2.ctl.closed.some((x) => x === near), out2);
+    check('M5 no free slot and no reach trial: released, every other incumbent kept', out2 === 'released' && before2.split(',').filter((k) => k !== String(b2)).every((k) => r2.node.synaptome.has(BigInt(k))) && r2.node.synaptome.size === M - 1 && !r2.node.synaptome.has(near) && r2.ctl.closed.some((x) => x === near), out2);
     await r2.peer.stop?.();
   }
 
@@ -267,7 +268,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     const t0 = Date.now();
     const out = await r.peer._bridgeReturnTick();
     check('G1 no bind inside the trial\'s bound: counted as usable-sample', out === 'usable-sample' && Date.now() - t0 >= 140 && Date.now() - t0 < 1500, `${out} ${Date.now() - t0}`);
-    check('G2 nothing was kept and the bridge channel was given back', members(r) === before && r.ctl.closed.some((x) => x === bridgeId) && r.peer._brTrial === null && r.peer._brVia.size === 0);
+    check('G2 nothing was kept and the bridge channel was given back', before.split(',').filter((k) => k !== String(bridgeId)).every((k) => r.node.synaptome.has(BigInt(k))) && r.node.synaptome.size === before.split(',').length - 1 && r.ctl.closed.some((x) => x === bridgeId) && r.peer._brTrial === null && r.peer._brVia.size === 0);
     r.ctl.returns.length = 0; r.ctl.relay.length = 0;
     await r.peer._bridgeReturnTick();
     check('G3 next period the same name is not tried again (the recent set)', r.ctl.relay.length === 0 && r.peer._brStats.outcomes.hello === 1 && r.peer._brRecent.has(candHex, Date.now()) && r.peer._brRecent.size === 1, r.ctl.relay.join(','));
