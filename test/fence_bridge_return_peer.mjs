@@ -239,6 +239,35 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     await r2.peer.stop?.();
   }
 
+  console.log('N. a relay without the admission gate');
+  {
+    const r = await makePeer(net, domain, { bridgeReturn: BR() });
+    check('N0 no gate, no fill: the return is still armed and the ceiling is M − 2', r.peer._gateCfg == null && r.peer._bridgeReturnArmed() && r.peer._fillCap() === M - 2);
+    fillTo(r, 10);
+    const bridgeId = craft(r, 1n << 250n);
+    const cand = r.big ^ (1n << 262n) ^ (1n << 13n), candHex = toHex(cand);
+    r.ctl.session = async () => ({ outcome: 'bound', bridgeId, sample: [candHex], peersOffered: 1 });
+    const before = [...r.node.synaptome.keys()].filter((k) => k !== bridgeId);
+    const p = r.peer._bridgeReturnTick();
+    await wait(30);
+    r.ctl.boundCb(cand, 'mesh-u', 'inc-1');
+    const out = await p;
+    check('N1 below the cap the candidate is kept and nobody is retired', out === 'promoted' && r.node.synaptome.has(cand) && before.every((k) => r.node.synaptome.has(k)), out);
+    await r.peer.stop?.();
+    const r2 = await makePeer(net, domain, { bridgeReturn: BR() });
+    fillTo(r2, M - 1);
+    const b2 = craft(r2, 1n << 250n);
+    const c2 = r2.big ^ (1n << 262n) ^ (1n << 14n);
+    r2.ctl.session = async () => ({ outcome: 'bound', bridgeId: b2, sample: [toHex(c2)], peersOffered: 1 });
+    const before2 = [...r2.node.synaptome.keys()].filter((k) => k !== b2);
+    const p2 = r2.peer._bridgeReturnTick();
+    await wait(30);
+    r2.ctl.boundCb(c2, 'mesh-v', 'inc-1');
+    const out2 = await p2;
+    check('N2 at the cap it is released and every other incumbent stays', out2 === 'released' && !r2.node.synaptome.has(c2) && before2.every((k) => r2.node.synaptome.has(k)), out2);
+    await r2.peer.stop?.();
+  }
+
   console.log('F. a verdict of promote; a bridge already held');
   {
     let asked = null;

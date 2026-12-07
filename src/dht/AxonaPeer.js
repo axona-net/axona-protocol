@@ -2312,15 +2312,22 @@ export class AxonaPeer extends DHT {
     //   * no free slot: only `decide` (the reach trial) may rule a swap.
     //     Without one the candidate is released and every incumbent stays.
     let verdict = 'release', freeSlot = false;
-    try { const d = this.gatePreflight(cand); freeSlot = d?.admit === true && d.how !== 'gate-swap'; } catch { freeSlot = false; }
+    // With the admission gate armed the gate says whether a slot is free; a
+    // relay without the gate has the plain rule, a table below its cap.
+    try {
+      if (this._gateCfg) { const d = this.gatePreflight(cand); freeSlot = d?.admit === true && d.how !== 'gate-swap'; }
+      else freeSlot = node.synaptome.size < this._capM();
+    } catch { freeSlot = false; }
     if (freeSlot) verdict = 'promote';
     else if (c.decide) { try { verdict = await c.decide({ cand, bridgeId, peer: this }); } catch { verdict = 'release'; } }
     trial.done = true;                                                    // the hold ends; from here the gate rules as for any peer
     if (verdict === 'promote') {
-      // No await sits between the free-slot read above and this commit, so a
+      // The ordinary admission path for a bound peer, now that the hold is
+      // over: the gate when it is armed, the legacy insert when it is not. No
+      // await sits between the free-slot read above and this commit, so a
       // free-slot verdict cannot turn into a swap here.
-      let admitted = false; try { admitted = this._admitOrImprove(cand) === true; } catch { admitted = false; }
-      if (admitted) return finish('promoted');
+      try { this._seedSynaptomeWithSponsor(cand); } catch { /* not admitted */ }
+      if (node.synaptome.has(cand)) return finish('promoted');
     }
     this._brRelease(cand);
     return finish('released');
