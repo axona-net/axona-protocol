@@ -4,8 +4,8 @@
   "count": 48,
   "sites": [
     {
-      "identity": "dht/AxonaPeer.js:1003|lookup_step|request|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1003",
+      "identity": "dht/AxonaPeer.js:1047|lookup_step|request|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1047",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lookup_step",
@@ -14,8 +14,8 @@
       "rowType": "dht:lookup_step"
     },
     {
-      "identity": "dht/AxonaPeer.js:1026|lookup_walk|request|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1026",
+      "identity": "dht/AxonaPeer.js:1070|lookup_walk|request|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1070",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lookup_walk",
@@ -24,8 +24,8 @@
       "rowType": "dht:lookup_walk"
     },
     {
-      "identity": "dht/AxonaPeer.js:1047|lookup_done|notification|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1047",
+      "identity": "dht/AxonaPeer.js:1091|lookup_done|notification|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1091",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lookup_done",
@@ -34,8 +34,8 @@
       "rowType": "dht:lookup_done"
     },
     {
-      "identity": "dht/AxonaPeer.js:1053|lookahead_probe|request|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1053",
+      "identity": "dht/AxonaPeer.js:1097|lookahead_probe|request|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1097",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lookahead_probe",
@@ -44,8 +44,8 @@
       "rowType": "dht:lookahead_probe"
     },
     {
-      "identity": "dht/AxonaPeer.js:1085|reinforce|notification|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1085",
+      "identity": "dht/AxonaPeer.js:1129|reinforce|notification|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1129",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "reinforce",
@@ -54,8 +54,8 @@
       "rowType": "dht:reinforce"
     },
     {
-      "identity": "dht/AxonaPeer.js:1113|triadic_introduce|notification|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1113",
+      "identity": "dht/AxonaPeer.js:1157|triadic_introduce|notification|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1157",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "triadic_introduce",
@@ -64,8 +64,8 @@
       "rowType": "dht:triadic_introduce"
     },
     {
-      "identity": "dht/AxonaPeer.js:1122|hop_cache|notification|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1122",
+      "identity": "dht/AxonaPeer.js:1166|hop_cache|notification|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1166",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "hop_cache",
@@ -74,8 +74,8 @@
       "rowType": "dht:hop_cache"
     },
     {
-      "identity": "dht/AxonaPeer.js:1123|lateral_spread|notification|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1123",
+      "identity": "dht/AxonaPeer.js:1167|lateral_spread|notification|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1167",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lateral_spread",
@@ -84,8 +84,8 @@
       "rowType": "dht:lateral_spread"
     },
     {
-      "identity": "dht/AxonaPeer.js:1134|presence|notification|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1134",
+      "identity": "dht/AxonaPeer.js:1178|presence|notification|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1178",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "presence",
@@ -94,8 +94,8 @@
       "rowType": "dht:presence"
     },
     {
-      "identity": "dht/AxonaPeer.js:1181|peer-leaving|notification|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1181",
+      "identity": "dht/AxonaPeer.js:1225|peer-leaving|notification|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1225",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "peer-leaving",
@@ -104,8 +104,8 @@
       "rowType": "dht:peer-leaving"
     },
     {
-      "identity": "dht/AxonaPeer.js:1216|local_probe|request|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1216",
+      "identity": "dht/AxonaPeer.js:1260|local_probe|request|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1260",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "local_probe",
@@ -114,8 +114,8 @@
       "rowType": "dht:local_probe"
     },
     {
-      "identity": "dht/AxonaPeer.js:1240|find_closest_set|request|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1240",
+      "identity": "dht/AxonaPeer.js:1284|find_closest_set|request|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1284",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "find_closest_set",
@@ -124,8 +124,8 @@
       "rowType": "dht:find_closest_set"
     },
     {
-      "identity": "dht/AxonaPeer.js:1269|peer_exchange|request|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1269",
+      "identity": "dht/AxonaPeer.js:1313|peer_exchange|request|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1313",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "peer_exchange",
@@ -134,8 +134,8 @@
       "rowType": "dht:peer_exchange"
     },
     {
-      "identity": "dht/AxonaPeer.js:1299|route_msg|request|this._b5door",
-      "callSite": "dht/AxonaPeer.js:1299",
+      "identity": "dht/AxonaPeer.js:1343|route_msg|request|this._b5door",
+      "callSite": "dht/AxonaPeer.js:1343",
       "primitive": "registerFrame",
       "receiver": "this._b5door",
       "wire": "route_msg",
@@ -144,8 +144,8 @@
       "rowType": "dht:route_msg"
     },
     {
-      "identity": "dht/AxonaPeer.js:1539|mesh:signal|routed|this._b3door",
-      "callSite": "dht/AxonaPeer.js:1539",
+      "identity": "dht/AxonaPeer.js:1583|mesh:signal|routed|this._b3door",
+      "callSite": "dht/AxonaPeer.js:1583",
       "primitive": "registerFrame",
       "receiver": "this._b3door",
       "wire": "mesh:signal",
@@ -154,8 +154,8 @@
       "rowType": "mesh:signal-routed"
     },
     {
-      "identity": "dht/AxonaPeer.js:5122|axona:direct|request|this._b6door",
-      "callSite": "dht/AxonaPeer.js:5122",
+      "identity": "dht/AxonaPeer.js:5319|axona:direct|request|this._b6door",
+      "callSite": "dht/AxonaPeer.js:5319",
       "primitive": "registerFrame",
       "receiver": "this._b6door",
       "wire": "axona:direct",
@@ -164,8 +164,8 @@
       "rowType": "direct:axona-direct-request"
     },
     {
-      "identity": "dht/AxonaPeer.js:5138|axona:direct|notification|this._b6door",
-      "callSite": "dht/AxonaPeer.js:5138",
+      "identity": "dht/AxonaPeer.js:5335|axona:direct|notification|this._b6door",
+      "callSite": "dht/AxonaPeer.js:5335",
       "primitive": "registerFrame",
       "receiver": "this._b6door",
       "wire": "axona:direct",
@@ -174,8 +174,8 @@
       "rowType": "direct:axona-direct-notify"
     },
     {
-      "identity": "dht/AxonaPeer.js:5742|__tunneled_direct__|routed|peer._b6door",
-      "callSite": "dht/AxonaPeer.js:5742",
+      "identity": "dht/AxonaPeer.js:5939|__tunneled_direct__|routed|peer._b6door",
+      "callSite": "dht/AxonaPeer.js:5939",
       "primitive": "registerFrame",
       "receiver": "peer._b6door",
       "wire": "__tunneled_direct__",
@@ -434,8 +434,8 @@
       "rowType": "pubsub:rehome"
     },
     {
-      "identity": "transport/web/index.js:1243|hello|notification|composite._b2door",
-      "callSite": "transport/web/index.js:1243",
+      "identity": "transport/web/index.js:1253|hello|notification|composite._b2door",
+      "callSite": "transport/web/index.js:1253",
       "primitive": "registerFrame",
       "receiver": "composite._b2door",
       "wire": "hello",
@@ -444,8 +444,8 @@
       "rowType": "transport:hello"
     },
     {
-      "identity": "transport/web/index.js:1244|hello-ack|notification|composite._b2door",
-      "callSite": "transport/web/index.js:1244",
+      "identity": "transport/web/index.js:1254|hello-ack|notification|composite._b2door",
+      "callSite": "transport/web/index.js:1254",
       "primitive": "registerFrame",
       "receiver": "composite._b2door",
       "wire": "hello-ack",
@@ -454,8 +454,8 @@
       "rowType": "transport:hello-ack"
     },
     {
-      "identity": "transport/web/index.js:1286|hello|notification|composite._b3door",
-      "callSite": "transport/web/index.js:1286",
+      "identity": "transport/web/index.js:1296|hello|notification|composite._b3door",
+      "callSite": "transport/web/index.js:1296",
       "primitive": "registerFrame",
       "receiver": "composite._b3door",
       "wire": "hello",
@@ -464,8 +464,8 @@
       "rowType": "mesh:hello"
     },
     {
-      "identity": "transport/web/index.js:1287|hello-sig|notification|composite._b3door",
-      "callSite": "transport/web/index.js:1287",
+      "identity": "transport/web/index.js:1297|hello-sig|notification|composite._b3door",
+      "callSite": "transport/web/index.js:1297",
       "primitive": "registerFrame",
       "receiver": "composite._b3door",
       "wire": "hello-sig",
@@ -474,8 +474,8 @@
       "rowType": "mesh:hello-sig"
     },
     {
-      "identity": "transport/web/index.js:1291|cap-attest|notification|composite._b2door",
-      "callSite": "transport/web/index.js:1291",
+      "identity": "transport/web/index.js:1301|cap-attest|notification|composite._b2door",
+      "callSite": "transport/web/index.js:1301",
       "primitive": "registerFrame",
       "receiver": "composite._b2door",
       "wire": "cap-attest",

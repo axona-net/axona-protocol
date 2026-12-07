@@ -105,7 +105,7 @@ console.log('fence_close_class_matrix: elective sites consult the policy; resour
 {
   const src = readFileSync(new URL('../src/dht/AxonaPeer.js', import.meta.url), 'utf8');
   const calls = src.match(/this\.mayRetire\(/g) ?? [];
-  check('B1 mayRetire is called at exactly three sites (refuse-grace, the grace pick, the swap victim)', calls.length === 3, `found ${calls.length}`);
+  check('B1 mayRetire is called at exactly four sites (refuse-grace, the grace pick, the swap victim, and the bridge return\'s release, 4.163.0)', calls.length === 4, `found ${calls.length}`);
   const i0 = src.indexOf('transport.setObligedPeers(() => {');
   const body = src.slice(i0, src.indexOf('});', i0));
   check('B2 the transport\'s obliged-peers reader returns protectedPeers() (the union), not obligedPeers() (duties alone)', i0 > 0 && /this\.protectedPeers\(\)/.test(body) && !/obligedPeers\(\)/.test(body));
