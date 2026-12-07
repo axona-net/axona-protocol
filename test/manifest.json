@@ -1820,6 +1820,11 @@
       "file": "fence_bridge_return_policy.mjs",
       "class": "default",
       "note": "4.163.0, Bridge-Return v0.4 item 5, the POLICY only (no socket, no timer; fake clock and a seeded random source). A: one stable phase per node, missed ticks skipped, ticks one period apart. B: the first bridge is never the pick while another seed is usable, picks spread across the other seeds, the first bridge is the one fallback; 100 directory entries beside 2 seeds give 0 picks outside the seeds. C: cooldown 1, 2, 4 periods to a 6 h ceiling; a cooling seed does not stall the other. D: the book refuses timestamp 0, a future stamp and an old stamp at ingest and at read; a partial replay never shrinks it; a saved book reloads through the same checks and holds no node id. E: the exploratory name is never self, held, the bridge handle or recently tried, and the recent set is bounded. Mutants not yet run."
+    },
+    {
+      "file": "fence_bridge_return_session.mjs",
+      "class": "default",
+      "note": "4.163.0, Bridge-Return v0.4 5.2, the RETURN SESSION of the web transport, against two scripted fake bridges keyed by URL. A: the client-hello goes out on a second socket; the first bridge's socket sends nothing and its state does not move. B: ONE offer, to the bridge's own handle, on the return socket; no door client dialled; the kernel's peer-list handlers hear nothing; the return welcome's TURN credential is not installed. C: c7 of both bridges are two connections (the dial lives under a minted key). D: bound, with the bridge id and the sample. E: a bridge already held is recognised by its verified, unanswered hello and not dialled. F: no-hello and hello at the deadline; a half-open dial is removed. G: after the session a signal for its key is not sent anywhere. H: no overlap; stop() ends a session. I: a signal from any other handle is ignored. Mutants run 2026-12-07, each caught: no return routing (B1 C2 I1); sample handed to mesh.onPeerList (B2); bare handle as mesh key (B1 C2 I1); no already-held check (E2); no teardown of an unbound dial (F4); no overlap guard (A1 B1 C2 I1 H1); foreign signals accepted (I1); welcome logged as the primary's (B4)."
     }
   ]
 }
