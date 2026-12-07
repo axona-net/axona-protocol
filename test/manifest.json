@@ -1815,6 +1815,11 @@
       "file": "fence_bridge_island.mjs",
       "class": "default",
       "note": "4.162.0, the #council root split of 2026-12-02/03 (a restarted bridge became an island; both production bridges' fills had stopped: east 10 of 50, west 3 of 50, cache 64 of 64). A: CompositeTransport.setSignalRelay keeps the kernel's mesh signal relay and hands it to every sub with the hook, including one added later (a bridge adds its mesh after peer.start()); null clears; a non-function refuses. B: a sendSignal that answers false ends the offer at once as 'not-sent' (offer-not-sent, no deadline); the kernel releases the token, counts no attempt and applies the path backoff; a transport that answers nothing behaves as before. C: a full fill cache evicts the OLDEST EXHAUSTED candidate for a new nominee, never one still on its schedule; the fill then dials and admits. D: expiryRefill is on for every armed peer (was tied to NO_PATH_DEFER). Before the fix A1, A2, C2, C3 failed on 4.160.0. Mutants (run 2026-12-03): drop the late-sub hand-over -> A2; ignore a not-sent offer -> B1, B2; never evict -> C2, C3, C4; tie the refill to NO_PATH_DEFER -> D1. B7-B9 (Aster a14617db): the real web transport on a fake socket; a bridge send that THROWS answers false, as the no-path drop does (mutant: drop that return -> B8)."
+    },
+    {
+      "file": "fence_bridge_return_policy.mjs",
+      "class": "default",
+      "note": "4.163.0, Bridge-Return v0.4 item 5, the POLICY only (no socket, no timer; fake clock and a seeded random source). A: one stable phase per node, missed ticks skipped, ticks one period apart. B: the first bridge is never the pick while another seed is usable, picks spread across the other seeds, the first bridge is the one fallback; 100 directory entries beside 2 seeds give 0 picks outside the seeds. C: cooldown 1, 2, 4 periods to a 6 h ceiling; a cooling seed does not stall the other. D: the book refuses timestamp 0, a future stamp and an old stamp at ingest and at read; a partial replay never shrinks it; a saved book reloads through the same checks and holds no node id. E: the exploratory name is never self, held, the bridge handle or recently tried, and the recent set is bounded. Mutants not yet run."
     }
   ]
 }
