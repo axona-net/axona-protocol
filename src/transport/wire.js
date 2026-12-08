@@ -79,6 +79,74 @@ export function utf8Bytes(s) { return _wireEnc.encode(s).length; }
  */
 export function wireBodyBytes(json) { return utf8Bytes(JSON.stringify(json)); }
 
+// ── 4.164.0: cutting what the kernel builds from a cache ──────────────────
+// WIRE_FRAME_TARGET — what the kernel's own builders pack to (REPLICATE,
+// HANDOFF, the answer to a pull, a replay to a subscriber). Under the ceiling
+// so a frame of many small messages leaves room, and so a channel's send queue
+// holds several frames where it held one. ONE message larger than the target
+// rides alone, up to the ceiling. Wire-Frame-Bound v0.5 proposed 16 KiB and
+// recorded Orion's measurement that 32 to 48 KiB is flat with a bounded queue.
+export const WIRE_FRAME_TARGET = 32 * 1024;
+/** Bytes of entries one packed frame may carry, before its own fixed fields. */
+export const WIRE_PACK_BODY = WIRE_FRAME_TARGET - WIRE_FRAME_RESERVE;
+
+/**
+ * wireBodyBytes without building the string: the UTF-8 bytes JSON.stringify(s)
+ * would produce, counted from the code units. Equal to wireBodyBytes(s) for
+ * every string (test/fence_wire_frame_parts.mjs checks it on hostile input).
+ */
+export function wireStringBytes(s) {
+  let n = 2;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) {
+      if (c === 0x22 || c === 0x5c) n += 2;
+      else if (c >= 0x20) n += 1;
+      else n += (c === 8 || c === 9 || c === 10 || c === 12 || c === 13) ? 2 : 6;
+    } else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      const d = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (d >= 0xdc00 && d <= 0xdfff) { n += 4; i++; } else n += 6;   // a lone surrogate is written \udXXX
+    } else if (c >= 0xdc00 && c <= 0xdfff) n += 6;
+    else n += 3;
+  }
+  return n;
+}
+/**
+ * What one entry of a `msgs` or `dels` list costs inside a frame, with its
+ * comma. An entry is an object nested in the payload, so its cost is the bytes
+ * of its own JSON. A cache entry's body (`json`) is counted without building
+ * a second copy of it. Reads a few bytes high, never low.
+ */
+export function wireEntryBytes(e) {
+  if (e && typeof e === 'object' && typeof e.json === 'string') {
+    return wireStringBytes(e.json) + utf8Bytes(JSON.stringify({ ...e, json: '' }, bigintReplacer)) + 1;
+  }
+  return utf8Bytes(JSON.stringify(e, bigintReplacer)) + 1;
+}
+/**
+ * Cut one push into parts. `dels` go FIRST and `msgs` after, in order, so a
+ * deletion is never applied after the body it retracts when parts arrive in
+ * the order they were sent. Part 1 has `firstBudget` bytes of entries and each
+ * later part `budget`. An entry larger than the budget rides alone: nothing is
+ * dropped here, and a frame that ends over the ceiling is the door's to report.
+ * Always returns at least one part, so an empty push stays one empty frame.
+ * @returns {{msgs: object[], dels: object[]}[]}
+ */
+export function packWireParts(msgs, dels, firstBudget, budget, costOf = wireEntryBytes) {
+  const parts = [];
+  let cur = { msgs: [], dels: [] }, used = 0, room = firstBudget;
+  const put = (key, e) => {
+    const c = costOf(e);
+    if (used > 0 && used + c > room) { parts.push(cur); cur = { msgs: [], dels: [] }; used = 0; room = budget; }
+    cur[key].push(e); used += c;
+  };
+  for (const d of (dels || [])) put('dels', d);
+  for (const m of (msgs || [])) put('msgs', m);
+  parts.push(cur);
+  return parts;
+}
+
 // MAX_FRAME_BYTES — the transport contract's HARD pre-parse ceiling on a single
 // inbound wire frame, in UTF-8 BYTES. This is the frame/envelope guard that the
 // decoders (node/index.js, web/index.js, web/mesh.js) own; it is NOT the

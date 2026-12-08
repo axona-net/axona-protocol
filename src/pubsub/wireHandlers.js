@@ -19,6 +19,7 @@ import {
   METRICS_PUB_MS, METRICS_COALESCE_MS,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
+import { utf8Bytes, wireEntryBytes, packWireParts, WIRE_PACK_BODY } from '../transport/wire.js';
 // Step-down hold re-entry guard (see _holdIntercept, 4.102.0): how long a
 // forward's return nonce is remembered, and how many may be outstanding.
 // 4.160.0 REPLICATE DELTA: the eager (per-write) cohort replicate. Armed, it may
@@ -1126,7 +1127,24 @@ export const wireHandlersMethods = {
         { topic: payload.topicId.slice(0, 12), held, sent, missing: sent - held });
       return 'consumed';                    // deliberately NOT added to _handoffAcked
     }
-    this._handoffAcked?.add(lc(payload.topicId));
+    // 4.164.0 A CUT HANDOFF is acked only when every part of THIS transfer was
+    // acknowledged in full. The heir echoes the transfer id and the part. An ack
+    // that names another transfer, or names none while a cut transfer is out (an
+    // heir on a kernel before 4.164.0 ingests every part and acks each without
+    // saying which), credits nothing: the topic stays unacked and the retry
+    // rounds and the cohort spray run, which is the safe side.
+    const key = lc(payload.topicId);
+    const x = this._handoffXfer?.get(key);
+    if (x) {
+      if (payload.xfer !== x.xfer || !Number.isInteger(payload.part) || payload.part < 1 || payload.part > x.of) {
+        this._log('info', 'handoff-ack-not-this-transfer', { topic: payload.topicId.slice(0, 12), part: Number.isInteger(payload.part) ? payload.part : null, of: x.of });
+        return 'consumed';
+      }
+      x.got.add(payload.part);
+      if (x.got.size < x.of) return 'consumed';
+      this._handoffXfer.delete(key);
+    }
+    this._handoffAcked?.add(key);
     return 'consumed';
   },
 
@@ -1441,6 +1459,7 @@ export const wireHandlersMethods = {
     const gx = { ...(genT ? { gen: genT } : {}), ...(this._topicLifetime && attach ? { attach } : {}) };
     let batch = [], bytes = 0, sent = false;
     const inBatch = new Set();
+    const room = Math.max(1024, WIRE_PACK_BODY - utf8Bytes(JSON.stringify({ topicId: idHex(role.topicId), from: idHex(this.nodeId), ...gx })));
     const flush = () => {
       if (!batch.length) return;
       sent = true;
@@ -1451,16 +1470,22 @@ export const wireHandlersMethods = {
     };
     for (const c of role.cache) {
       if (c.publishTs <= sinceTs) continue;
-      if (bytes + c.bytes > REPLAY_CHUNK_BYTES) flush();
-      batch.push({ json: c.json, publishTs: c.publishTs, msgId: c.msgId, seq: c.seq });
+      // 4.164.0: the batch is budgeted by what it costs ON THE WIRE (UTF-8 bytes,
+      // the body's escaping included), to the frame target. It was 96 KiB of
+      // body length, which left as a frame of up to about 229 KB.
+      const e = { json: c.json, publishTs: c.publishTs, msgId: c.msgId, seq: c.seq };
+      const cost = wireEntryBytes(e);
+      if (batch.length && bytes + cost > room) flush();
+      batch.push(e);
       inBatch.add(c.msgId);
-      bytes += c.bytes;
+      bytes += cost;
     }
     if (latest && role.cache.length) {               // ensure the current value rides along
       const newest = role.cache[role.cache.length - 1];
       if (!inBatch.has(newest.msgId)) {
-        if (bytes + newest.bytes > REPLAY_CHUNK_BYTES) flush();
-        batch.push({ json: newest.json, publishTs: newest.publishTs, msgId: newest.msgId, seq: newest.seq });
+        const e = { json: newest.json, publishTs: newest.publishTs, msgId: newest.msgId, seq: newest.seq };
+        if (batch.length && bytes + wireEntryBytes(e) > room) flush();
+        batch.push(e);
       }
     }
     flush();
@@ -1481,7 +1506,12 @@ export const wireHandlersMethods = {
     if (dels.length) {
       sent = true;
       if (isSelf) for (const dm of dels) this._deliverKillToApp(role.topicId, dm.msgId, dm.killTs, dm.seq);
-      else this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: dels, ...gx });
+      else {
+        // 4.164.0: the tombstone batch had no budget at all. Cut to the target.
+        for (const part of packWireParts(dels, [], room, room)) {
+          this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: part.msgs, ...gx });
+        }
+      }
     }
     if (ping && !sent && !isSelf) {                    // repin even with no history
       this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: [], ...gx });

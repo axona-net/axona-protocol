@@ -1470,6 +1470,7 @@ export const repairPlaneMethods = {
     if (typeof this.dht.findKClosest !== 'function') return;
     const sleep = (ms) => new Promise(r => setTimeout(r, ms));
     this._handoffAcked = new Set();
+    this._handoffXfer = new Map();          // 4.164.0: cut handoffs out, by topic (syncEngine._syncPush)
 
     // Phase A — resolve heirs, PARALLEL with bounded concurrency. This used to
     // be one topic at a time — one iterative network lookup each — so a burst

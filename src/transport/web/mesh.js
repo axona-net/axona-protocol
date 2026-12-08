@@ -210,7 +210,7 @@ function extractFingerprint(sdp) {
 // BigInt-aware JSON codec — shared by every channel so the wire
 // format stays consistent across WebRTC data channels and the bridge
 // WebSocket.
-import { bigintReplacer, bigintReviver } from '../wire.js';
+import { bigintReplacer, bigintReviver, utf8Bytes, WIRE_FRAME_CEILING } from '../wire.js';
 // Bounded mesh degree (4.95.0) — the pure choice of which channel to release.
 import { selectMeshRetire } from './mesh_degree.js';
 import { ChannelLedger } from './channel_ledger.js';
@@ -664,7 +664,39 @@ export class MeshManager {
     // node IDs through req/res/ntf bodies; native JSON.stringify
     // throws on BigInts.  Serialise as "<digits>n" suffixed strings;
     // the receiver's dc.onmessage parses with the inverse reviver.
-    state.dc.send(JSON.stringify(payload, bigintReplacer));
+    const text = JSON.stringify(payload, bigintReplacer);
+    // 4.164.0 THE DOOR COUNTS. Every frame the kernel builds is meant to be at
+    // or under WIRE_FRAME_CEILING. This does NOT refuse one that is over: the
+    // merge export and any producer not yet inventoried still send frames that
+    // channels carry today, and refusing them would lose what now arrives. It
+    // names them, by type, at most once a minute each, so the next change works
+    // from a list and not from a guess. (A length under a third of the ceiling
+    // cannot be over it in UTF-8, so the common frame costs one comparison.)
+    if (text.length * 3 > WIRE_FRAME_CEILING) {
+      const bytes = utf8Bytes(text);
+      if (bytes > WIRE_FRAME_CEILING) this._noteOverCeiling(payload, bytes);
+    }
+    state.dc.send(text);
+  }
+
+  _noteOverCeiling(payload, bytes) {
+    const kind = `${payload?.type ?? payload?.k ?? '?'}/${payload?.body?.type ?? '-'}`;
+    const m = (this._overCeiling ??= new Map());
+    const now = Date.now();
+    const e = m.get(kind) ?? { count: 0, max: 0, loggedAt: 0, total: 0 };
+    e.count++; e.total++; if (bytes > e.max) e.max = bytes;
+    if (now - e.loggedAt >= 60_000) {
+      this._log('frame-over-ceiling', { kind, bytes, max: e.max, count: e.count, total: e.total, ceiling: WIRE_FRAME_CEILING });
+      e.loggedAt = now; e.count = 0;
+    }
+    m.set(kind, e);
+  }
+
+  /** Frames sent over the wire ceiling since start, by kind: { kind: { total, max } }. */
+  overCeilingStats() {
+    const out = {};
+    for (const [k, e] of (this._overCeiling ?? [])) out[k] = { total: e.total, max: e.max };
+    return out;
   }
 
   /**
