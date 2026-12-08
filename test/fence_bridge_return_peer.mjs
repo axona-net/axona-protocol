@@ -75,7 +75,7 @@ function craft(rec, xorSeed) {
 }
 const fillTo = (rec, n) => { let i = 1n; while (rec.node.synaptome.size < n) craft(rec, (i++ << 40n) | (i << 200n)); };
 const members = (rec) => [...rec.node.synaptome.keys()].map(String).sort().join(',');
-const BR = (extra = {}) => ({ seeds: [A, B], firstBridgeUrl: A, periodMs: 60_000, sessionMs: 2000, trialBindMs: 150, phaseMs: 59_000, ...extra });
+const BR = (extra = {}) => ({ seeds: [A, B], firstBridgeUrl: A, periodMs: 60_000, sessionMs: 2000, trialBindMs: 150, phaseMs: 59_000, keepOneIn: 0, ...extra });   // keepOneIn 0: these scenes fence the return that gives the bridge back; section N fences the keeper
 const hexOf = (rec, seed) => toHex(rec.big ^ (1n << BigInt(seed)));
 
 // The trial's own timers are unref'd, as a kernel timer must be. Without this the
@@ -368,6 +368,57 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
   }
 
   clearInterval(keepAlive); finished = true;
+  console.log('S. the standing bridge (4.166.0)');
+  {
+    // A keeper: the return ends and the bridge STAYS, on service duty.
+    const r = await makePeer(net, domain, { ...ARMED, bridgeReturn: BR({ keepOneIn: 1 }) });
+    fillTo(r, M - 4);
+    const bridgeId = craft(r, 1n << 250n);                  // the return's channel to the bridge bound and was admitted
+    r.ctl.session = async () => ({ outcome: 'bound', bridgeId, sample: [], peersOffered: 0 });
+    const out = await r.peer._bridgeReturnTick();
+    check('S1 a keeper ends its return with the bridge still in its table and its channel open', out === 'hello' && r.node.synaptome.has(bridgeId) && !r.ctl.closed.some((x) => x === bridgeId), `${out} closed ${r.ctl.closed.length}`);
+    check('S2 the standing bridge is on service duty after the trial, as the first bridge is', r.peer.retentionOf(bridgeId).service === true && r.peer.retentionOf(bridgeId).any === true);
+    check('S3 the status counts one standing bridge', r.peer.bridgeReturnStatus().standing === 1 && r.peer.bridgeReturnStatus().keepOneIn === 1);
+    // The next return finds it held and opens nothing; nothing is released.
+    r.ctl.session = async () => ({ outcome: 'already-held', bridgeId, sample: [], peersOffered: 0 });
+    const out2 = await r.peer._bridgeReturnTick();
+    check('S4 the next return to a bridge already held leaves it alone', (out2 === 'hello' || out2 === 'usable-sample') && r.node.synaptome.has(bridgeId) && r.ctl.closed.length === 0, String(out2));
+    // The bridge restarts: its channel dies, the table entry goes, and it is no longer standing.
+    r.node.synaptome.delete(bridgeId);
+    check('S5 a bridge that left is not counted and is not on duty', r.peer.bridgeReturnStatus().standing === 0);
+    const bridge2 = craft(r, 1n << 249n);
+    r.ctl.session = async () => ({ outcome: 'bound', bridgeId: bridge2, sample: [], peersOffered: 0 });
+    await r.peer._bridgeReturnTick();
+    check('S6 the next return keeps the bridge that answers now, and forgets the one that left', r.node.synaptome.has(bridge2) && r.peer._brStanding.has(bridge2) && !r.peer._brStanding.has(bridgeId) && r.peer.bridgeReturnStatus().standing === 1);
+    await r.peer.stop?.();
+  }
+  {
+    // Not a keeper: unchanged, the bridge is given back.
+    const r = await makePeer(net, domain, { ...ARMED, bridgeReturn: BR({ keepOneIn: 0 }) });
+    fillTo(r, M - 4);
+    const bridgeId = craft(r, 1n << 250n);
+    r.ctl.session = async () => ({ outcome: 'bound', bridgeId, sample: [], peersOffered: 0 });
+    await r.peer._bridgeReturnTick();
+    check('S7 a node that is not a keeper gives the bridge back, as before', !r.node.synaptome.has(bridgeId) && r.ctl.closed.some((x) => x === bridgeId) && r.peer.bridgeReturnStatus().standing === 0);
+    let threw = false; try { new AxonaPeer({ domain, node: r.node, nodeIdentity: r.id, transport: r.node.transport, bridgeReturn: { seeds: [A], keepOneIn: -1 } }); } catch { threw = true; }
+    check('S8 keepOneIn outside 0..4096 is refused at construction', threw);
+    await r.peer.stop?.();
+  }
+  {
+    // The rule itself, with the default: about one node in six, per bridge.
+    const { keepsBridge, BRIDGE_RETURN_DEFAULTS } = await import('../src/bridgeReturn.js');
+    let seed = 99n; const rnd = () => (seed = (seed * 6364136223846793005n + 1442695040888963407n) & ((1n << 64n) - 1n));
+    const ids = []; for (let i = 0; i < 4800; i++) ids.push((0x89n << 256n) | (rnd() << 128n) | (rnd() << 64n) | rnd());
+    const b1 = (0xffn << 256n) | (rnd() << 64n) | rnd(), b2 = (0xffn << 256n) | (rnd() << 64n) | rnd();
+    const k1 = ids.filter((x) => keepsBridge(x, b1)), k2 = ids.filter((x) => keepsBridge(x, b2));
+    const both = k1.filter((x) => keepsBridge(x, b2)).length;
+    check(`S9 the default is one in ${BRIDGE_RETURN_DEFAULTS.keepOneIn}: of 4,800 ids ${k1.length} keep one bridge and ${k2.length} the other (700 to 900 each)`, BRIDGE_RETURN_DEFAULTS.keepOneIn === 6 && k1.length >= 700 && k1.length <= 900 && k2.length >= 700 && k2.length <= 900);
+    check(`S10 the keepers of one bridge are not the keepers of another: ${both} keep both (80 to 190)`, both >= 80 && both <= 190);
+    check('S11 the answer is the same at every return, 0 keeps none, 1 keeps all', keepsBridge(ids[0], b1) === keepsBridge(ids[0], b1) && ids.slice(0, 50).every((x) => keepsBridge(x, b1, 0) === false && keepsBridge(x, b1, 1) === true));
+    let misses = 0; for (let t = 0; t < 400; t++) { const g = []; for (let i = 0; i < 48; i++) g.push(ids[(t * 11 + i * 97) % ids.length]); if (!g.some((x) => keepsBridge(x, b1))) misses++; }
+    check(`S12 a fleet of 48 has at least one keeper of a bridge in 400 of 400 draws (${400 - misses})`, misses === 0);
+  }
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })();

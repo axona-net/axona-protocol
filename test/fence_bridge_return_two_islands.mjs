@@ -71,7 +71,7 @@ async function makePeer(net, domain, lat, lng, opts = {}, firstUrl = null) {
   if (peer._brTimer) { clearTimeout(peer._brTimer); peer._brTimer = null; }       // the fence drives the tick
   return { peer, id, node, sim, big: fromHex(id.id), hex: id.id, ctl, firstUrl };
 }
-const BR = (first) => ({ seeds: [URL_A, URL_B], firstBridgeUrl: first, periodMs: 60_000, sessionMs: 2000, trialBindMs: 500, phaseMs: 0 });
+const BR = (first) => ({ keepOneIn: 0,  seeds: [URL_A, URL_B], firstBridgeUrl: first, periodMs: 60_000, sessionMs: 2000, trialBindMs: 500, phaseMs: 0 });   // keepOneIn 0: these scenes fence returns that give the bridge back; the keeper is fenced in fence_bridge_return_peer N
 
 async function link(a, b) { try { await a.sim.openConnection(b.big); } catch { /* reported by the checks */ } }
 function components(recs) {
