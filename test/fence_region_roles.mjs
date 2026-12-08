@@ -312,5 +312,21 @@ ok('0b an unreadable id shares no region', sameRegion(HOME, 'zz') === false && s
   const hp = rd('../src/pubsub/holderProbe.js');
   ok('I6 reads are not filtered: the holder probe compares no regions', !/_regionRoles|sameRegion|_roleRegionOk/.test(hp)); }
 
+// J. THE DEFAULT (4.165.0; David 2026-12-08 "arm the rule in production and testnet").
+// A browser has no env, so the rule is armed everywhere only if an unset env is ON.
+{ const mkD = (opts) => { const dht = { getSelfId: () => SELF, onRoutedMessage: () => {}, verdictsSupported: false, routeMessage: () => {}, neighbors: () => [], bridgeId: () => null, findKClosest: async () => [] };
+    const am = new AxonaManager({ dht: sealTestDht(dht), now: () => Date.now(), roleGraceMs: 0, ...opts }); am.nodeId = SELF; return am; };
+  const saved = process.env.REGION_ROLES;
+  delete process.env.REGION_ROLES;
+  const d = mkD({});
+  ok('J1 no option and no env: armed; a foreign topic is ineligible here', d.inspectRegionRoles().armed === true && d._regionIneligible(FOREIGN) === true && d._regionIneligible(HOME) === false);
+  ok('J2 regionRoles:false turns it off', mkD({ regionRoles: false }).inspectRegionRoles().armed === false);
+  process.env.REGION_ROLES = '0';
+  ok('J3 REGION_ROLES=0 turns it off', mkD({}).inspectRegionRoles().armed === false);
+  ok('J4 the option wins over the env', mkD({ regionRoles: true }).inspectRegionRoles().armed === true);
+  process.env.REGION_ROLES = '1';
+  ok('J5 REGION_ROLES=1 arms', mkD({}).inspectRegionRoles().armed === true);
+  if (saved === undefined) delete process.env.REGION_ROLES; else process.env.REGION_ROLES = saved; }
+
 console.log(`\n${n} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

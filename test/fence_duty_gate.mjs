@@ -53,6 +53,10 @@ import { fromHex, toHex, clz264 }   from '../src/utils/hexid.js';
 import { depositDispatchCapability } from '../src/registry/index.js';
 import { INGEST_QUEUE_MAX }         from '../src/pubsub/constants.js';
 
+// REGION ROLES are on by default since 4.165.0. REGION_ROLES=0 here because the scene's node ids are hand-built and do not share the topic's region; region is not under test here.
+// The armed rule is fenced in fence_region_roles.mjs.
+process.env.REGION_ROLES = '0';
+
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
 const wait = (ms) => new Promise(r => setTimeout(r, ms));

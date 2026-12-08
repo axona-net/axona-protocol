@@ -16,6 +16,10 @@
 import { AxonaManager } from '../src/pubsub/AxonaManager.js';
 import { sealTestDht } from './lib/testCapability.mjs';
 
+// REGION ROLES are on by default since 4.165.0. REGION_ROLES=0 here because this file fences the UNARMED kernel: region as a hint, a foreign-region node may hold a role (I-16 as it stood before region roles).
+// The armed rule is fenced in fence_region_roles.mjs.
+process.env.REGION_ROLES = '0';
+
 let n = 0, fail = 0;
 const ok = (m, c, extra = '') => { console.log(`  ${c ? '✓' : '✗'} ${m} ${extra}`); c ? n++ : fail++; };
 const idHex = (b) => b.toString(16).padStart(66, '0');

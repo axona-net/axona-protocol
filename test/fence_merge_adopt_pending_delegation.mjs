@@ -33,6 +33,10 @@ import { regionCenter } from '../src/utils/region-names.js';
 import { sealTestDht } from './lib/testCapability.mjs';
 import { makeManager, log, idHex, SELF, T } from './lib/mergeFixture.mjs';
 
+// REGION ROLES are on by default since 4.165.0. REGION_ROLES=0 here because the scene's node ids are hand-built and do not share the topic's region; region is not under test here.
+// The armed rule is fenced in fence_region_roles.mjs.
+process.env.REGION_ROLES = '0';
+
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
 const LEAF = idHex(T ^ 0x6001n), X1 = idHex(T ^ 0x6002n), X2 = idHex(T ^ 0x6003n);

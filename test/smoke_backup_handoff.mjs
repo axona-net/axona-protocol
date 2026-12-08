@@ -35,6 +35,10 @@ import { createAuthorIdentity } from '../src/identity/index.js';
 import { T } from '../src/pubsub/constants.js';
 import { sealTestDht } from './lib/testCapability.mjs';
 
+// REGION ROLES are on by default since 4.165.0. REGION_ROLES=0 here because this file fences the UNARMED heir choice: 'region is not a selector', with an out-of-region heir on purpose.
+// The armed rule is fenced in fence_region_roles.mjs.
+process.env.REGION_ROLES = '0';
+
 let passed = 0, failed = 0;
 const check = (label, cond, extra = '') => {
   if (cond) { console.log(`  ✓ ${label}`); passed++; }

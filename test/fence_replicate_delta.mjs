@@ -36,6 +36,10 @@ import { deriveTopicId, deriveTopicIdBig } from '../src/pubsub/post.js';
 import { buildKill } from '../src/pubsub/kill.js';
 import { idHex, lc } from '../src/pubsub/ids.js';
 
+// REGION ROLES are on by default since 4.165.0. REGION_ROLES=0 here because the scene's node ids are hand-built and do not share the topic's region; region is not under test here.
+// The armed rule is fenced in fence_region_roles.mjs.
+process.env.REGION_ROLES = '0';
+
 let pass = 0, fail = 0;
 const ok = (cond, name, extra = '') => { if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ ${name} ${extra}`); } };
 
