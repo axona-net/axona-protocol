@@ -211,6 +211,7 @@ compatibility. Dead flag-gated code was **removed** in 4.19.6 (see Appendix B).
 | Constant | Status | Notes |
 |---|---|---|
 | MAX_PUBLISH_BYTES, MAX_RELIABLE_PUBLISH_BYTES | live (exported) | D-1 caps; std/chunk contract |
+| WIRE_FRAME_CEILING, WIRE_FRAME_RESERVE (transport/wire.js) | live (exported) | 4.164.0: the publish limit is the 64 KiB frame on the wire, UTF-8 bytes; fence_wire_frame_publish |
 | RENEW_MS, RENEW_FAST_MS, RENEW_BACKOFF, DROP_MS | live | adaptive renewal (`smoke_adaptive_renewal.mjs`) |
 | ROOT_CLAIM_MS | live | reachable-root confirmation window (`smoke_reachable_root.mjs`) |
 | ROOT_REPLICAS, BACKUP_EVICT_MS | live | cohort replication + backup cleanup (`smoke_root_replication.mjs`, `smoke_replica_fast_promote.mjs`) |

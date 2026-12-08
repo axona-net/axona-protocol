@@ -1835,6 +1835,11 @@
       "file": "fence_bridge_return_two_islands.mjs",
       "class": "default",
       "note": "4.163.0, Bridge-Return v0.4 check 20 on the sim network: two islands of six real AxonaPeers, each with its own bridge, no edge between them. Real: the peers, tables, gate, fill ceiling, return tick, trial and lookups. Stood in: the web transport's return session (set on the sim transport itself; a Proxy would hide the dispatch capability and the peers would install no routing handlers). A: lookups work inside an island; two components; a lookup across finds nothing and joins nothing (noCache, since on the sim any dial succeeds). F: an unarmed node's tick does nothing. E: a sample entry gone from the network keeps nothing; a return through the node's own bridge dials nothing. B: ONE return by ONE node through the other island's bridge gives one component, the kept peer is an island member and the bridge channel is given back. C: after that one return a lookup crosses each way; after every node returns once each holds a peer across and 6 of 6 lookups cross each way. D: every edge that existed before still exists. Mutants run 2026-12-07, each caught: a free slot does not keep (ten checks); the return goes to its own bridge (eleven checks); a released channel stays in the table (E1 B2 B3 C5). NOT covered here: the signalling path through the bridge and real sockets, which need testnet."
+    },
+    {
+      "file": "fence_wire_frame_publish.mjs",
+      "class": "default",
+      "note": "4.164.0 (David 2026-12-08: the frame on the wire is the unit; hard limit 64K). A: bytes are UTF-8 bytes of the body as it sits in a frame. B: peer.pub admits the largest body that fits WIRE_FRAME_CEILING less WIRE_FRAME_RESERVE and refuses one unit more, for plain, quote-heavy and three-byte text. C: three real peers on the sim network; every frame handed to a transport is serialized as the web transport serializes it; the PUB frame and the single-message DELIVER frame are each at or under 65536 bytes. D: an app's maxPublishBytes tightens and cannot loosen. Reports, and does not assert, the largest REPLICATE frame: cache transfers are not cut to the ceiling in 4.164.0. Mutants run by hand at authoring: frame check removed (15 checks fail), reserve set to 1 byte (6 fail), wireBodyBytes replaced by json.length (10 fail)."
     }
   ]
 }

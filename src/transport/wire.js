@@ -49,6 +49,36 @@ export function decode(text) {
   return JSON.parse(text, bigintReviver);
 }
 
+// WIRE_FRAME_CEILING — 4.164.0 (David 2026-12-08: "the full package is always
+// under a hard limit of 64K"; the frame on the wire is the unit). The largest
+// frame, in UTF-8 BYTES as serialized onto a channel, that carries ONE published
+// message. 64 KiB is what RFC 8841 6.1 says a peer accepts when it advertises
+// nothing, so it is the only size a sender can rely on across hops it does not
+// know. peer.pub enforces it today. The frames the kernel builds from a whole
+// cache (REPLICATE, HANDOFF, replay, merge export) are NOT yet cut to it; that
+// is the next change, and until it lands this constant is not a send-side
+// refusal for those types.
+export const WIRE_FRAME_CEILING = 64 * 1024;
+// WIRE_FRAME_RESERVE — bytes of every frame kept for what wraps the message
+// body: the request envelope, the routed header (target, origin, hops, a path
+// of up to 16 ids, a return path of up to 16 ids, a via id, a hop-attempt id)
+// and the PUB or DELIVER payload fields. Measured by test/fence_wire_frame_
+// publish.mjs on real frames; that fence fails if a frame needs more.
+export const WIRE_FRAME_RESERVE = 4 * 1024;
+/** The most UTF-8 bytes one message body may cost INSIDE a frame. */
+export const WIRE_BODY_MAX = WIRE_FRAME_CEILING - WIRE_FRAME_RESERVE;
+
+const _wireEnc = new TextEncoder();
+/** UTF-8 bytes of a string. `.length` counts 16-bit units and reads up to 3x low. */
+export function utf8Bytes(s) { return _wireEnc.encode(s).length; }
+/**
+ * What a message body costs inside a frame: it rides as a JSON STRING VALUE in
+ * the payload, so every quote and backslash in it is escaped once more and it
+ * gains two quotes. Exact, not an estimate: it serializes the body the way the
+ * frame will and counts the bytes.
+ */
+export function wireBodyBytes(json) { return utf8Bytes(JSON.stringify(json)); }
+
 // MAX_FRAME_BYTES — the transport contract's HARD pre-parse ceiling on a single
 // inbound wire frame, in UTF-8 BYTES. This is the frame/envelope guard that the
 // decoders (node/index.js, web/index.js, web/mesh.js) own; it is NOT the
