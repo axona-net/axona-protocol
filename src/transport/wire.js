@@ -133,12 +133,18 @@ export function wireEntryBytes(e) {
  * Always returns at least one part, so an empty push stays one empty frame.
  * @returns {{msgs: object[], dels: object[]}[]}
  */
-export function packWireParts(msgs, dels, firstBudget, budget, costOf = wireEntryBytes) {
+export function packWireParts(msgs, dels, firstBudget, budget, costOf = wireEntryBytes, firstHard = Infinity) {
   const parts = [];
   let cur = { msgs: [], dels: [] }, used = 0, room = firstBudget;
   const put = (key, e) => {
     const c = costOf(e);
     if (used > 0 && used + c > room) { parts.push(cur); cur = { msgs: [], dels: [] }; used = 0; room = budget; }
+    // WF-1 (Orion d44026ba): an entry alone in a part may pass the soft budget,
+    // never the ceiling. Part 1 also carries the push's first-only fields (up to
+    // 256 subscribers, about 28 KB). `firstHard` is what the ceiling leaves part
+    // 1 for entries. A first entry larger than that starts part 2, and part 1
+    // leaves with the first-only fields and no entry.
+    else if (used === 0 && parts.length === 0 && c > room && c > firstHard) { parts.push(cur); cur = { msgs: [], dels: [] }; room = budget; }
     cur[key].push(e); used += c;
   };
   for (const d of (dels || [])) put('dels', d);

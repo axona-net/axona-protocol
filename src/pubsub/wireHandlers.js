@@ -1134,13 +1134,16 @@ export const wireHandlersMethods = {
     // saying which), credits nothing: the topic stays unacked and the retry
     // rounds and the cohort spray run, which is the safe side.
     const key = lc(payload.topicId);
-    const x = this._handoffXfer?.get(key);
-    if (x) {
-      if (payload.xfer !== x.xfer || !Number.isInteger(payload.part) || payload.part < 1 || payload.part > x.of) {
-        this._log('info', 'handoff-ack-not-this-transfer', { topic: payload.topicId.slice(0, 12), part: Number.isInteger(payload.part) ? payload.part : null, of: x.of });
+    const xs = this._handoffXfer?.get(key);
+    if (xs) {
+      // WF-2 (Orion d44026ba): any transfer still out for this topic may finish
+      // it, and each newly acked part is progress the leaver's stall clock reads.
+      const x = typeof payload.xfer === 'string' ? xs.get(payload.xfer) : null;
+      if (!x || !Number.isInteger(payload.part) || payload.part < 1 || payload.part > x.of) {
+        this._log('info', 'handoff-ack-not-this-transfer', { topic: payload.topicId.slice(0, 12), part: Number.isInteger(payload.part) ? payload.part : null, of: x ? x.of : null });
         return 'consumed';
       }
-      x.got.add(payload.part);
+      if (!x.got.has(payload.part)) { x.got.add(payload.part); this._handoffPartProgress = (this._handoffPartProgress ?? 0) + 1; }
       if (x.got.size < x.of) return 'consumed';
       this._handoffXfer.delete(key);
     }
@@ -1236,7 +1239,20 @@ export const wireHandlersMethods = {
     for (const d of (Array.isArray(payload.dels) ? payload.dels : [])) {
       if (!d || !d.msgId || !this._tombCovers(role, d)) return drop();
     }
-    if (rd.since === null || rd.since === undefined) { role.replicaChain = { from: fromHex, hw: rd.hw }; return true; }
+    if (rd.since === null || rd.since === undefined) {
+      // WF-3 (Orion d44026ba): a full push cut into parts stands the chain only
+      // when its LAST part is retained, each part in order. Installing it on
+      // part 1 let a delta step a backup to current while parts 2..N were still
+      // out, or lost.
+      const of = Number.isInteger(payload.of) ? payload.of : 1;
+      const part = Number.isInteger(payload.part) ? payload.part : 1;
+      if (of <= 1) { role.replicaStage = null; role.replicaChain = { from: fromHex, hw: rd.hw }; return true; }
+      if (part === 1) { role.replicaChain = null; role.replicaStage = { from: fromHex, hw: rd.hw, of, next: 2 }; return true; }
+      const s = role.replicaStage;
+      if (!s || s.from !== fromHex || s.hw !== rd.hw || s.of !== of || s.next !== part) { role.replicaStage = null; return drop(); }
+      if (part < of) { s.next = part + 1; return true; }
+      role.replicaStage = null; role.replicaChain = { from: fromHex, hw: rd.hw }; return true;
+    }
     const c = role.replicaChain;
     if (c && c.from === fromHex && c.hw === rd.since) { c.hw = rd.hw; return true; }
     return drop();

@@ -34,7 +34,7 @@ import { AxonaPeer, AxonaDomain, NeuronNode, AxonaManager, Synapse,
   from '../src/index.js';
 import { readDispatchCapability } from '../src/registry/index.js';
 import { sealTestDht } from './lib/testCapability.mjs';
-import { encode, utf8Bytes, wireBodyBytes, wireStringBytes, wireEntryBytes, packWireParts,
+import { encode, utf8Bytes, wireBodyBytes, wireStringBytes, wireEntryBytes, packWireParts, WIRE_BODY_MAX,
          WIRE_FRAME_CEILING, WIRE_FRAME_TARGET } from '../src/transport/wire.js';
 import { idHex, idBig, lc } from '../src/pubsub/ids.js';
 
@@ -196,7 +196,7 @@ async function main() {
 
     // The ack rule, driven directly. A transfer of 3 parts is out.
     const m = rootRec.mgr, key = lc(topicHex), me = { targetId: m.nodeId };
-    const reset = () => { m._handoffAcked = new Set(); m._handoffXfer = new Map([[key, { xfer: 'aaaaaaaaaaaa', of: 3, got: new Set() }]]); };
+    const reset = () => { m._handoffAcked = new Set(); m._handoffXfer = new Map([[key, new Map([['aaaaaaaaaaaa', { of: 3, got: new Set() }]])]]); };
     reset(); m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'aaaaaaaaaaaa', part: 1, of: 3 }, me); m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'aaaaaaaaaaaa', part: 2, of: 3 }, me);
     check('two of three parts acknowledged: NOT acked', !m._handoffAcked.has(key));
     m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'aaaaaaaaaaaa', part: 2, of: 3 }, me);
@@ -210,7 +210,7 @@ async function main() {
     reset(); for (const part of [1, 2, 3]) m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'bbbbbbbbbbbb', part, of: 3 }, me);
     check('acks for another transfer credit nothing', !m._handoffAcked.has(key));
     reset(); m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'aaaaaaaaaaaa', part: 7, of: 3 }, me);
-    check('a part number outside the transfer credits nothing', !m._handoffAcked.has(key) && m._handoffXfer.get(key).got.size === 0);
+    check('a part number outside the transfer credits nothing', !m._handoffAcked.has(key) && m._handoffXfer.get(key).get('aaaaaaaaaaaa').got.size === 0);
     m._handoffAcked = new Set(); m._handoffXfer = new Map();
     m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5 }, me);
     check('a one-part handoff is acked as before, by an ack that names no part', m._handoffAcked.has(key));
@@ -260,6 +260,120 @@ async function main() {
       check('it leaves as one frame with no part, of or xfer field', one.length === 1 && !('part' in one[0].payload) && !('of' in one[0].payload) && !('xfer' in one[0].payload));
       check('and that frame still carries all five messages', one.length === 1 && one[0].payload.msgs.length === 5);
     }
+  }
+
+  console.log('\n── G. Orion d44026ba: WF-1 to WF-4 ──');
+  {
+    // WF-1. Part 1 carries the first-only fields. A first entry the ceiling
+    // cannot hold beside them starts part 2.
+    const giant = { json: 'x'.repeat(40000) }, mid = { json: 'x'.repeat(9000) };
+    const g1 = packWireParts([giant], [], 8192, 28000, undefined, 33000);
+    check('WF-1 packer: a first entry over what the ceiling leaves part 1 starts part 2; part 1 is empty', g1.length === 2 && g1[0].msgs.length === 0 && g1[0].dels.length === 0 && g1[1].msgs[0] === giant);
+    check('WF-1 packer: with no first-only bound the entry rides part 1, as before', packWireParts([giant], [], 8192, 28000).length === 1);
+    check('WF-1 packer: an entry over the soft budget and under the ceiling stays in part 1', packWireParts([mid], [], 8192, 28000, undefined, 33000).length === 1);
+    const m = rootRec.mgr, realRoute = m._route.bind(m), savedSubs = m._replicateSubs;
+    const subsMap = new Map(); for (let i = 0; i < 256; i++) subsMap.set('89' + i.toString(16).padStart(64, '0'), { since: 1796697377815 });
+    const fat = { ...role, isRoot: true, subscribers: subsMap, children: new Set(), tombstones: new Map(),
+      cache: [{ json: 'y'.repeat(60000), publishTs: 1796697377815, msgId: 'f'.repeat(64), seq: 1 }] };
+    const sent = [];
+    m._replicateSubs = true;
+    m._route = async (t, type, p) => { if (type !== 'pubsub:replicate') return realRoute(t, type, p); sent.push(p); return { consumed: true }; };
+    await m._syncPush(backup.big, topicBig, fat, 'COHORT_REPLICATE', { full: true });
+    m._route = realRoute; m._replicateSubs = savedSubs;
+    const bodies = sent.map((p) => wireBodyBytes(p));
+    check(`WF-1 push: 256 subscribers and one 60,000-byte message leave as 2 parts, bodies ${bodies.join(' and ')} bytes, each at or under ${WIRE_BODY_MAX}`,
+      sent.length === 2 && bodies.every((b) => b <= WIRE_BODY_MAX), `${sent.length} parts, bodies ${bodies.join(',')}`);
+    check('WF-1 push: part 1 carries the 256 subscribers and no message; part 2 carries the message and no subscribers',
+      sent.length === 2 && Array.isArray(sent[0].subs) && sent[0].subs.length === 256 && sent[0].msgs.length === 0 && sent[1].msgs.length === 1 && !('subs' in sent[1]), sent.map((p) => `subs ${Array.isArray(p.subs) ? p.subs.length : '-'} msgs ${p.msgs.length} part ${p.part}/${p.of}`).join(' | '));
+
+    // WF-2. One entry per transfer; a newly acked part is progress.
+    const key = lc(topicHex), me = { targetId: m.nodeId };
+    m._handoffAcked = new Set(); m._handoffPartProgress = 0;
+    m._handoffXfer = new Map([[key, new Map([['aaaaaaaaaaaa', { of: 2, got: new Set() }], ['bbbbbbbbbbbb', { of: 2, got: new Set() }]])]]);
+    m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'aaaaaaaaaaaa', part: 1, of: 2 }, me);
+    m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'aaaaaaaaaaaa', part: 1, of: 2 }, me);
+    check('WF-2 a newly acked part counts as progress once', m._handoffPartProgress === 1 && !m._handoffAcked.has(key));
+    m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'bbbbbbbbbbbb', part: 1, of: 2 }, me);
+    m._onHandoffAck({ topicId: topicHex, held: 5, sent: 5, xfer: 'aaaaaaaaaaaa', part: 2, of: 2 }, me);
+    check('WF-2 the earlier of two overlapping transfers still completes the topic', m._handoffAcked.has(key) && m._handoffPartProgress === 3);
+    m._handoffAcked = new Set(); m._handoffXfer = new Map();
+    const hx = [];
+    m._route = async (t, type, p) => { if (type !== 'pubsub:handoff') return realRoute(t, type, p); hx.push(p.xfer); return { consumed: false }; };
+    await m._syncPush(backup.big, topicBig, role, 'HANDOFF'); await m._syncPush(backup.big, topicBig, role, 'HANDOFF');
+    m._route = realRoute;
+    const xs = m._handoffXfer.get(key);
+    check('WF-2 a second round adds a transfer and keeps the first', xs instanceof Map && xs.size === 2 && xs.has(hx[0]) && xs.has(hx[1]) && hx[0] !== hx[1]);
+    m._handoffXfer = new Map(); m._handoffAcked = new Set();
+
+    // WF-3. A cut full push stands the chain on its last part only.
+    const bm = backup.mgr, bRoleG = bm.axonRoles.get(topicBig), from = rootRec.id.id;
+    const fullPart = (part, ofN, hw = 100) => bm._replicaRetained({ topicId: topicHex, msgs: [], dels: [], rd: { since: null, hw }, part, of: ofN }, from, 'inline');
+    const delta = (since, hw) => bm._replicaRetained({ topicId: topicHex, msgs: [], dels: [], rd: { since, hw } }, from, 'inline');
+    bRoleG.replicaChain = { from, hw: 50 }; bRoleG.replicaStage = null;
+    const p1 = fullPart(1, 4);
+    check('WF-3 part 1 of 4 is retained and stands NO chain', p1 === true && bRoleG.replicaChain === null);
+    check('WF-3 a delta that arrives after part 1 is not credited', delta(100, 101) === false && bRoleG.replicaChain === null);
+    const p2 = fullPart(2, 4), p4 = fullPart(4, 4);
+    check('WF-3 a part out of order (3 lost) is refused and no chain stands', p2 === true && p4 === false && bRoleG.replicaChain === null && bRoleG.replicaStage === null);
+    const seq = [fullPart(1, 4), fullPart(2, 4), fullPart(3, 4)];
+    const mid3 = bRoleG.replicaChain;
+    const last = fullPart(4, 4);
+    check('WF-3 parts 1 to 4 in order stand the chain at the last part and not before', seq.every((x) => x === true) && mid3 === null && last === true && bRoleG.replicaChain && bRoleG.replicaChain.hw === 100 && bRoleG.replicaChain.from === from);
+    check('WF-3 a delta from that mark is then credited', delta(100, 101) === true && bRoleG.replicaChain.hw === 101);
+    fullPart(1, 4, 200);
+    check('WF-3 a part of another push (another mark) is refused', fullPart(2, 4, 300) === false && bRoleG.replicaStage === null);
+    check('WF-3 an uncut full push stands the chain at once, as before', bm._replicaRetained({ topicId: topicHex, msgs: [], dels: [], rd: { since: null, hw: 7 } }, from, 'inline') === true && bRoleG.replicaChain.hw === 7);
+    bRoleG.replicaChain = null; bRoleG.replicaStage = null;
+
+    // WF-4. One cut full replicate at a time per (topic, target).
+    let firsts = 0, inFlight = 0, overlap = false; const coalescedBefore = m._pushCoalesced ?? 0;
+    m._route = async (t, type, p) => {
+      if (type !== 'pubsub:replicate') return realRoute(t, type, p);
+      const mine = t === backup.big;
+      if (mine && p.part === 1) { firsts++; if (inFlight > 0) overlap = true; inFlight++; }
+      await wait(4);
+      if (mine && p.part === p.of) inFlight--;
+      return { consumed: true, retained: true };
+    };
+    const three = [0, 1, 2].map(() => m._syncPush(backup.big, topicBig, role, 'COHORT_REPLICATE', { full: true, rd: { since: null, hw: 9 } }));
+    const other = m._syncPush(others[1].big, topicBig, role, 'COHORT_REPLICATE', { full: true });
+    const rs = await Promise.all(three); await other;
+    m._route = realRoute;
+    check('WF-4 three full pushes to one backup send the cache twice, one after the other: the first, then ONE rerun', firsts === 2 && overlap === false, `part-1 frames to that backup ${firsts}, overlap ${overlap}`);
+    check('WF-4 a push to another backup at the same time is not held back', (await other)?.consumed === true);
+    check('WF-4 every caller gets an answer, and nothing is left marked active', rs.every((r) => r && r.consumed === true && r.retained === true) && m._pushActive.size === 0 && (m._pushCoalesced ?? 0) - coalescedBefore === 2, `${encode(rs)} active ${m._pushActive.size} coalesced ${(m._pushCoalesced ?? 0) - coalescedBefore}`);
+  }
+
+  console.log('\n── H. WF-2: the whole leave handoff, slow parts (last: it uses the root up) ──');
+  {
+    const m = rootRec.mgr, key = lc(topicHex), realRoute = m._route.bind(m);
+    // Each HANDOFF part takes 60 ms: the transfer outlasts the 700 ms base window.
+    const xfers = new Map();
+    m._route = async (t, type, p) => {
+      if (type !== 'pubsub:handoff' || p.topicId !== topicHex) return realRoute(t, type, p);
+      await wait(60);
+      const r = await realRoute(t, type, p);
+      xfers.set(p.xfer, (xfers.get(p.xfer) ?? 0) + 1);
+      return r;
+    };
+    const t0 = Date.now();
+    await m.pubsubLeaveHandoff();
+    const ms = Date.now() - t0;
+    const sentOf = [...xfers.values()];
+    check(`a handoff of slow parts (${ms} ms, over the 700 ms base window) ends acked`, ms > 700 && m._handoffAcked.has(key), `ms ${ms} acked ${m._handoffAcked.has(key)}`);
+    check('it took ONE transfer: acked parts kept the round open, no second round started', xfers.size === 1, `transfers ${xfers.size}, parts sent ${sentOf.join(',')}`);
+    // No heir ever acks: every round stalls and the fallback sends the last copy.
+    const out = new Map(); let ofN = 0;
+    m._route = async (t, type, p) => {
+      if (type !== 'pubsub:handoff' || p.topicId !== topicHex) return realRoute(t, type, p);
+      if (!out.has(p.xfer)) out.set(p.xfer, 0);               // the transfer has STARTED
+      await wait(30); ofN = p.of; out.set(p.xfer, out.get(p.xfer) + 1);
+      return { consumed: true };
+    };
+    await m.pubsubLeaveHandoff();
+    const atReturn = [...out.values()];                        // read before anything else runs
+    m._route = realRoute;
+    check(`with no ack at all, every transfer started (${atReturn.length}, the fallback's last) had left whole when the handoff returned: ${atReturn.join(',')} of ${ofN} parts`, ofN > 1 && atReturn.length > 1 && atReturn.every((c) => c === ofN) && !m._handoffAcked.has(key));
   }
 
   const all = new Map();

@@ -257,7 +257,9 @@ export const syncEngineMethods = {
     //     `retained` true only if EVERY part answered retained. A root credits a
     //     backup on that result exactly as it did on one frame's.
     const { msgs: _m, dels: _d, ...every } = payload;
-    const parts = packWireParts(msgs, dels, this._wirePartRoom({ ...every, ...firstOnly }), this._wirePartRoom(every));
+    const firstFixed = { ...every, ...firstOnly };
+    const parts = packWireParts(msgs, dels, this._wirePartRoom(firstFixed), this._wirePartRoom(every), undefined,
+      Object.keys(firstOnly).length ? WIRE_BODY_MAX - utf8Bytes(JSON.stringify(firstFixed)) : Infinity);
     const n = parts.length;
     const handoff = policyName === 'HANDOFF';
     // A cut HANDOFF names its transfer and each part, and the heir echoes them:
@@ -266,7 +268,17 @@ export const syncEngineMethods = {
     let xfer = null;
     if (handoff) {
       const key = lc(payload.topicId);
-      if (n > 1) { xfer = Math.random().toString(16).slice(2, 14).padEnd(12, '0'); (this._handoffXfer ??= new Map()).set(key, { xfer, of: n, got: new Set() }); }
+      if (n > 1) {
+        // WF-2 (Orion d44026ba): one entry per TRANSFER, not per topic. A retry
+        // round starts a new transfer while the round before is still sending;
+        // replacing its entry refused that round's last acks.
+        xfer = Math.random().toString(16).slice(2, 14).padEnd(12, '0');
+        const byTopic = (this._handoffXfer ??= new Map());
+        let xs = byTopic.get(key);
+        if (!(xs instanceof Map)) { xs = new Map(); byTopic.set(key, xs); }
+        if (xs.size >= 8) xs.delete(xs.keys().next().value);
+        xs.set(xfer, { of: n, got: new Set() });
+      }
       else this._handoffXfer?.delete(key);
     }
     const frame = (i) => {
@@ -281,7 +293,37 @@ export const syncEngineMethods = {
       return f;
     };
     const emit = (f) => (handoff ? this._route(targetBig, T.HANDOFF, f) : this._route(targetBig, T.REPLICATE, f));
-    const first = emit(frame(0));
+    // WF-4 (Orion d44026ba): ONE cut full replicate at a time per (topic, target).
+    // On a hot topic each write started another N-part loop to the same backup;
+    // the loops interleaved. A full push that arrives while one is out is not
+    // sent: it marks the running one dirty and its caller gets the answer of the
+    // ONE rerun that follows, which snapshots the cache afresh.
+    const coalesce = !handoff && full && n > 1;
+    const pk = coalesce ? `${payload.topicId}|${idHex(targetBig)}` : null;
+    if (coalesce) {
+      const act = (this._pushActive ??= new Map());
+      const a = act.get(pk);
+      if (a) {
+        a.dirty = true; a.opts = { full, sinceHw, rd };
+        this._pushCoalesced = (this._pushCoalesced ?? 0) + 1;
+        return new Promise((res) => a.waiters.push(res));
+      }
+      act.set(pk, { dirty: false, opts: null, waiters: [] });
+    }
+    const done = (r) => {
+      if (!coalesce) return r;
+      const a = this._pushActive.get(pk);
+      this._pushActive.delete(pk);
+      if (a && a.dirty) {
+        const again = this.axonRoles.get(topicBig) === role
+          ? Promise.resolve().then(() => this._syncPush(targetBig, topicBig, role, policyName, a.opts))
+          : Promise.resolve(undefined);
+        again.then((rr) => a.waiters.forEach((w) => w(rr)), () => a.waiters.forEach((w) => w(undefined)));
+      }
+      return r;
+    };
+    let first;
+    try { first = emit(frame(0)); } catch (e) { done(undefined); throw e; }
     if (n === 1) return first;
     this._wireCut = (this._wireCut ?? 0) + 1;
     return Promise.resolve(first).then(async (r0) => {
@@ -292,7 +334,7 @@ export const syncEngineMethods = {
         if (!(r && r.retained === true)) allRetained = false;
       }
       return (r && typeof r === 'object' && r.consumed && 'retained' in r) ? { ...r, retained: allRetained } : r;
-    });
+    }).then(done, (e) => { done(undefined); throw e; });
   },
 
   // ── INGEST side: the ONE receiver composition ───────────────────────────
