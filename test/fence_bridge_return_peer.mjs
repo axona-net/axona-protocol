@@ -49,7 +49,7 @@ async function makePeer(net, domain, opts = {}) {
   const transport = new Proxy(sim, {
     get(target, prop, recv) {
       if (prop === 'onPeerBound') return (h) => { ctl.boundCb = h; return target.onPeerBound(h); };
-      if (prop === 'isConnected') return () => ctl.connected;
+      if (prop === 'isConnected') return (x) => (typeof ctl.connected === 'function' ? ctl.connected(x) : ctl.connected);
       if (prop === 'connectViaRelay') return (hex) => { ctl.relay.push(hex); return ctl.relayReturn; };
       if (prop === 'openConnection') return async (x) => { ctl.opens.push(x); return false; };
       if (prop === 'closeConnection') return async (x) => { ctl.closed.push(x); };
@@ -60,7 +60,11 @@ async function makePeer(net, domain, opts = {}) {
   });
   const node = new NeuronNode({ id: fromHex(id.id), lat: 40.7, lng: -74.0 });
   node.transport = transport;
-  const peer = new AxonaPeer({ domain, node, nodeIdentity: id, transport, ...opts });
+  const { realHeld = false, ...peerOpts } = opts;
+  const peer = new AxonaPeer({ domain, node, nodeIdentity: id, transport, ...peerOpts });
+  // 4.167.0: the scenes before section T fence a node that HOLDS every bridge it knows (the pick's
+  // old rule). Section T builds its peer with realHeld and reads the table.
+  if (!realHeld) peer._brHoldsUrl = () => true;
   if (opts.admissionGate) peer._requireAxonaManager('fence');
   await peer.start();
   if (peer._maintainTimer) { clearInterval(peer._maintainTimer); peer._maintainTimer = null; }
@@ -384,7 +388,7 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     const out2 = await r.peer._bridgeReturnTick();
     check('S4 the next return to a bridge already held leaves it alone', (out2 === 'hello' || out2 === 'usable-sample') && r.node.synaptome.has(bridgeId) && r.ctl.closed.length === 0, String(out2));
     // The bridge restarts: its channel dies, the table entry goes, and it is no longer standing.
-    r.node.synaptome.delete(bridgeId);
+    r.node.synaptome.delete(bridgeId); r.ctl.connected = (x) => x !== bridgeId;   // its channel is gone too
     check('S5 a bridge that left is not counted and is not on duty', r.peer.bridgeReturnStatus().standing === 0);
     const bridge2 = craft(r, 1n << 249n);
     r.ctl.session = async () => ({ outcome: 'bound', bridgeId: bridge2, sample: [], peersOffered: 0 });
@@ -417,6 +421,33 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     check('S11 the answer is the same at every return, 0 keeps none, 1 keeps all', keepsBridge(ids[0], b1) === keepsBridge(ids[0], b1) && ids.slice(0, 50).every((x) => keepsBridge(x, b1, 0) === false && keepsBridge(x, b1, 1) === true));
     let misses = 0; for (let t = 0; t < 400; t++) { const g = []; for (let i = 0; i < 48; i++) g.push(ids[(t * 11 + i * 97) % ids.length]); if (!g.some((x) => keepsBridge(x, b1))) misses++; }
     check(`S12 a fleet of 48 has at least one keeper of a bridge in 400 of 400 draws (${400 - misses})`, misses === 0);
+  }
+
+  console.log('T. a lost bridge is returned to first (4.167.0)');
+  {
+    const { BridgeReturnPlan } = await import('../src/bridgeReturn.js');
+    const plan = new BridgeReturnPlan({ seeds: [A, B], firstBridgeUrl: A, periodMs: 60_000 });
+    const none = () => 0, last = () => 0.999;
+    check('T1 without `held` the old rule stands: the other seed, the first bridge as fallback', JSON.stringify(plan.pick(0, none)) === JSON.stringify([B, A]));
+    check('T2 every bridge held: the old rule stands', JSON.stringify(plan.pick(0, none, { held: () => true })) === JSON.stringify([B, A]));
+    check('T3 the FIRST bridge lost and the other held: the first bridge is picked', JSON.stringify(plan.pick(0, none, { held: (u) => u === B })) === JSON.stringify([A, B]) && JSON.stringify(plan.pick(0, last, { held: (u) => u === B })) === JSON.stringify([A, B]));
+    check('T4 the other bridge lost and the first held: the other is picked', plan.pick(0, none, { held: (u) => u === A })[0] === B);
+    check('T5 both lost: one at random, the other as fallback', JSON.stringify(plan.pick(0, none, { held: () => false })) === JSON.stringify([A, B]) && JSON.stringify(plan.pick(0, last, { held: () => false })) === JSON.stringify([B, A]));
+    plan.recordFailure(A, 0);
+    check('T6 a lost bridge that is cooling is not picked', plan.pick(1, none, { held: (u) => u === B })[0] === B);
+    // On the peer: the first bridge restarted, so the transport's id for it is no longer in the table.
+    const r = await makePeer(net, domain, { ...ARMED, realHeld: true, bridgeReturn: BR({ keepOneIn: 1 }) });
+    fillTo(r, M - 6);
+    const bridgeB = craft(r, 1n << 251n);
+    r.ctl.session = async (o) => ({ outcome: o.url === B ? 'already-held' : 'bound', bridgeId: o.url === B ? bridgeB : (r.big ^ (1n << 252n)), sample: [], peersOffered: 0 });
+    r.peer._brUrlId.set(B, bridgeB);                         // an earlier return learned who answers at B, and B is held
+    r.ctl.returns.length = 0;
+    await r.peer._bridgeReturnTick();
+    check('T7 the peer returns to its first bridge when that is the one it does not hold', r.ctl.returns.length >= 1 && r.ctl.returns[0].url === A, r.ctl.returns.map((x) => x.url).join(','));
+    check('T8 and learns which node answers at that address', r.peer._brUrlId.get(A) === (r.big ^ (1n << 252n)));
+    // The keeper keeps a bridge whose channel is up and whose table entry is not written yet.
+    check('T9 a keeper keeps a bridge whose channel is up before its table entry exists', r.peer._brStanding.has(r.big ^ (1n << 252n)) && !r.ctl.closed.some((x) => x === (r.big ^ (1n << 252n))));
+    await r.peer.stop?.();
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

@@ -59,6 +59,9 @@ async function makePeer(net, domain, lat, lng, opts = {}, firstUrl = null) {
     const sample = ctl.sampleOverride ?? [...b.node.synaptome.keys()].map((k) => toHex(k));
     return { outcome: held ? 'already-held' : 'bound', url, ms: 1, bridgeId: b.big, sample, peersOffered: sample.length };
   };
+  // 4.167.0: the web transport names the node behind its first bridge (bridgeNodeIdBig); the return's
+  // pick reads it to tell whether that bridge is still held. The stand-in does the same.
+  Object.defineProperty(sim, 'bridgeNodeIdBig', { configurable: true, get: () => (firstUrl ? (bridges.get(firstUrl)?.big ?? null) : null) });
   const origClose = sim.closeConnection.bind(sim);
   sim.closeConnection = async (x) => { ctl.closed.push(x); return origClose(x); };
   const transport = sim;
