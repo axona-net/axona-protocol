@@ -158,6 +158,44 @@ async function main() {
     for (const f of frames) { const key = `${f.type}/${f.inner ?? '-'}`; if ((report.get(key) ?? 0) < f.bytes) report.set(key, f.bytes); }
   }
 
+  console.log('\n── C2. the reserve on the longest routed header ──');
+  {
+    // Section C measured frames on a three-peer network, where a path holds one
+    // or two ids. A production frame can carry a path of 16 ids AND a return
+    // path of 16 ids (AxonaPeer SIGNAL_RPATH_MAX), a via id and a hop-attempt
+    // id. Build that header by hand around the LARGEST body pub admits and
+    // measure it for each of the three frames that carry one message alone.
+    const id66 = '89' + 'ab'.repeat(32);
+    const sixteen = Array.from({ length: 16 }, () => id66);
+    const body = 'x'.repeat(8) + '"'.repeat(0);
+    const n = await largestAdmitted(A.peer, { region: 'useast', name: 'zz-reserve' }, 'x', author);
+    frames.length = 0;
+    const mid = await A.peer.pub({ region: 'useast', name: 'wf-reserve' }, 'x'.repeat(n), { signWith: author });
+    await wait(300);
+    // The envelope as published, wherever it now sits: in a routed PUB frame, or
+    // (when the publisher itself roots the topic and nothing is routed) in a
+    // cache on one of the three peers.
+    let json = frames.find((f) => f.type === 'route_msg' && f.body?.payload?.json?.includes?.(mid))?.body.payload.json ?? null;
+    if (!json) for (const x of all) for (const r of x.peer._axonaManager.axonRoles.values()) { const c = r.cache.find((e) => e.msgId === mid); if (c) json = c.json; }
+    check('the largest admitted envelope was found', typeof json === 'string' && json.includes(mid));
+    check('it sits at the limit: within 8 bytes of WIRE_BODY_MAX', typeof json === 'string' && wireBodyBytes(json) <= WIRE_BODY_MAX && wireBodyBytes(json) > WIRE_BODY_MAX - 8, json ? String(wireBodyBytes(json)) : '');
+    if (json) {
+      const header = { targetId: id66, hops: 15, originId: id66, path: sixteen, via: id66, rpath: sixteen, hopAttemptId: 'f'.repeat(32) };
+      const entry = { json, publishTs: 1796741045276, msgId: mid, seq: 999999 };
+      const worst = {
+        'PUB':      { type: 'pubsub:pub',      payload: { topicId: id66, via: [id66, id66, id66], json } },
+        'DELIVER':  { type: 'pubsub:deliver',  payload: { topicId: id66, from: id66, msgs: [entry], gen: { root: id66, epoch: 999999 }, attach: 'f'.repeat(32) } },
+        'REPLAYUP': { type: 'pubsub:replayup', payload: { topicId: id66, msgs: [entry], dels: [], part: 99, of: 99 } },
+        'REPLICATE':{ type: 'pubsub:replicate',payload: { topicId: id66, from: id66, msgs: [entry], dels: [], rd: { since: 1796741045276, hw: 1796741045276 }, issuedAt: 1796741045276, gen: { root: id66, epoch: 999999 }, part: 99, of: 99 } },
+      };
+      for (const [name, b] of Object.entries(worst)) {
+        const bytes = utf8Bytes(encode({ k: 'req', id: 'ffffffffffffffff', type: 'route_msg', body: { ...b, ...header } }));
+        check(`${name} with two 16-id paths around the largest body is ${bytes} bytes, at or under ${WIRE_FRAME_CEILING}`, bytes <= WIRE_FRAME_CEILING);
+      }
+    }
+    void body;
+  }
+
   console.log('\n── D. an app\'s own cap ──');
   const T = await makePeer(net, { maxPublishBytes: 2000 });
   let e1 = null; try { await T.peer.pub({ region: 'useast', name: 'wf-own' }, 'x'.repeat(4000), { signWith: ANONYMOUS }); } catch (e) { e1 = e; }

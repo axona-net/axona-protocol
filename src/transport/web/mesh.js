@@ -686,7 +686,26 @@ export class MeshManager {
     const e = m.get(kind) ?? { count: 0, max: 0, loggedAt: 0, total: 0 };
     e.count++; e.total++; if (bytes > e.max) e.max = bytes;
     if (now - e.loggedAt >= 60_000) {
-      this._log('frame-over-ceiling', { kind, bytes, max: e.max, count: e.count, total: e.total, ceiling: WIRE_FRAME_CEILING });
+      // WHO BUILT IT (4.164.0, after the first testnet run logged a 66,296-byte
+      // REPLAYUP and could not say whose it was). A routed frame leaves its
+      // builder with hops 1 and is forwarded with hops above 1, so `built` tells
+      // a frame this node made from one it is passing along. The counts and the
+      // part and corr marks tell a cut push from an uncut one and a merge frame
+      // from a plain pull answer. No body, no id beyond a prefix.
+      const b = payload?.body, p = b?.payload;
+      const shape = (b && typeof b === 'object') ? {
+        built: b.hops === 1,
+        hops: Number.isFinite(b.hops) ? b.hops : null,
+        origin: typeof b.originId === 'string' ? b.originId.slice(0, 10) : null,
+        pathLen: Array.isArray(b.path) ? b.path.length : 0,
+        rpathLen: Array.isArray(b.rpath) ? b.rpath.length : 0,
+        msgs: Array.isArray(p?.msgs) ? p.msgs.length : null,
+        dels: Array.isArray(p?.dels) ? p.dels.length : null,
+        part: Number.isInteger(p?.part) ? `${p.part}/${p.of}` : null,
+        corr: typeof p?.corr === 'string',
+        topic: typeof p?.topicId === 'string' ? p.topicId.slice(0, 12) : null,
+      } : {};
+      this._log('frame-over-ceiling', { kind, bytes, max: e.max, count: e.count, total: e.total, ceiling: WIRE_FRAME_CEILING, ...shape });
       e.loggedAt = now; e.count = 0;
     }
     m.set(kind, e);
