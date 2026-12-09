@@ -5,7 +5,7 @@
     "onNotification",
     "onRoutedMessage"
   ],
-  "treeHash": "6221c29b364ed0d44b8078bffcb6aa71276c68b3",
+  "treeHash": "195fa5fca440e59b74f6af3d71044b46f5d7646b",
   "filesScanned": 94,
   "summary": {
     "migration-target": 48,
@@ -22,7 +22,7 @@
   "rows": [
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1067,
+      "line": 1072,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lookup_step",
@@ -31,7 +31,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1090,
+      "line": 1095,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lookup_walk",
@@ -40,7 +40,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1111,
+      "line": 1116,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lookup_done",
@@ -49,7 +49,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1117,
+      "line": 1122,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lookahead_probe",
@@ -58,7 +58,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1149,
+      "line": 1154,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "reinforce",
@@ -67,7 +67,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1177,
+      "line": 1182,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "triadic_introduce",
@@ -76,7 +76,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1186,
+      "line": 1191,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "hop_cache",
@@ -85,7 +85,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1187,
+      "line": 1192,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "lateral_spread",
@@ -94,7 +94,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1198,
+      "line": 1203,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "presence",
@@ -103,7 +103,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1245,
+      "line": 1250,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "peer-leaving",
@@ -112,7 +112,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1280,
+      "line": 1285,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "local_probe",
@@ -121,7 +121,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1304,
+      "line": 1309,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "find_closest_set",
@@ -130,7 +130,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1333,
+      "line": 1338,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "peer_exchange",
@@ -139,7 +139,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1363,
+      "line": 1368,
       "callee": "registerFrame",
       "receiver": "this._b5door",
       "wire": "route_msg",
@@ -148,7 +148,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 1603,
+      "line": 1608,
       "callee": "registerFrame",
       "receiver": "this._b3door",
       "wire": "mesh:signal",
@@ -157,7 +157,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 5399,
+      "line": 5419,
       "callee": "onMessage",
       "receiver": "def",
       "wire": "—",
@@ -166,7 +166,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 5412,
+      "line": 5432,
       "callee": "registerFrame",
       "receiver": "this._b6door",
       "wire": "axona:direct",
@@ -176,7 +176,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 5428,
+      "line": 5448,
       "callee": "registerFrame",
       "receiver": "this._b6door",
       "wire": "axona:direct",
@@ -186,7 +186,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 5980,
+      "line": 6000,
       "callee": "onDirectMessage",
       "receiver": "peer",
       "wire": "<type>",
@@ -195,7 +195,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 6032,
+      "line": 6052,
       "callee": "registerFrame",
       "receiver": "peer._b6door",
       "wire": "__tunneled_direct__",
@@ -205,7 +205,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 7783,
+      "line": 7803,
       "callee": "onDirectMessage",
       "receiver": "def",
       "wire": "—",
@@ -214,7 +214,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 58,
+      "line": 59,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:sub",
@@ -223,7 +223,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 59,
+      "line": 60,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:unsub",
@@ -232,7 +232,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 60,
+      "line": 61,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:pub",
@@ -241,7 +241,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 61,
+      "line": 62,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:deliver",
@@ -250,7 +250,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 62,
+      "line": 63,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:adopt",
@@ -259,7 +259,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 63,
+      "line": 64,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:adoptack",
@@ -268,7 +268,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 64,
+      "line": 65,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:mergeoffer",
@@ -277,7 +277,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 65,
+      "line": 66,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:replayack",
@@ -286,7 +286,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 66,
+      "line": 67,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:mergeclosed",
@@ -295,7 +295,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 67,
+      "line": 68,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:pullup",
@@ -304,7 +304,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 68,
+      "line": 69,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:handoffack",
@@ -313,7 +313,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 69,
+      "line": 70,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:replayup",
@@ -322,7 +322,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 70,
+      "line": 71,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:handoff",
@@ -331,7 +331,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 71,
+      "line": 72,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:replicate",
@@ -340,7 +340,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 72,
+      "line": 73,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:kill",
@@ -349,7 +349,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 73,
+      "line": 74,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:ingestack",
@@ -358,7 +358,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 74,
+      "line": 75,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:receiptprobe",
@@ -367,7 +367,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 75,
+      "line": 76,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:receiptnack",
@@ -376,7 +376,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 76,
+      "line": 77,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:touch",
@@ -385,7 +385,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 77,
+      "line": 78,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:pull",
@@ -394,7 +394,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 78,
+      "line": 79,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:pullresp",
@@ -403,7 +403,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 79,
+      "line": 80,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:rootbeacon",
@@ -412,7 +412,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 80,
+      "line": 81,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:metricson",
@@ -421,7 +421,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 81,
+      "line": 82,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:topicterminated",
@@ -430,7 +430,7 @@
     },
     {
       "file": "pubsub/wireHandlers.js",
-      "line": 82,
+      "line": 83,
       "callee": "registerFrame",
       "receiver": "this._frameDoor",
       "wire": "pubsub:rehome",

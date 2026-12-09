@@ -162,10 +162,15 @@ async function testPubValidation() {
   check('oversize message → PUBLISH_PAYLOAD_TOO_LARGE',
     err instanceof PublishError && err.code === ErrorCodes.PUBLISH_PAYLOAD_TOO_LARGE);
 
-  // 32 KiB still over the WebRTC-interop floor (~16 KiB reliable limit, O-5).
+  // 4.164.0: the limit is the 64 KiB frame on the wire, not 15 KiB of envelope.
+  // 32 KiB of plain text fits a frame and publishes; 70,000 characters do not.
+  // (The boundary itself, by content kind, is fence_wire_frame_publish.mjs.)
   err = null;
   try { await peer.pub(CATS, 'z'.repeat(32 * 1024), { signWith: ANONYMOUS }); } catch (e) { err = e; }
-  check('32 KiB message → PUBLISH_PAYLOAD_TOO_LARGE (16 KiB reliable limit, O-5)',
+  check('32 KiB of plain text publishes (64 KiB frame limit, 4.164.0)', err === null);
+  err = null;
+  try { await peer.pub(CATS, 'z'.repeat(70000), { signWith: ANONYMOUS }); } catch (e) { err = e; }
+  check('70,000 characters → PUBLISH_PAYLOAD_TOO_LARGE (64 KiB frame limit)',
     err instanceof PublishError && err.code === ErrorCodes.PUBLISH_PAYLOAD_TOO_LARGE);
 
   // A small message (well under the interop floor) still publishes.
