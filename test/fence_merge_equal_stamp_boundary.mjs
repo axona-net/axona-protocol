@@ -7,7 +7,7 @@
 // The cache defines no order among entries that share a stamp, so the
 // export sorts by (publishTs, msgId) and a frame boundary that fell inside
 // a group would make the pair cursor ambiguous across a restart. Two
-// scenes, bodies sized against REPLAY_CHUNK_BYTES (96 KiB):
+// scenes, bodies sized against MERGE_FRAME_BYTES (96 KiB):
 //   A: t1 (50 KiB), then t2a + t2b (30 KiB each, one stamp). A frame of
 //      96 KiB would fit t1 + t2a and end inside the t2 group → the first
 //      frame carries t1 alone and the second carries t2a + t2b.
@@ -23,7 +23,7 @@
 // (frame 1 = [t1, t2a]).
 // Run: node test/fence_merge_equal_stamp_boundary.mjs
 // =====================================================================
-import { REPLAY_CHUNK_BYTES } from '../src/pubsub/constants.js';
+import { MERGE_FRAME_BYTES } from '../src/pubsub/constants.js';   // 4.170.0: the export packs to the wire frame target (28 KiB), was 96 KiB
 import { realTopic, makeManagerAt, signedPub, log, idHex } from './lib/mergeFixture.mjs';
 import { buildEnvelope } from '../src/pubsub/envelope.js';
 import { author } from './lib/mergeFixture.mjs';
@@ -70,7 +70,7 @@ async function run(specs) {
 }
 { // A
   const t = 1_000_500;
-  const { ids, frames } = await run([[1, t, 50 * KB], [2, t + 1, 30 * KB], [3, t + 1, 30 * KB]]);
+  const { ids, frames } = await run([[1, t, 15 * KB], [2, t + 1, 9 * KB], [3, t + 1, 9 * KB]]);   // 4.170.0: scaled to the 28 KiB frame: t1 + t2a fits, + t2b does not
   const [t1, a2, b2] = ids;
   const sortedT2 = [a2, b2].sort();
   check('A1 frame 1 = [t1] alone; frame 2 = the whole t2 group', frames.length === 2 && frames[0].msgs.map((m) => m.msgId).join() === t1 && frames[1].msgs.map((m) => m.msgId).join() === sortedT2.join(), JSON.stringify(frames.map((f) => f.msgs.map((m) => m.msgId.slice(0, 6)))));
@@ -78,11 +78,11 @@ async function run(specs) {
 }
 { // B
   const t = 2_000_500;
-  const { ids, frames } = await run([[1, t, 40 * KB], [2, t, 40 * KB], [3, t, 40 * KB]]);
+  const { ids, frames } = await run([[1, t, 12 * KB], [2, t, 12 * KB], [3, t, 12 * KB]]);   // 4.170.0: scaled: the group (36 KiB) alone exceeds a frame
   const all = frames.flatMap((f) => f.msgs.map((m) => m.msgId));
   const sorted = ids.slice().sort();
   const contiguous = frames.every((f, i) => i === 0 ? f.cursor === 'h' : f.cursor === frames[i - 1].lastCursor);
-  check('B all three equal-stamp bodies arrive across ≥ 2 frames, in msgId order, with cursor continuity (the group alone exceeds a frame)', frames.length >= 2 && all.join() === sorted.join() && contiguous && frames[frames.length - 1].more === false, JSON.stringify({ frames: frames.length, sizes: frames.map((f) => f.msgs.length), chunk: REPLAY_CHUNK_BYTES }));
+  check('B all three equal-stamp bodies arrive across ≥ 2 frames, in msgId order, with cursor continuity (the group alone exceeds a frame)', frames.length >= 2 && all.join() === sorted.join() && contiguous && frames[frames.length - 1].more === false, JSON.stringify({ frames: frames.length, sizes: frames.map((f) => f.msgs.length), chunk: MERGE_FRAME_BYTES }));
 }
 
 console.log(`\nfence_merge_equal_stamp_boundary: ${passed} passed, ${failed} failed`);

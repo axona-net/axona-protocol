@@ -22,7 +22,7 @@
 // fails (a header is sent).
 // Run: node test/fence_merge_export_bound.mjs
 // =====================================================================
-import { EXPORT_BYTES_MAX, MERGE_F_MAX, CACHE_BYTES, CACHE_MAX, MERGE_TOMB_PROOF_MAX_BYTES, REPLAY_CHUNK_BYTES } from '../src/pubsub/constants.js';
+import { EXPORT_BYTES_MAX, MERGE_F_MAX, CACHE_BYTES, CACHE_MAX, MERGE_TOMB_PROOF_MAX_BYTES, REPLAY_CHUNK_BYTES, MERGE_FRAME_BYTES } from '../src/pubsub/constants.js';
 import { realTopic, makeManagerAt, rootWithBodies, log, idHex } from './lib/mergeFixture.mjs';
 
 let passed = 0, failed = 0;
@@ -30,7 +30,7 @@ const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} 
 
 console.log('fence_merge_export_bound: 4(d) — the serialized export is measured at the cut against EXPORT_BYTES_MAX');
 
-check('1 the derivation: the bound covers a full body cache plus the tombstone cap at maximum proof size; F_MAX is the frame count plus the header', EXPORT_BYTES_MAX >= CACHE_BYTES + CACHE_MAX * MERGE_TOMB_PROOF_MAX_BYTES && MERGE_F_MAX === Math.ceil(EXPORT_BYTES_MAX / REPLAY_CHUNK_BYTES) + 1, JSON.stringify({ EXPORT_BYTES_MAX, MERGE_F_MAX }));
+check('1 the derivation: the bound covers a full body cache plus the tombstone cap at maximum proof size; F_MAX is the frame count plus the header', EXPORT_BYTES_MAX >= CACHE_BYTES + CACHE_MAX * MERGE_TOMB_PROOF_MAX_BYTES && MERGE_F_MAX === Math.ceil(EXPORT_BYTES_MAX / MERGE_FRAME_BYTES) + 1 /* 4.170.0: frames are cut to the wire frame target */, JSON.stringify({ EXPORT_BYTES_MAX, MERGE_F_MAX }));
 
 const L = await realTopic('export-bound');
 const meta = (ctx, from) => ({ targetId: ctx.self, isTerminal: true, hopCount: 1, fromId: idHex(from) });
