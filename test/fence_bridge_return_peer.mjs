@@ -53,6 +53,7 @@ async function makePeer(net, domain, opts = {}) {
       if (prop === 'connectViaRelay') return (hex) => { ctl.relay.push(hex); return ctl.relayReturn; };
       if (prop === 'openConnection') return async (x) => { ctl.opens.push(x); return false; };
       if (prop === 'closeConnection') return async (x) => { ctl.closed.push(x); };
+      if (prop === 'bridgeUrl') return ctl.bridgeUrl ?? undefined;
       if (prop === 'bridgeReturn') return !ctl.hasReturn ? undefined : async (o) => { ctl.returns.push({ ...o, at: Date.now() }); return { url: o.url, ms: 1, ...(await ctl.session(o)) }; };
       const v = Reflect.get(target, prop, recv);
       return typeof v === 'function' ? v.bind(target) : v;
@@ -448,6 +449,38 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     // The keeper keeps a bridge whose channel is up and whose table entry is not written yet.
     check('T9 a keeper keeps a bridge whose channel is up before its table entry exists', r.peer._brStanding.has(r.big ^ (1n << 252n)) && !r.ctl.closed.some((x) => x === (r.big ^ (1n << 252n))));
     await r.peer.stop?.();
+  }
+
+  console.log('U. every node checks in (4.168.0)');
+  {
+    // makePeer builds the peer after the transport, so the stand-in's address is set through opts.
+    const mk = async (ctlPatch, opts) => {
+      const id = await createNodeIdentity({ lat: 40.7, lng: -74.0 });
+      const sim = simTransport({ network: net, identity: id, heartbeatMs: 0 });
+      await sim.start(id.id);
+      const transport = new Proxy(sim, { get(target, prop, recv) {
+        if (prop === 'bridgeUrl') return ctlPatch.bridgeUrl;
+        if (prop === 'bridgeReturn') return ctlPatch.hasReturn === false ? undefined : (async () => ({ outcome: 'no-hello', bridgeId: null, sample: [], peersOffered: 0 }));
+        const v = Reflect.get(target, prop, recv); return typeof v === 'function' ? v.bind(target) : v;
+      } });
+      const node = new NeuronNode({ id: fromHex(id.id), lat: 40.7, lng: -74.0 });
+      node.transport = transport;
+      return new AxonaPeer({ domain, node, nodeIdentity: id, transport, ...opts });
+    };
+    const p1 = await mk({ bridgeUrl: A }, {});
+    check('U1 no option, a transport that names its bridge and can return: armed, that bridge its one address', p1._bridgeReturnArmed() === true && p1.bridgeReturnStatus().plan.firstBridgeUrl === A && p1.bridgeReturnStatus().plan.seeds === 0 && p1.bridgeReturnStatus().periodMs === 20 * 60 * 1000);
+    const p2 = await mk({ bridgeUrl: A }, { bridgeReturn: false });
+    check('U2 bridgeReturn:false turns it off', p2._bridgeReturnArmed() === false && p2.bridgeReturnStatus() === null);
+    const p3 = await mk({ bridgeUrl: null }, {});
+    check('U3 a transport with no bridge (mesh-only, the simulator) is not armed', p3._bridgeReturnArmed() === false);
+    const p4 = await mk({ bridgeUrl: A, hasReturn: false }, {});
+    check('U4 a transport that cannot run a return session is not armed', p4._bridgeReturnArmed() === false);
+    const p5 = await mk({ bridgeUrl: A }, { bridgeReturn: { seeds: [B], firstBridgeUrl: A, periodMs: 60_000 } });
+    check('U5 an explicit option still rules', p5.bridgeReturnStatus().plan.seeds === 1 && p5.bridgeReturnStatus().periodMs === 60_000);
+    const p6 = await mk({ bridgeUrl: 'http://not-a-socket' }, {});
+    check('U6 an address that is not ws(s) does not arm and does not throw', p6._bridgeReturnArmed() === false);
+    const src = (await import('node:fs')).readFileSync(new URL('../src/transport/web/index.js', import.meta.url), 'utf8');
+    check('U7 the web transport exposes its bridge address, null when mesh-only', /defineProperty\(composite, 'bridgeUrl'/.test(src) && /mesh-only\.invalid'\) \? bridgeUrl : null/.test(src));
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
