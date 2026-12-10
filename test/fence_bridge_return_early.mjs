@@ -17,6 +17,8 @@
 //   D. BOUNDS. A second loss while one waits joins it; a loss inside the
 //      cooldown draws nothing; a regular tick sooner than the draw is the
 //      return; stop() cancels a pending one.
+//   F. A BRIDGE THAT ANNOUNCES ITS DEPARTURE (peer-leaving) draws the early
+//      return too: a restart for a deploy never reaches _peerDeath.
 //   E. THE STAGGER. Forty nodes that lose the same bridge at the same instant
 //      draw forty different delays spread across the window, and the delay is
 //      the node's own draw (its rnd), not a shared clock.
@@ -53,6 +55,23 @@ async function makePeer(net, domain, opts = {}) {
   node.transport = transport;
   const peer = new AxonaPeer({ domain, node, nodeIdentity: id, transport, ...opts });
   peer._brHoldsUrl = () => false;
+  await peer.start();
+  if (peer._maintainTimer) { clearInterval(peer._maintainTimer); peer._maintainTimer = null; }
+  return { peer, id, node, big: fromHex(id.id), ctl };
+}
+// Section F needs the frame handlers, and a Proxy around the sim transport keeps
+// registerFrame from installing them; so this peer is built on the bare sim with
+// the return session attached to the instance itself.
+async function makeBarePeer(net, domain, opts = {}) {
+  const id = await createNodeIdentity({ lat: 40.7, lng: -74.0 });
+  const sim = simTransport({ network: net, identity: id, heartbeatMs: 0 });
+  await sim.start(id.id);
+  const ctl = { returns: [] };
+  Object.defineProperty(sim, 'bridgeUrl', { value: A });
+  Object.defineProperty(sim, 'bridgeReturn', { value: async (o) => { ctl.returns.push({ ...o, at: Date.now() }); return { url: o.url, ms: 1, outcome: 'no-hello', bridgeId: null, sample: [], peersOffered: 0 }; } });
+  const node = new NeuronNode({ id: fromHex(id.id), lat: 40.7, lng: -74.0 });
+  node.transport = sim;
+  const peer = new AxonaPeer({ domain, node, nodeIdentity: id, transport: sim, ...opts });
   await peer.start();
   if (peer._maintainTimer) { clearInterval(peer._maintainTimer); peer._maintainTimer = null; }
   return { peer, id, node, big: fromHex(id.id), ctl };
@@ -159,6 +178,27 @@ process.on('exit', (code) => { if (!finished && code === 0) { console.log('  ✗
     await s.peer.stop?.();
     await wait(250);
     check('D4 stop() cancels a pending early return: no session after stop', pending && s.peer._brEarlyTimer === null && s.ctl.returns.length === 0, `pending ${pending} sessions ${s.ctl.returns.length}`);
+  }
+
+  console.log('F. a bridge that announces its departure (peer-leaving) draws the early return');
+  {
+    // Testnet B2, 2026-12-10 00:35:11Z: a restarting bridge says peer-leaving and its
+    // channel never reaches _peerDeath. The departure path must draw the return too.
+    const r = await makeBarePeer(net, domain, { bridgeReturn: BR({ minMs: 5_000, spreadMs: 5_000, cooldownMs: 0 }) });
+    check('F0a the bare peer is armed', r.peer._bridgeReturnArmed() === true);
+    const bid = await createNodeIdentity({ lat: 38, lng: -77, region: 'bridge' });
+    const bsim = simTransport({ network: net, identity: bid, heartbeatMs: 0 });
+    await bsim.start(bid.id);
+    const bBig = fromHex(bid.id);
+    check('F0 the sending node is in the bridge region', (bBig >> 256n) === 0xffn, bid.id.slice(0, 4));
+    await bsim.openConnection(r.id.id);
+    seat(r, bBig);
+    await bsim.notify(r.id.id, 'peer-leaving', { from: bid.id });
+    await wait(50);
+    const st = r.peer._brEarlyStats;
+    check('F1 the leaving bridge is out of the table', !r.node.synaptome.has(bBig));
+    check('F2 its departure drew one early return', st.lost === 1 && st.scheduled === 1 && r.peer._brEarlyTimer !== null, JSON.stringify(st));
+    await r.peer.stop?.(); await bsim.stop?.();
   }
 
   console.log('E. the stagger');
