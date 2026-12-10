@@ -1572,6 +1572,11 @@
       "note": "dual-root 4(d) d3, the cursor: a PULLUP whose cursor is not lastCursorSent is merge-cursor-invalid and answered with no frame; the correct cursor is answered; an entry the TTL expired out of the live cache mid-merge is still in the frame (the export is the snapshot fixed at the cut); the frame's lastCursor is the (publishTs, msgId) pair of the last entry sent. Mutant: answer a wrong cursor anyway -> 1; export from the live cache -> 3."
     },
     {
+      "file": "fence_bridge_return_early.mjs",
+      "class": "default",
+      "note": "4.171.0 (David 2026-12-09 'Build the early return when a node loses its bridge, but make it staggered so that we don't have all nodes reconnecting at once'): the loss of a held bridge draws one extra return at a delay drawn over [30 s, 10 min 30 s); one pending per node, one per 10 min, none when the regular tick is sooner; forty nodes draw forty spread delays."
+    },
+    {
       "file": "fence_merge_export_frames.mjs",
       "class": "default",
       "note": "4.170.0 (David 2026-12-09 'We need to do the merge export ... all cache transfers must be chunked when necessary'): the merge export leaves in frames under the 64 KiB wire ceiling. It was packed to 96 KiB of characters and was the one cache transfer 4.169.0 left uncut (a 66,296-byte frame read on testnet). 53 bodies incl. one of 60,000 characters and twelve of three-byte characters, pulled by cursor: every frame body at or under WIRE_BODY_MAX, multi-body frames at or under the frame target, every body once in order, cursor continuity, the manifest on the last frame. Timing: version still 1; the new bound 194,500 ms is inside an old node's limits and the old 191,000 ms inside a new node's, so old and new nodes still merge during a roll. 10 checks. Mutant: pack to REPLAY_CHUNK_BYTES again -> 1, 2."
