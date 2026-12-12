@@ -1,0 +1,157 @@
+// fence_hold_released_on_departure.mjs — a step-down hold toward a root that was
+// a live neighbour and has LEFT is released (4.173.0).
+//
+// #council, 2026-12-12 12:08:43Z to 12:13:46Z. A node joined, meshed directly
+// with the droplet relay that held the root of an EMPTY #council, beaconed as a
+// closer root, and left. The droplet had stood down with nothing to merge and
+// held for the full STEPDOWN_HOLD_MS toward a node that no longer existed. Its
+// journal: 326 `undeliverable … step-down-hold`, then `root-hold-expired heldS 302`.
+//
+// What this fences:
+//   A. the outage shape: held root was a neighbour, left, role reaped. The next
+//      bare SUB releases the hold and roots HERE. (Mutant: remove the release in
+//      _holdIntercept -> the SUB is answered undeliverable and no root forms.)
+//   B. the same with the role still present: promote() takes the seat back.
+//      (Mutant: remove the release in _holdBlocks -> promote refused.)
+//   C. PRESERVED, GH #58: a held root that was NEVER a neighbour keeps its hold
+//      for the full STEPDOWN_HOLD_MS. (Mutant: drop the `seen` test -> released.)
+//   D. PRESERVED: a held root that left our neighbour set but is still named by
+//      a fresh beacon keeps its hold; once that beacon is stale, it is released.
+//   E. PRESERVED: the accepted-winner hold of a merge is never released early.
+//   F. a held root that is STILL a neighbour is forwarded to, not released.
+//
+// Run: node test/fence_hold_released_on_departure.mjs
+import { AxonaManager } from '../src/pubsub/AxonaManager.js';
+import { sealTestDht } from './lib/testCapability.mjs';
+import { makeMergeState } from '../src/pubsub/rootClaim.js';
+
+let passed = 0, failed = 0;
+const check = (label, cond, extra = '') => {
+  if (cond) { console.log(`  ✓ ${label}`); passed++; }
+  else      { console.log(`  ✗ ${label} ${extra}`); failed++; }
+};
+const idHex = (big) => big.toString(16).padStart(66, '0');
+
+function makeManager({ selfBig, neighbors = [] } = {}) {
+  const routed = [];
+  const logs = [];
+  const clock = { t: 1_000_000 };
+  const nb = { list: neighbors.slice() };
+  const dht = {
+    getSelfId: () => selfBig,
+    onRoutedMessage: () => {},
+    verdictsSupported: false,
+    routeMessage: (target, type, payload) => { routed.push({ target, type, payload }); },
+    neighbors: () => nb.list.map(idHex),
+    bridgeId: () => null,
+  };
+  const am = new AxonaManager({ dht: sealTestDht(dht), emitLog: (lvl, ev, ctx) => logs.push({ lvl, ev, ctx }) });
+  am._now = () => clock.t;
+  return { am, rc: am._rootClaim, routed, logs, clock, nb };
+}
+const has = (logs, ev) => logs.some((l) => l.ev === `pubsub:${ev}`);
+const undeliv = (logs) => logs.filter((l) => l.ev === 'pubsub:undeliverable' && l.ctx?.why === 'step-down-hold').length;
+
+async function main() {
+  console.log('step-down hold released when the held root departs\n');
+  const SELF = (0x80n << 248n) | 0x1000n;
+  const T    = SELF ^ 0x10n;
+  const NEAR = T ^ 0x1n;                               // strictly closer to T than self
+  const SUBR = (0x80n << 248n) | 0x9999n;
+  const bare = { via: [] };
+  const terminal = { isTerminal: true };
+  const sub = () => ({ topicId: idHex(T), via: [], subscriberId: idHex(SUBR), since: 0 });
+
+  // ── A. the outage: neighbour root, departed, role reaped, bare SUB ──────
+  {
+    const { am, rc, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    rc.become(T, 'sub-terminal');
+    check('A precondition: demote toward the neighbour root', rc.demote(T, idHex(NEAR), 'beacon-closer') === true);
+    check('A precondition: hold armed and the root was seen live', rc.holdFor(T)?.seen === true);
+    am.axonRoles.delete(T);                             // role-reaped why:idle, as in the journal
+    nb.list = [];                                       // the node left
+    clock.t += 10_000;
+    await am._onSub(sub(), { isTerminal: true, targetId: SELF });
+    check('A: the hold is released', rc.holdFor(T) === null);
+    check('A: root-hold-released logged with why held-root-departed',
+      logs.some((l) => l.ev === 'pubsub:root-hold-released' && l.ctx?.why === 'held-root-departed'));
+    check('A: this node holds the root again', am.axonRoles.get(T)?.isRoot === true);
+    check('A: no subscribe was answered undeliverable step-down-hold', undeliv(logs) === 0, `got ${undeliv(logs)}`);
+  }
+
+  // ── B. same, role still present: promote() takes the seat ───────────────
+  {
+    const { rc, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    nb.list = [];
+    clock.t += 10_000;
+    rc.promote(role, bare, terminal);
+    check('B: promote allowed 10 s after the held root left', role.isRoot === true);
+    check('B: root-hold-released logged', has(logs, 'root-hold-released'));
+  }
+
+  // ── C. GH #58 preserved: never a neighbour -> the hold stands ───────────
+  {
+    const { am, rc, logs, clock } = makeManager({ selfBig: SELF, neighbors: [] });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'verify-closer');
+    check('C precondition: hold armed, root never seen live', rc.holdFor(T)?.seen === false);
+    clock.t += 90_000;
+    rc.promote(role, bare, terminal);
+    check('C: promote refused 90 s in (the hold stands)', role.isRoot === false);
+    check('C: nothing released', !has(logs, 'root-hold-released'));
+    am.axonRoles.delete(T);
+    await am._onSub(sub(), { isTerminal: true, targetId: SELF });
+    check('C: no-role SUB did not birth a root', !am.axonRoles.has(T));
+    check('C: answered undeliverable step-down-hold', undeliv(logs) === 1, `got ${undeliv(logs)}`);
+    clock.t += am._stepDownHoldMs;
+    check('C: the hold still expires on its clock', rc.holdFor(T) === null && has(logs, 'root-hold-expired'));
+  }
+
+  // ── D. left our neighbour set but still beaconing -> held; stale -> released
+  {
+    const { am, rc, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    nb.list = [];
+    am._rootBeacons.set(T, { root: idHex(NEAR), at: clock.t, exp: clock.t + 600_000, epoch: 0, verified: false });
+    clock.t += 1_000;
+    rc.promote(role, bare, terminal);
+    check('D: a fresh beacon from the held root keeps the hold', role.isRoot === false && !has(logs, 'root-hold-released'));
+    clock.t += Math.ceil(rc._beaconMs * 1.5) + 1;       // past the loose freshness cut
+    rc.promote(role, bare, terminal);
+    check('D: once that beacon is stale the hold is released', role.isRoot === true && has(logs, 'root-hold-released'));
+  }
+
+  // ── E. the accepted-winner hold is never released early ─────────────────
+  {
+    const { am, rc, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    const r = am.axonRoles.get(T);
+    if (!r.merge) r.merge = makeMergeState();            // the real record, so a wrongly allowed promote fails cleanly
+    r.merge.acceptedWinner = { id: idHex(NEAR), epoch: 2, at: clock.t, exp: clock.t + am._stepDownHoldMs };
+    nb.list = [];
+    clock.t += 10_000;
+    rc.promote(role, bare, terminal);
+    check('E: accepted-winner hold stands though the winner is unreachable', role.isRoot === false);
+    check('E: nothing released', !has(logs, 'root-hold-released'));
+  }
+
+  // ── F. still a neighbour -> forwarded to it, not released ───────────────
+  {
+    const { am, rc, routed, logs } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    am.axonRoles.delete(T);
+    routed.length = 0;
+    await am._onSub(sub(), { isTerminal: true, targetId: SELF });
+    check('F: SUB sent pinned to the live held root', routed.some((x) => x.payload?.via?.[0] === idHex(NEAR)));
+    check('F: no root born here, nothing released', !am.axonRoles.has(T) && !has(logs, 'root-hold-released'));
+  }
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+}
+main().catch((e) => { console.error(e); process.exit(1); });

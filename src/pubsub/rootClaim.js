@@ -572,7 +572,9 @@ export class RootClaim {
     // otherwise re-promote on the next bare request, mint knownEpoch + 1 and
     // outrank the live winner at once. `ctx.holdAlways` is set only by step 5.
     if (ctx?.holdAlways || (to ^ topicBig) < (m.nodeId ^ topicBig)) {
-      m._stepDownHold?.set(topicBig, { to: lc(toHex), at: m._now(), lastLog: 0 });
+      // `seen` (4.173.0): was the held root ever a live direct neighbour of ours
+      // during this hold? Only such a hold may be released early (releaseIfDeparted).
+      m._stepDownHold?.set(topicBig, { to: lc(toHex), at: m._now(), lastLog: 0, seen: !!m._isReachableId(lc(toHex)) });
     }
     m._sendSubscribe(topicBig);
     return true;
@@ -624,9 +626,43 @@ export class RootClaim {
     // forward's own verdict and the re-entry ledger bound a dead W.
     const aw = m.axonRoles.get(topicBig)?.merge?.acceptedWinner;
     if (aw && aw.id === h.to && aw.exp > m._now()) return h.to;
-    if (m._isReachableId(h.to)) return h.to;
+    if (m._isReachableId(h.to)) { h.seen = true; return h.to; }
     const c = this.liveCloserRoot(topicBig, { requireReachable });
     return (c && lc(c) === h.to) ? h.to : null;
+  }
+
+  // THE HELD ROOT LEFT (4.173.0; #council 2026-12-12 12:08:43Z-12:13:46Z).
+  // A node joined, meshed DIRECTLY with the root of an empty topic, beaconed as
+  // a closer root and left. The old root had stood down with no custody to merge,
+  // so it held for the full STEPDOWN_HOLD_MS toward a node that no longer existed:
+  // 326 subscribes answered undeliverable(step-down-hold) over 302 s, zero roots.
+  //
+  // The hold exists for a root that is ALIVE but that this node cannot reach
+  // (GH #58, smoke_root_stepdown_hold §1): that hold must stand, and it does,
+  // because such a root was never `seen`. This releases ONLY a hold whose target
+  //   · is not the accepted winner of a merge (that hold is step 5's, never ours),
+  //   · WAS a live direct neighbour during the hold (`seen`) and is not one now,
+  //   · and is named by no beacon record still fresh under the loose 1.5×BEACON_MS
+  //     cut — a root that lost its channel to us but still serves keeps beaconing
+  //     through the mesh and keeps its hold.
+  // Returns true when the hold was released; the caller then proceeds as unheld.
+  releaseIfDeparted(topicBig) {
+    const m = this.m;
+    const h = m._stepDownHold?.get(topicBig);
+    if (!h || !h.seen) return false;
+    const role = m.axonRoles.get(topicBig);
+    const aw = role?.merge?.acceptedWinner;
+    if (aw && aw.id === h.to && aw.exp > m._now()) return false;
+    if (m._isReachableId(h.to)) return false;
+    const c = this.liveCloserRoot(topicBig, { requireReachable: false });
+    if (c && lc(c) === h.to) return false;
+    m._stepDownHold.delete(topicBig);
+    if (role?.merge?.candidate && lc(role.merge.candidate.id) === h.to) role.merge.candidate = null;
+    m._log('info', 'root-hold-released', {
+      topic: idHex(topicBig).slice(0, 12), to: h.to.slice(0, 10), why: 'held-root-departed',
+      heldS: Math.round((m._now() - h.at) / 1000),
+    });
+    return true;
   }
 
   // True (and a rate-limited log) when the hold blocks a claim by `via`.
@@ -634,6 +670,7 @@ export class RootClaim {
     const m = this.m;
     const h = this.holdFor(topicBig);
     if (!h) return false;
+    if (this.releaseIfDeparted(topicBig)) return false;   // 4.173.0: the held root was a neighbour and left
     if (m._now() - h.lastLog >= 60_000) {
       h.lastLog = m._now();
       m._log('info', 'root-hold', {
