@@ -572,9 +572,10 @@ export class RootClaim {
     // otherwise re-promote on the next bare request, mint knownEpoch + 1 and
     // outrank the live winner at once. `ctx.holdAlways` is set only by step 5.
     if (ctx?.holdAlways || (to ^ topicBig) < (m.nodeId ^ topicBig)) {
-      // `seen` (4.173.0): was the held root ever a live direct neighbour of ours
+      // `seen` (4.173.0): did this node hold an open channel to the held root
       // during this hold? Only such a hold may be released early (releaseIfDeparted).
-      m._stepDownHold?.set(topicBig, { to: lc(toHex), at: m._now(), lastLog: 0, seen: !!m._isReachableId(lc(toHex)) });
+      // The evidence is the transport's own (channelLive), never the neighbour list.
+      m._stepDownHold?.set(topicBig, { to: lc(toHex), at: m._now(), lastLog: 0, seen: this.channelLive(lc(toHex)) === true });
     }
     m._sendSubscribe(topicBig);
     return true;
@@ -626,7 +627,13 @@ export class RootClaim {
     // forward's own verdict and the re-entry ledger bound a dead W.
     const aw = m.axonRoles.get(topicBig)?.merge?.acceptedWinner;
     if (aw && aw.id === h.to && aw.exp > m._now()) return h.to;
-    if (m._isReachableId(h.to)) { h.seen = true; return h.to; }
+    // Channel evidence first (Aster fff8d237, Orion b9fc219f). The neighbour list
+    // routes ONLY on an adapter with no liveness reader, and never marks `seen`:
+    // on the real adapter it can name a peer whose channel is gone, and a hold
+    // would then forward to a dead node for its whole clock.
+    const live = this.channelLive(h.to);
+    if (live === true) { h.seen = true; return h.to; }
+    if (live === null && m._isReachableId(h.to)) return h.to;
     const c = this.liveCloserRoot(topicBig, { requireReachable });
     return (c && lc(c) === h.to) ? h.to : null;
   }
@@ -641,11 +648,24 @@ export class RootClaim {
   // (GH #58, smoke_root_stepdown_hold §1): that hold must stand, and it does,
   // because such a root was never `seen`. This releases ONLY a hold whose target
   //   · is not the accepted winner of a merge (that hold is step 5's, never ours),
-  //   · WAS a live direct neighbour during the hold (`seen`) and is not one now,
+  //   · had an OPEN CHANNEL to us during the hold (`seen`) and has none now,
   //   · and is named by no beacon record still fresh under the loose 1.5×BEACON_MS
   //     cut — a root that lost its channel to us but still serves keeps beaconing
   //     through the mesh and keeps its hold.
   // Returns true when the hold was released; the caller then proceeds as unheld.
+  //
+  // CHANNEL EVIDENCE (Aster fff8d237). "Was a neighbour" and "is not one now" are
+  // read from dht.isLive, the transport's test of an open, healthy channel. They
+  // are NOT read from dht.neighbors(): on the real adapter that list falls back to
+  // the synaptome when no peer is bound, and the synaptome keeps peers whose
+  // channels are gone. An adapter with no isLive cannot say either way, so the
+  // early release is OFF there and the hold runs its full clock.
+  channelLive(hex) {
+    const m = this.m;
+    if (typeof m.dht?.isLive !== 'function') return null;
+    try { return m.dht.isLive(idBig(hex)) === true; } catch { return false; }
+  }
+
   releaseIfDeparted(topicBig) {
     const m = this.m;
     const h = m._stepDownHold?.get(topicBig);
@@ -653,7 +673,7 @@ export class RootClaim {
     const role = m.axonRoles.get(topicBig);
     const aw = role?.merge?.acceptedWinner;
     if (aw && aw.id === h.to && aw.exp > m._now()) return false;
-    if (m._isReachableId(h.to)) return false;
+    if (this.channelLive(h.to) !== false) return false;   // open channel, or no way to know
     const c = this.liveCloserRoot(topicBig, { requireReachable: false });
     if (c && lc(c) === h.to) return false;
     m._stepDownHold.delete(topicBig);

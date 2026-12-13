@@ -19,6 +19,12 @@
 //      a fresh beacon keeps its hold; once that beacon is stale, it is released.
 //   E. PRESERVED: the accepted-winner hold of a merge is never released early.
 //   F. a held root that is STILL a neighbour is forwarded to, not released.
+//   G. a neighbour the list names but with NO open channel is never `seen`.
+//   H. the channel closed while the list still names the peer: released.
+//   K. the same through the intercept: the SUB is not pinned to the dead peer.
+//   I. an adapter with no isLive: the early release is off.
+//   J. an ordinary disconnect and redial under a fresh beacon: never released.
+//   (G to J answer Aster fff8d237: the evidence is the channel, not the list.)
 //
 // Run: node test/fence_hold_released_on_departure.mjs
 import { AxonaManager } from '../src/pubsub/AxonaManager.js';
@@ -32,11 +38,17 @@ const check = (label, cond, extra = '') => {
 };
 const idHex = (big) => big.toString(16).padStart(66, '0');
 
-function makeManager({ selfBig, neighbors = [] } = {}) {
+// `nb.list` is what dht.neighbors() names. `nb.live` is what dht.isLive answers:
+// the peers with an OPEN CHANNEL. They are kept apart on purpose. On the real
+// adapter neighbors() falls back to the synaptome when no peer is bound, and the
+// synaptome keeps peers whose channels are gone (Aster fff8d237). `nb.live = null`
+// (the default) means "the same as the list"; `withLive: false` builds an adapter
+// with no isLive at all.
+function makeManager({ selfBig, neighbors = [], withLive = true } = {}) {
   const routed = [];
   const logs = [];
   const clock = { t: 1_000_000 };
-  const nb = { list: neighbors.slice() };
+  const nb = { list: neighbors.slice(), live: null };
   const dht = {
     getSelfId: () => selfBig,
     onRoutedMessage: () => {},
@@ -45,6 +57,7 @@ function makeManager({ selfBig, neighbors = [] } = {}) {
     neighbors: () => nb.list.map(idHex),
     bridgeId: () => null,
   };
+  if (withLive) dht.isLive = (big) => (nb.live ?? nb.list).includes(big);
   const am = new AxonaManager({ dht: sealTestDht(dht), emitLog: (lvl, ev, ctx) => logs.push({ lvl, ev, ctx }) });
   am._now = () => clock.t;
   return { am, rc: am._rootClaim, routed, logs, clock, nb };
@@ -58,6 +71,7 @@ async function main() {
   const T    = SELF ^ 0x10n;
   const NEAR = T ^ 0x1n;                               // strictly closer to T than self
   const SUBR = (0x80n << 248n) | 0x9999n;
+  const OTHER = (0x80n << 248n) | 0x7777n;            // an unrelated peer
   const bare = { via: [] };
   const terminal = { isTerminal: true };
   const sub = () => ({ topicId: idHex(T), via: [], subscriberId: idHex(SUBR), since: 0 });
@@ -149,6 +163,88 @@ async function main() {
     await am._onSub(sub(), { isTerminal: true, targetId: SELF });
     check('F: SUB sent pinned to the live held root', routed.some((x) => x.payload?.via?.[0] === idHex(NEAR)));
     check('F: no root born here, nothing released', !am.axonRoles.has(T) && !has(logs, 'root-hold-released'));
+  }
+
+  // ── G. a CACHED neighbour with no channel is not `seen` ─────────────────
+  // neighbors() names NEAR (synaptome fallback) but no channel to it is open.
+  // (Mutant: read `seen` from the neighbour list -> seen true, released early.)
+  {
+    const { rc, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    nb.live = [];                                       // listed, never an open channel
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    check('G precondition: listed neighbour with no channel is not seen', rc.holdFor(T)?.seen === false);
+    nb.list = [OTHER]; nb.live = [OTHER];               // another peer binds: the synaptome fallback ends
+    clock.t += 10_000;
+    rc.promote(role, bare, terminal);
+    check('G: the hold stands when another peer binds (never an open channel)', role.isRoot === false && !has(logs, 'root-hold-released'));
+  }
+
+  // ── H. the channel closed but the neighbour list still names the peer ───
+  // The release must key on the channel, not the list.
+  // (Mutant: guard on the neighbour list -> never released while it is cached.)
+  {
+    const { rc, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    check('H precondition: seen over an open channel', rc.holdFor(T)?.seen === true);
+    nb.live = [];                                       // channel gone; the list still names NEAR
+    clock.t += 10_000;
+    rc.promote(role, bare, terminal);
+    check('H: released though the cached list still names the peer', role.isRoot === true && has(logs, 'root-hold-released'));
+  }
+
+  // ── K. the same through the intercept: no forward to a dead cached peer ─
+  // Role reaped, bare SUB. The list still names NEAR; its channel is gone.
+  // (Mutant: route the hold by the neighbour list -> the SUB is pinned to the
+  // dead peer and no root forms here.)
+  {
+    const { am, rc, routed, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    am.axonRoles.delete(T);
+    nb.live = [];                                       // channel gone; the list still names NEAR
+    clock.t += 10_000;
+    routed.length = 0;
+    await am._onSub(sub(), { isTerminal: true, targetId: SELF });
+    check('K: no SUB pinned to the dead cached peer', !routed.some((x) => x.payload?.via?.[0] === idHex(NEAR)));
+    check('K: released and rooted here', has(logs, 'root-hold-released') && am.axonRoles.get(T)?.isRoot === true);
+  }
+
+  // ── I. an adapter with NO isLive: the early release is off ──────────────
+  // (Mutant: treat "cannot know" as "channel gone" -> released early.)
+  {
+    const { am, rc, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR], withLive: false });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    check('I precondition: no liveness reader, so never seen', rc.holdFor(T)?.seen === false);
+    nb.list = [];
+    clock.t += 10_000;
+    rc.promote(role, bare, terminal);
+    check('I: the hold stands without a liveness reader', role.isRoot === false && !has(logs, 'root-hold-released'));
+    clock.t += am._stepDownHoldMs;
+    check('I: and still expires on its own clock', rc.holdFor(T) === null && has(logs, 'root-hold-expired'));
+  }
+
+  // ── J. ordinary disconnect and redial, the root still beaconing ─────────
+  // The channel drops for a few seconds and comes back. A fresh beacon names the
+  // root throughout. The hold is never released and no root is born here.
+  {
+    const { am, rc, routed, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    am._rootBeacons.set(T, { root: idHex(NEAR), at: clock.t, exp: clock.t + 600_000, epoch: 0, verified: false });
+    nb.list = []; nb.live = [];                         // channel down
+    clock.t += 3_000;
+    rc.promote(role, bare, terminal);
+    check('J: channel down 3 s, beacon fresh: the hold stands', role.isRoot === false && !has(logs, 'root-hold-released'));
+    nb.list = [NEAR]; nb.live = null;                   // redial bound
+    clock.t += 2_000;
+    am.axonRoles.delete(T);
+    routed.length = 0;
+    await am._onSub(sub(), { isTerminal: true, targetId: SELF });
+    check('J: after the redial the SUB goes to the held root', routed.some((x) => x.payload?.via?.[0] === idHex(NEAR)));
+    check('J: never released, no root born here', !has(logs, 'root-hold-released') && !am.axonRoles.has(T));
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
