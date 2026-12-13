@@ -224,7 +224,13 @@ export class RootClaim {
     // falls through to the reachability test rather than to null: a root that
     // is a live neighbour deserves the defer regardless of the record's age.
     if (b.verified && (m._now() - b.at) < this._beaconMs * 1.5) return b.root;
-    if (m._isReachableId(b.root)) return b.root;                 // channel-verified live neighbour
+    // "Live neighbour" is the transport's open-channel test (4.173.0; Aster
+    // 513ea06e, Orion ebd50f22), for every caller. The neighbour list can name a
+    // peer whose channel is gone (it falls back to the synaptome when nothing is
+    // bound), and an aged beacon plus that list sent defers and held forwards to
+    // a dead root for the record's life. An adapter with no isLive keeps the list.
+    const cl = this.channelLive(b.root);
+    if (cl === null ? m._isReachableId(b.root) : cl) return b.root;   // channel-verified live neighbour
     if (!requireReachable && (m._now() - b.at) < this._beaconMs * 1.5) return b.root;
     return null;
   }

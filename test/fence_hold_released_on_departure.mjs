@@ -22,8 +22,11 @@
 //   G. a neighbour the list names but with NO open channel is never `seen`.
 //   H. the channel closed while the list still names the peer: released.
 //   K. the same through the intercept: the SUB is not pinned to the dead peer.
+//   L. cached neighbour plus a beacon record: no forward to the dead peer while
+//      the beacon is fresh, released once it is aged (Aster 513ea06e, Orion ebd50f22).
 //   I. an adapter with no isLive: the early release is off.
 //   J. an ordinary disconnect and redial under a fresh beacon: never released.
+//   M. liveCloserRoot alone: the list counts only where there is no isLive.
 //   (G to J answer Aster fff8d237: the evidence is the channel, not the list.)
 //
 // Run: node test/fence_hold_released_on_departure.mjs
@@ -209,6 +212,71 @@ async function main() {
     await am._onSub(sub(), { isTerminal: true, targetId: SELF });
     check('K: no SUB pinned to the dead cached peer', !routed.some((x) => x.payload?.via?.[0] === idHex(NEAR)));
     check('K: released and rooted here', has(logs, 'root-hold-released') && am.axonRoles.get(T)?.isRoot === true);
+  }
+
+  // ── L. cached neighbour AND a beacon record (Aster 513ea06e, Orion ebd50f22)
+  // The channel is gone. The list still names the root. A beacon record for it
+  // is held, as every real beacon-closer demotion leaves one (life BEACON_TTL_MS).
+  // The list is not channel evidence, in the hold or in the closer-root defer.
+  // (Mutant: liveCloserRoot reads the neighbour list -> at 10 s the SUB is
+  // pinned to the dead peer, and at 31 s the hold is not released.)
+  {
+    const { am, rc, routed, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    const t0 = clock.t;
+    am._rootBeacons.set(T, { root: idHex(NEAR), at: t0, exp: t0 + 50_000, epoch: 0, verified: false });
+    am.axonRoles.delete(T);
+    nb.live = [];                                       // channel gone; the list still names NEAR
+    clock.t = t0 + 10_000;                              // beacon FRESH, channel dead
+    routed.length = 0;
+    await am._onSub(sub(), { isTerminal: true, targetId: SELF });
+    check('L @10 s: no SUB pinned to the dead cached peer', !routed.some((x) => x.payload?.via?.[0] === idHex(NEAR)));
+    check('L @10 s: the hold stands (fresh beacon) and no root is born', rc.holdFor(T) !== null && !has(logs, 'root-hold-released') && !am.axonRoles.has(T));
+    clock.t = t0 + Math.ceil(rc._beaconMs * 1.5) + 1_000;   // aged past the cut, inside its life
+    check('L precondition @31 s: the beacon record is aged and still held', am._rootBeacons.get(T)?.exp > clock.t);
+    routed.length = 0;
+    await am._onSub(sub(), { isTerminal: true, targetId: SELF });
+    check('L @31 s: the hold is released', has(logs, 'root-hold-released') && rc.holdFor(T) === null);
+    check('L @31 s: the root forms here, nothing pinned to the dead peer', am.axonRoles.get(T)?.isRoot === true && !routed.some((x) => x.payload?.via?.[0] === idHex(NEAR)));
+  }
+  // The same through promote(), role still present.
+  {
+    const { am, rc, logs, clock, nb } = makeManager({ selfBig: SELF, neighbors: [NEAR] });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    am._rootBeacons.set(T, { root: idHex(NEAR), at: clock.t, exp: clock.t + 50_000, epoch: 0, verified: false });
+    nb.live = [];
+    clock.t += Math.ceil(rc._beaconMs * 1.5) + 1_000;
+    rc.promote(role, bare, terminal);
+    check('L: promote allowed (cached neighbour + aged beacon is not a channel)', role.isRoot === true && has(logs, 'root-hold-released'));
+  }
+  // Same state on an adapter with NO isLive: the list is all there is, the hold stands.
+  {
+    const { am, rc, logs, clock } = makeManager({ selfBig: SELF, neighbors: [NEAR], withLive: false });
+    const role = rc.become(T, 'sub-terminal');
+    rc.demote(T, idHex(NEAR), 'beacon-closer');
+    am._rootBeacons.set(T, { root: idHex(NEAR), at: clock.t, exp: clock.t + 50_000, epoch: 0, verified: false });
+    clock.t += Math.ceil(rc._beaconMs * 1.5) + 1_000;
+    rc.promote(role, bare, terminal);
+    check('L: with no liveness reader the hold stands', rc.holdFor(T) !== null && role.isRoot === false && !has(logs, 'root-hold-released'));
+  }
+
+  // ── M. liveCloserRoot itself, no hold: which evidence each adapter gives ─
+  // (Mutant: an adapter with no isLive loses the neighbour list -> the first fails.)
+  {
+    const mk = (withLive) => {
+      const x = makeManager({ selfBig: SELF, neighbors: [NEAR], withLive });
+      x.am._rootBeacons.set(T, { root: idHex(NEAR), at: x.clock.t, exp: x.clock.t + 50_000, epoch: 0, verified: false });
+      x.clock.t += Math.ceil(x.rc._beaconMs * 1.5) + 1_000;   // aged, inside its life
+      return x;
+    };
+    const legacy = mk(false);
+    check('M: no liveness reader, listed neighbour, aged beacon: still the closer live root', legacy.rc.liveCloserRoot(T) === idHex(NEAR));
+    const open = mk(true);
+    check('M: open channel, aged beacon: the closer live root', open.rc.liveCloserRoot(T) === idHex(NEAR));
+    const gone = mk(true); gone.nb.live = [];
+    check('M: listed, channel gone, aged beacon: not a live root', gone.rc.liveCloserRoot(T) === null);
   }
 
   // ── I. an adapter with NO isLive: the early release is off ──────────────
