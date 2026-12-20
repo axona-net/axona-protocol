@@ -1617,6 +1617,11 @@
       "note": "dual-root 4(d) d3, retention_ack + manifest_dels: W counts retention against the MANIFEST at ack time — a manifest body W lost before the ack makes it short (retained 1 of 2) and L logs merge-ack-short, aborts and stays root with its cache intact; a manifest tombstone W failed to keep makes it short (delsActive 0 of 1); nothing lost → full and L demotes. Mutant: ack full on held === sent -> A and B fail."
     },
     {
+      "file": "fence_merge_latest_only_retained.mjs",
+      "class": "default",
+      "note": "4.174.0: a merge on a METRIC (latest-only) topic completes when L offers a snapshot older than the newest W holds. Prod 2026-12-20: _cachePush dropped the superseded body and reported it held, but it never entered cacheIds, so the ack counted retained 0 of 1, L logged merge-ack-short, aborted and stayed root; six metric topics stood with a droplet second root re-offering about 80 times an hour. Fix: _cachePush returns 'superseded', _ingestStamped and the batch report it, and the winner counts a superseded manifest body as retained only if it still holds a body at least as new at ack time. A L older: full, L demotes, W keeps only its newest; B L newer: cached, full; C W lost its newest before the ack: short, L stays root; D ordinary topic with a lost body: short (unchanged). 7 checks. Mutant: drop covered(id) from the retained count -> A fails with retained 0, bodies 1, hashOk true, L root, the prod signature."
+    },
+    {
       "file": "fence_merge_capacity_refused.mjs",
       "class": "default",
       "note": "dual-root 4(d) d3, capacity_refused + growth_offer_to_cut + full_w_unique_baseline: admission sized at the cut, fail closed — two valid caches whose union exceeds W's cap are refused on the header (refused-capacity; L clears its gate, keeps custody; W's baseline intact); an export that grew from 3 at the offer to 5 at the cut is refused although the offer fit; a full W with unique bodies refuses a one-body export; a tombstone-only export is refused when the baseline alone fails; a fitting union is admitted. Mutant: admit on the offer's count -> A, B, C fail."

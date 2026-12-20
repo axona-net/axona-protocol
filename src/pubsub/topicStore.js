@@ -52,7 +52,10 @@ export const topicStoreMethods = {
     if (role.latestOnly === true) {
       let newest = null;
       for (const e of role.cache) if (!newest || e.publishTs > newest.publishTs) newest = e;
-      if (newest && (entry.publishTs ?? 0) <= newest.publishTs) return true;   // superseded on arrival
+      // superseded on arrival. 4.174.0: say so. The value is truthy, so a caller
+      // that only asks "refused?" is unchanged; the merge ack uses it to count
+      // this body as covered by the newer one held (see _mergeIngestFrame).
+      if (newest && (entry.publishTs ?? 0) <= newest.publishTs) return 'superseded';
     }
     entry.bytes = (entry.json ? entry.json.length : 0) + 80;
     role.cache.push(entry);

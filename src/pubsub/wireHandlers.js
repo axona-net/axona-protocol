@@ -1011,12 +1011,15 @@ export const wireHandlersMethods = {
   // bare fact that the loop finished.
   async _ingestStampedBatch(role, msgs, cut = null) {
     let n = 0, held = 0, rejected = 0, refused = false;
+    const superseded = [];                             // 4.174.0: [{ msgId, publishTs }] held as covered, not cached
     const list = Array.isArray(msgs) ? msgs : [];
     for (const m of list) {
       if (refused) { rejected++; continue; }           // a refusal at the cut marks the whole transfer (dual-root 4(d))
       if (m && typeof m.json === 'string' && Number.isFinite(m.publishTs)) {
         const r = await this._ingestStamped(role, m, cut);
-        if (r === 'held') held++; else { rejected++; if (r === 'refused') refused = true; }
+        if (r === 'held') held++;
+        else if (r === 'superseded') { held++; superseded.push({ msgId: m.msgId, publishTs: m.publishTs }); }
+        else { rejected++; if (r === 'refused') refused = true; }
       } else {
         // Shape guard. Previously skipped with NO log at all — the most silent
         // of the drop paths, and indistinguishable from success to the leaver.
@@ -1027,7 +1030,7 @@ export const wireHandlersMethods = {
         await new Promise(r => (typeof setImmediate === 'function' ? setImmediate(r) : setTimeout(r, 0)));
       }
     }
-    return { sent: list.length, held, rejected, refused };
+    return { sent: list.length, held, rejected, refused, superseded };
   },
 
   // Returns an OUTCOME, consumed by _ingestStampedBatch's tally:
@@ -1040,6 +1043,9 @@ export const wireHandlersMethods = {
   // rejected half a batch acked identically to one that took all of it, and the
   // leaver then exempted the topic from retry AND cohort spray — dropping the
   // last copy of exactly the rejected messages.
+  //   'superseded' — 4.174.0: held as 'held' is, but a latest-only body older
+  //                than the newest held, so NOT in cacheIds. The batch tallies
+  //                it as held and lists it, so a merge ack can count it.
   //   'refused'  — refused AT THE CUT (dual-root 4(d)): the role was cut or
   //                demoted while this ingest awaited; counted as rejected and
   //                the batch applies nothing further.
@@ -1069,7 +1075,8 @@ export const wireHandlersMethods = {
       return 'unvouched';
     }
     if (tv?.kind === 'suppress') { if (tv.viaClaim) this._promoteClaim(role, m.msgId, tv); return 'held'; }   // killed → don't resurrect via replay-up (verified above)
-    if (!this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq }, cut)) return 'refused';
+    const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq }, cut);
+    if (!pushed) return 'refused';
     if (tv && role.cacheIds.has(m.msgId)) this._tombstoneCommit(role, m.msgId, tv);   // revoke or supersede, only once cached (Orion D3)
     // Phase 3 shadow: observe the VERIFIED body (env passed verifyEnvelope + the
     // topic-binding check above) if it survived the cache write. The observer
@@ -1086,7 +1093,10 @@ export const wireHandlersMethods = {
     if (Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;   // recover dense counter → a new root continues it
     this._fanout(role, { json: m.json, publishTs: m.publishTs, msgId: m.msgId, seq: m.seq }, null);
     this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq);
-    return 'held';
+    // 4.174.0: a latest-only body older than the newest held is accounted for
+    // (a newer value covers it) but is NOT in cacheIds. Report it apart so the
+    // merge ack can count it; every other caller treats it as 'held'.
+    return pushed === 'superseded' ? 'superseded' : 'held';
   },
 
   // ── graceful-leave cache handoff ─────────────────────────────────────

@@ -785,6 +785,7 @@ export const mergeMachineMethods = {
     const delsOk = await this._applyDels(role, topicBig, payload.dels, cut);
     const tally = delsOk ? await this._ingestStampedBatch(role, payload.msgs, cut) : { sent: (payload.msgs || []).length, held: 0, rejected: (payload.msgs || []).length, refused: true };
     p.framesIn++; p.held += tally.held; p.sent += tally.sent;
+    for (const s of tally.superseded || []) (p.superseded ||= new Map()).set(s.msgId, s.publishTs);   // 4.174.0: latest-only bodies covered, not cached
     if (!delsOk || tally.refused) { this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8) }); }
     p.cursor = payload.lastCursor == null ? p.cursor : String(payload.lastCursor);
     if (payload.more) { this._mergePull(topicBig, role, corr, p.cursor); return; }
@@ -793,7 +794,18 @@ export const mergeMachineMethods = {
     const hash = await this._mergeManifestHash(p.manifest.bodies, p.manifest.dels);
     let retained = 0, delsActive = 0;
     const now = this._now();
-    for (const id of p.manifest.bodies) if (role.cacheIds.has(id) || (role.tombstones.get(id)?.exp ?? 0) > now) retained++;
+    // 4.174.0 LATEST-ONLY COVER: on a metric topic _cachePush keeps only the
+    // newest snapshot, so a manifest body older than the newest W holds is
+    // accounted for but never enters cacheIds. Counted here only if W STILL
+    // holds a body at least as new at ack time; otherwise L kept the only cover
+    // and the ack stays short, as before. Without this, L offers one superseded
+    // snapshot, W acks retained 0, L aborts on ack-short and stays root: a second
+    // root that re-offers every verify interval for ever (prod 2026-12-20, six
+    // metric topics, about 80 rounds an hour each).
+    const newestHeld = role.latestOnly === true && p.superseded?.size
+      ? role.cache.reduce((t, e) => Math.max(t, e.publishTs ?? -Infinity), -Infinity) : -Infinity;
+    const covered = (id) => p.superseded?.has(id) === true && newestHeld >= p.superseded.get(id);
+    for (const id of p.manifest.bodies) if (role.cacheIds.has(id) || (role.tombstones.get(id)?.exp ?? 0) > now || covered(id)) retained++;
     for (const id of p.manifest.dels) if ((role.tombstones.get(id)?.exp ?? 0) > now || role.cacheIds.has(id)) delsActive++;   // 4.131.0 (Orion): a del superseded by a held republication is retained, as on the bodies line
     const full = retained === man.bodies && delsActive === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash;
     p.state = 'acked'; p.tS = now; p.hash = hash; p.full = full;
