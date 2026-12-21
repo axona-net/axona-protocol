@@ -47,15 +47,32 @@
 //   [N] (r3) a full index of CACHE_MAX keys fits the routed packing budget.
 //   [H] the byte cap still binds.
 //
+//   [P] (r4, Aster 225abe6d) an ordinary write crossing the await of a
+//       near-cap transfer is kept when the merge is then refused; [P2] a body
+//       W accepted as an ordinary write is W's even if the frame declared it.
+//   [Q] (r4) a loser that understates its bytes cannot eat the write reserve.
+//   [K3][K4] (r4) the frame check counts the unused reserve and pending room.
+//   [D1] (r4) a retraction whose signed kill verifies at W stands on abort;
+//       [D2] a marker with no proof leaves nothing on abort; [D3] and is
+//       applied when the round completes.
+//   [R] (r4, Orion a3123073) the abort's removal clears the replica chain and
+//       tells the tombstone-authority mirror; [R2][R3] a malformed slice aborts.
+//
+// r4 mutants (each red): frame check without the reserve → Q, K3; without
+// pending → K4; added recorded before verification → P2; every marker applied
+// at once → D2; staged markers never applied → D3; no cleanup after an abort
+// inside the await → D1; pending never released → P; removal skips the
+// shadows → R; no slice shape check → R2, R3.
 // Mutants (each red): ignore the index (old count) → A; no length check → D;
 // no format check → E; no duplicate check → F; no frame check against the
 // index → G, G2; abort without removing what the round added → G2; no overrun check → I.
 // Run: node test/fence_merge_admission_net_new.mjs
 // =====================================================================
-import { MERGE_WRITE_RESERVE_ENTRIES, CACHE_MAX, admitKey } from '../src/pubsub/constants.js';
+import { MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, CACHE_MAX, admitKey } from '../src/pubsub/constants.js';
+import { buildEnvelope } from '../src/pubsub/envelope.js';
 import { utf8Bytes, WIRE_PACK_BODY } from '../src/transport/wire.js';
 import { randomBytes } from 'node:crypto';
-import { splitScene } from './lib/mergeFixture.mjs';
+import { splitScene, author, idHex } from './lib/mergeFixture.mjs';
 
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
@@ -203,6 +220,167 @@ async function scene(name, shared, own, { tapHeader = null, wOpts = {} } = {}) {
     const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
     check(`K ${why}: the round aborts before the body is added; W holds its three, L stays root`,
       v?.why === why && S.lRole.isRoot === true && S.wRole.cache.length === 3, JSON.stringify({ v, w: S.wRole.cache.length }));
+  }
+}
+// ── r4 (Aster 225abe6d) ──────────────────────────────────────────────────
+/** 4 shared at W and L, then two 24 KiB bodies of L's own: the export spans two frames. `before(S, shared)` runs after the shared copy and before L's own bodies. */
+async function twoFrameScene(name, { wOpts = {}, before = null } = {}) {
+  const S = await splitScene(name, { wOpts: { replayCacheSize: CAP, ...wOpts } });
+  const shared = []; for (let k = 0; k < 4; k++) shared.push(await S.stamp(S.W, 100 + k));
+  for (const c of S.wRole.cache) S.Ln.am._cachePush(S.lRole, { msgId: c.msgId, publishTs: c.publishTs, json: c.json, seq: c.seq });
+  if (before) await before(S, shared);
+  const big1 = await S.stamp(S.Ln, 201, 24 * 1024), big2 = await S.stamp(S.Ln, 202, 24 * 1024);
+  return { S, shared, big1, big2 };
+}
+/** Tap W's frames: `onFrame(n, payload)` may return a rewritten payload for data frame n (1-based). */
+function tapFrames(S, onFrame) {
+  const orig = S.W.am._mergeIngestFrame.bind(S.W.am); let n = 0;
+  S.W.am._mergeIngestFrame = (payload, meta) => { if (payload?.slice && !payload.header) { n++; payload = onFrame(n, payload) || payload; } return orig(payload, meta); };
+}
+const breakIndex = (payload) => ({ ...payload, slice: { ...payload.slice, bodies: [...payload.slice.bodies, 'b'.repeat(64)] } });
+/** Run `fn` once, inside W's first body ingest of the round: an ordinary write crossing the frame's await. */
+function crossAwait(S, fn) {
+  const orig = S.W.am._ingestStampedBatch.bind(S.W.am); let done = false;
+  S.W.am._ingestStampedBatch = async (role, msgs, cut, ins) => { if (!done && role === S.wRole && S.wRole.sync.openPulls.size) { done = true; await fn(); } return orig(role, msgs, cut, ins); };
+}
+const pubAtW = (S, json) => S.W.handlers.get('pubsub:pub')({ topicId: idHex(S.Lt.topicId), json }, S.meta(S.W));
+
+{ // P an ordinary write crosses the await of a near-cap transfer, and the merge is then refused
+  const { S, shared, big1, big2 } = await twoFrameScene('netnew-P');                 // 4 + 2 + 64 = 70 = CAP: admitted with no room to spare
+  S.fab.clock += 10;
+  const env = await buildEnvelope({ topic: S.Lt.desc, message: { k: 900 }, seq: 900, identity: author, ts: S.fab.clock });
+  let wrote = null;
+  crossAwait(S, async () => { wrote = await pubAtW(S, JSON.stringify(env)); });
+  tapFrames(S, (n, payload) => (n === 2 ? breakIndex(payload) : null));
+  await S.trigger();
+  const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx, admitted = S.logs(S.W, 'merge-admitted')[0]?.ctx;
+  check('P precondition: admitted exactly at the cap (4 held + 2 net-new + the 64 reserve = 70), and the ordinary write landed inside frame 1\'s await',
+    !!admitted && admitted.baselineN + admitted.netBodies + MERGE_WRITE_RESERVE_ENTRIES === CAP && wrote !== null && S.logs(S.W, 'refused-merge-reserve').length === 0, JSON.stringify({ admitted, wrote }));
+  check('P the round is then refused (frame 2 breaks the index): W keeps its four AND the write it accepted during the await; the frame\'s body is removed; L stays root',
+    !!v && S.wRole.cacheIds.has(env.msgId) && shared.every((id) => S.wRole.cacheIds.has(id)) && !S.wRole.cacheIds.has(big1) && !S.wRole.cacheIds.has(big2) && S.wRole.cache.length === 5 && S.lRole.isRoot === true,
+    JSON.stringify({ v, w: S.wRole.cache.length, hasWrite: S.wRole.cacheIds.has(env.msgId), lRoot: S.lRole.isRoot }));
+  check('P nothing is left checked in: the pending room is back to zero', (S.wRole.merge?.pending?.entries ?? 0) === 0 && (S.wRole.merge?.pending?.bytes ?? 0) === 0, JSON.stringify(S.wRole.merge?.pending));
+}
+{ // P2 rollback ownership: the SAME body reaches W as an ordinary write while the frame carrying it awaits
+  const { S, shared, big1 } = await twoFrameScene('netnew-P2');
+  const json = S.lRole.cache.find((c) => c.msgId === big1).json;
+  crossAwait(S, async () => { await pubAtW(S, json); });
+  tapFrames(S, (n, payload) => (n === 2 ? breakIndex(payload) : null));
+  await S.trigger();
+  const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+  check('P2 a body W accepted as an ordinary write is W\'s, even though the frame declared it: the abort leaves it (r3 removed it as round-added)',
+    !!v && S.wRole.cacheIds.has(big1) && S.wRole.cache.length === 5 && shared.every((id) => S.wRole.cacheIds.has(id)) && v.added === 0,
+    JSON.stringify({ v, w: S.wRole.cache.length, hasBig1: S.wRole.cacheIds.has(big1) }));
+}
+{ // Q the loser understates its bytes: the frames may not eat the write reserve's room
+  const { S, shared, big1, big2 } = await twoFrameScene('netnew-Q', { wOpts: { replayCacheBytes: MERGE_WRITE_RESERVE_BYTES + 32 * 1024 } });
+  const orig = S.W.am._mergeIngestFrame.bind(S.W.am);
+  S.W.am._mergeIngestFrame = (payload, meta) => { if (payload?.header) payload = { ...payload, header: { ...payload.header, bytes: 0 } }; return orig(payload, meta); };
+  await S.trigger();
+  const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx, admitted = S.logs(S.W, 'merge-admitted')[0]?.ctx;
+  check('Q precondition: a header claiming 0 bytes is admitted, and the two bodies alone would fit the byte cap (r3 took both)',
+    !!admitted && S.wRole.cacheBytes + 2 * 24 * 1024 < MERGE_WRITE_RESERVE_BYTES + 32 * 1024, JSON.stringify({ admitted, b: S.wRole.cacheBytes }));
+  check('Q the frame that would leave less than the unused write reserve is refused: W keeps its four, L stays root',
+    v?.why === 'ingest-over-cap' && S.wRole.cache.length === 4 && shared.every((id) => S.wRole.cacheIds.has(id)) && !S.wRole.cacheIds.has(big1) && !S.wRole.cacheIds.has(big2) && S.lRole.isRoot === true,
+    JSON.stringify({ v, w: S.wRole.cache.length, lRoot: S.lRole.isRoot }));
+}
+{ // K3, K4 the entry check counts the unused reserve and the pending room (white box, cut after admission)
+  for (const [name, cut, label] of [
+    ['netnew-K3', (S) => { S.W.am._cacheMax = S.wRole.cache.length + 1; }, 'the body fits the cache alone but not beside the unused reserve'],
+    ['netnew-K4', (S) => { S.wRole.merge.pending = { entries: 3, bytes: 0 }; }, 'three bodies another frame has checked in are counted'],
+  ]) {
+    const S = await splitScene(name, { wOpts: { replayCacheSize: CAP } });
+    for (let k = 0; k < 3; k++) await S.stamp(S.W, 100 + k);
+    for (const c of S.wRole.cache) S.Ln.am._cachePush(S.lRole, { msgId: c.msgId, publishTs: c.publishTs, json: c.json, seq: c.seq });
+    await S.stamp(S.Ln, 200);
+    let done = false;
+    tapFrames(S, () => { if (!done) { done = true; cut(S); } return null; });
+    await S.trigger();
+    const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+    check(`${name.slice(7)} ingest-over-cap: ${label}; W holds its three, L stays root`, v?.why === 'ingest-over-cap' && S.lRole.isRoot === true && S.wRole.cache.length === 3, JSON.stringify({ v, w: S.wRole.cache.length }));
+  }
+}
+/**
+ * The export puts deletions in its LAST frame, so no later frame can abort the
+ * round after one is applied. The abort here comes from inside that frame's own
+ * await: once its deletions are done and its bodies are about to be ingested,
+ * the same frame is delivered again, which W refuses and aborts on. `strip`
+ * removes the signed proof first, leaving the loser's bare marker.
+ */
+function delFrameScene(S, X, { strip = false, abort = true } = {}) {
+  const st = { stripped: 0, atIngest: null, dup: false };
+  const origF = S.W.am._mergeIngestFrame.bind(S.W.am); let live = null;
+  S.W.am._mergeIngestFrame = (payload, meta) => {
+    if (payload?.slice && !payload.header && (payload.dels || []).length) {
+      if (strip && payload.dels.some((d) => d.kill)) { st.stripped++; payload = { ...payload, dels: payload.dels.map(({ kill, claims, ...rest }) => rest) }; }
+      live = { payload, meta };
+    }
+    return origF(payload, meta);
+  };
+  const origB = S.W.am._ingestStampedBatch.bind(S.W.am);
+  S.W.am._ingestStampedBatch = async (role, msgs, cut, ins) => {
+    if (live && !st.atIngest && role === S.wRole) {
+      st.atIngest = { tomb: S.wRole.tombstones.has(X), proof: !!S.wRole.tombstones.get(X)?.kill, held: S.wRole.cacheIds.has(X) };
+      if (abort) { st.dup = true; await origF(live.payload, live.meta); }
+    }
+    return origB(role, msgs, cut, ins);
+  };
+  return st;
+}
+{ // D1 a retraction with a signed kill that verifies at W stands when the round aborts
+  let X = null;
+  const { S, shared, big1, big2 } = await twoFrameScene('netnew-D1', { before: async (S, sh) => { X = sh[1]; await S.kill(S.Ln, X, 5000); } });
+  const st = delFrameScene(S, X);
+  await S.trigger();
+  const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+  check('D1 precondition: L holds a signed kill of a shared body, and W had applied it, proof attached, when the round was aborted inside the same frame',
+    !!S.lRole.tombstones.get(X)?.kill && st.dup && st.atIngest?.tomb === true && st.atIngest?.proof === true, JSON.stringify(st));
+  check('D1 the round aborts and the verified retraction STANDS at W: the body stays retracted, the other three are held, L stays root',
+    !!v && S.wRole.tombstones.has(X) && !S.wRole.cacheIds.has(X) && shared.filter((id) => id !== X).every((id) => S.wRole.cacheIds.has(id)) && S.lRole.isRoot === true,
+    JSON.stringify({ v, tomb: S.wRole.tombstones.has(X), held: S.wRole.cacheIds.has(X), lRoot: S.lRole.isRoot }));
+  check('D1 the body that frame cached AFTER the abort is removed too: W holds only its own three', !S.wRole.cacheIds.has(big1) && !S.wRole.cacheIds.has(big2) && S.wRole.cache.length === 3 && (S.wRole.merge?.pending?.entries ?? 0) === 0,
+    JSON.stringify({ w: S.wRole.cache.length, pending: S.wRole.merge?.pending }));
+}
+{ // D2, D3 a marker with no proof is the loser's word: staged, gone on abort, applied on success
+  for (const [name, abort] of [['netnew-D2', true], ['netnew-D3', false]]) {
+    let X = null;
+    const { S, shared } = await twoFrameScene(name, { before: async (S, sh) => { X = sh[1]; await S.kill(S.Ln, X, 5000); } });
+    const st = delFrameScene(S, X, { strip: true, abort });
+    await S.trigger();
+    const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+    if (abort) {
+      check('D2 precondition: the marker reached W with its proof stripped, and W had NOT applied it when the round was aborted (r3 had)',
+        st.stripped === 1 && st.dup && st.atIngest?.tomb === false && st.atIngest?.held === true, JSON.stringify(st));
+      check('D2 the round aborts and the unverified marker leaves nothing: W still holds the body, no tombstone, all four of its baseline, L stays root',
+        !!v && !S.wRole.tombstones.has(X) && S.wRole.cacheIds.has(X) && S.wRole.cache.length === 4 && shared.every((id) => S.wRole.cacheIds.has(id)) && S.lRole.isRoot === true,
+        JSON.stringify({ v, tomb: S.wRole.tombstones.has(X), w: S.wRole.cache.length, lRoot: S.lRole.isRoot }));
+    } else {
+      check('D3 the same marker on a round that completes is applied after the last frame passes: W retracts the body, L demotes',
+        st.stripped === 1 && st.atIngest?.tomb === false && !v && S.wRole.tombstones.has(X) && !S.wRole.cacheIds.has(X) && S.lRole.isRoot === false,
+        JSON.stringify({ st, v, tomb: S.wRole.tombstones.has(X), lRoot: S.lRole.isRoot }));
+    }
+  }
+}
+{ // R (Orion a3123073) the abort's removal keeps the two shadows in step; a malformed slice aborts, it does not throw
+  const { S, shared, big1 } = await twoFrameScene('netnew-R');
+  const evicted = [];
+  S.W.am._taObserveEvict = (role, id) => { evicted.push(id); };       // the shadow is not built in this fixture: record the call
+  let chainBefore = null;                                             // the authority flag is armed only for the abort, which is synchronous
+  tapFrames(S, (n, payload) => { if (n === 2) { S.wRole.replicaChain = { marker: true }; chainBefore = S.wRole.cacheIds.has(big1); S.W.am._tombAuthority = S.W.am._tombAuthority || {}; return breakIndex(payload); } return null; });
+  await S.trigger();
+  const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+  check('R the body the aborted round added leaves with its shadows: the replica chain is cleared and the tombstone-authority mirror is told',
+    !!v && chainBefore === true && !S.wRole.cacheIds.has(big1) && S.wRole.replicaChain === null && evicted.includes(big1) && shared.every((id) => S.wRole.cacheIds.has(id)),
+    JSON.stringify({ v, chainBefore, chain: S.wRole.replicaChain, evicted: evicted.length }));
+  for (const [name, bad] of [['netnew-R2', {}], ['netnew-R3', { bodies: 'x', dels: [] }]]) {
+    const T2 = await twoFrameScene(name);
+    let threw = null, done = false;
+    const orig = T2.S.W.am._mergeIngestFrame.bind(T2.S.W.am);
+    T2.S.W.am._mergeIngestFrame = async (payload, meta) => { if (payload?.slice && !payload.header && !done) { done = true; payload = { ...payload, slice: bad }; } try { return await orig(payload, meta); } catch (e) { threw = String(e?.message || e); } };
+    await T2.S.trigger();
+    const v2 = T2.S.logs(T2.S.W, 'merge-admission-violated')[0]?.ctx;
+    check(`${name.slice(7)} a slice of shape ${JSON.stringify(bad)} aborts the round as malformed-slice and throws nothing; W keeps its four, L stays root`,
+      threw === null && v2?.why === 'malformed-slice' && T2.S.wRole.cache.length === 4 && T2.S.lRole.isRoot === true, JSON.stringify({ threw, v2, w: T2.S.wRole.cache.length }));
   }
 }
 { // M the case that motivated the fix, at scale, on the default cap
