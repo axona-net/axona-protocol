@@ -592,11 +592,9 @@ export const MERGE_OFFER_TIMEOUT_MS = 2 * HANDOFF_ACK_MAX_MS;   // an OFFER unan
 export const MERGE_WRITE_RESERVE_ENTRIES = 64;                  // W's own writes during a round draw on this reserve, fail closed past it
 export const MERGE_WRITE_RESERVE_BYTES   = 1024 * 1024;
 // 4.175.0 NET-NEW ADMISSION (Region Map v0.12 open question 14). A merge header
-// names its bodies as id prefixes so the winner counts only what it lacks.
-// 12 hex characters is 48 bits: among two caches of 1024 ids each, the chance
-// of one false match is about 4e-9, and a false match only admits one body
-// early, which the caps at ingest still bound. 1024 prefixes are about 15 KB,
-// inside one 32 KiB frame. Past ADMIT_INDEX_MAX ids the header carries no index
-// and admission counts the whole export, as before.
-export const ADMIT_INDEX_PREFIX = 12;
+// lists its bodies by full id so the winner counts exactly what it lacks, and
+// the round is bound to that list. 1024 ids are about 67 KB, inside
+// MAX_FRAME_BYTES (1 MiB) though above the 32 KiB packing target. Past
+// ADMIT_INDEX_MAX ids the header carries no index and admission counts the
+// whole export, as before.
 export const ADMIT_INDEX_MAX    = CACHE_MAX;

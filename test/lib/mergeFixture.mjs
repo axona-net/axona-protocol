@@ -164,7 +164,12 @@ export class Fabric {
       bridgeId: () => null, servingCapable: () => true,
       lookup: async () => ({ path: [idHex(idBig)], hops: 0, time: 1, found: false }),
     };
-    const am = new _AM({ dht: sealTestDht(dht), now: () => self.clock, rootReplicas: 0, mergeCapable: true, topicLifetime: false, emitLog: (lvl, ev, ctx) => logs.push({ lvl, ev, ctx }), ...opts });
+    // `Manager` (tests only): build this node from another kernel copy, so a
+    // scene can pair two versions (4.175.0 interop, Aster 8b4a564e).
+    // `seal` goes with it: a kernel copy only honours capabilities its own
+    // registry deposited.
+    const { Manager = _AM, seal = sealTestDht, ...rest } = opts;
+    const am = new Manager({ dht: seal(dht), now: () => self.clock, rootReplicas: 0, mergeCapable: true, topicLifetime: false, emitLog: (lvl, ev, ctx) => logs.push({ lvl, ev, ctx }), ...rest });
     const rec = { id: idBig, am, rc: am._rootClaim, handlers, logs, routed, alive: true, self: idBig, clock: { get t() { return self.clock; }, set t(v) { self.clock = v; } } };
     this.nodes.set(idBig, rec); return rec;
   }

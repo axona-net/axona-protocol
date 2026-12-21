@@ -10,11 +10,15 @@
 // 64 reserve, two roots sharing more than about 480 cached messages were
 // refused-capacity on every retry and kept two roots.
 //
-// THE FIX: the loser's header carries `idx`, the export's body ids as 12-hex
-// prefixes. W counts the prefixes it holds as shared, and admits on
-// baselineN + (bodies - shared) + reserve, and on its bytes net of its own
-// stored bytes for the shared bodies. No index, a short index, or a malformed
-// one keeps the old count. The reserve and both caps are unchanged.
+// THE FIX (r2, Aster 8b4a564e): the loser's header carries `idx`, the
+// sealed export's body ids in FULL. W counts exactly the ids it holds as
+// shared and admits on baselineN + (bodies - shared) + reserve. The index is
+// BOUND to the round: a data frame naming an id outside it aborts the round,
+// W removes what the round added (its pre-round baseline is what it holds),
+// and L is answered refused-capacity and stays root with custody. No index, a
+// short one, a malformed or duplicated id keeps the 4.174.0 count. Bytes keep
+// the 4.174.0 whole-export count (wire bytes are not subtracted from stored
+// bytes). The reserve and both caps are unchanged.
 //
 // W's cap here: replayCacheSize = 64 + 6, so W admits only when baseline +
 // net-new bodies <= 6.
@@ -23,20 +27,24 @@
 //       demotes, W holds all 6, and W's cache is within its cap.
 //   [B] oversized stays refused: W 5 shared, L 5 shared + 3 more: 5 + 3 = 8 > 6.
 //   [C] an old loser (no index): the shared case of A is refused, as 4.174.0.
-//   [D] a short index (the net-new prefix dropped): ignored, refused as 4.174.0.
-//   [E] a malformed prefix (an upper-case copy of a shared one): ignored, refused
-//       as 4.174.0.
-//   [F] the byte cap still binds: shared history that fits by count, at a W
-//       whose byte cap is too small for the reserve: refused.
-//   [G] the 48-bit prefix collision bound: two random caches of 1024 ids
-//       share no prefix (a check on the constant, not on the code).
+//   [D] a short index (the net-new id dropped): ignored, refused as 4.174.0.
+//   [E] a malformed id (upper case): ignored, refused as 4.174.0.
+//   [F] a duplicated id: ignored, refused as 4.174.0.
+//   [G] the index names an id the loser never sends, and the loser sends one
+//       the index did not name: admitted on the index, then ABORTED at the
+//       frame; L stays root; W holds exactly its pre-round 5.
+//   [G2] the same, with the break in a LATER frame after an earlier one added a
+//        body: that body is removed, and W again holds exactly its pre-round 4.
+//   [I] (Orion 9a54f7b2) a frame whose ids outgrow the header's body count is
+//       aborted before pinning, on an unindexed round too.
+//   [H] the byte cap still binds.
 //
-// Mutants (each red): ignore the index (old count) → A; subtract shared even
-// when the index length differs → D; skip the prefix format check → E.
+// Mutants (each red): ignore the index (old count) → A; no length check → D;
+// no format check → E; no duplicate check → F; no frame check against the
+// index → G, G2; abort without removing what the round added → G2; no overrun check → I.
 // Run: node test/fence_merge_admission_net_new.mjs
 // =====================================================================
-import { randomBytes } from 'node:crypto';
-import { MERGE_WRITE_RESERVE_ENTRIES, ADMIT_INDEX_PREFIX } from '../src/pubsub/constants.js';
+import { MERGE_WRITE_RESERVE_ENTRIES } from '../src/pubsub/constants.js';
 import { splitScene } from './lib/mergeFixture.mjs';
 
 let passed = 0, failed = 0;
@@ -90,24 +98,75 @@ async function scene(name, shared, own, { tapHeader = null, wOpts = {} } = {}) {
 }
 { // D
   const { refused, admitted } = await scene('netnew-D', 5, 1, { tapHeader: (h) => { h.idx = h.idx.slice(0, -1); return h; } });
-  check('D a short index (the net-new prefix dropped, so it would read as all shared) is ignored: refused on the whole-export count',
+  check('D a short index (the net-new id dropped, so it would read as all shared) is ignored: refused on the whole-export count',
     !!refused && !admitted && refused.shared === 0, JSON.stringify({ refused }));
 }
 { // E
   const { refused, admitted } = await scene('netnew-E', 5, 1, { tapHeader: (h) => { h.idx = [...h.idx]; const k = h.idx.length - 1; h.idx[k] = h.idx[0].toUpperCase(); return h; } });
-  check('E a malformed prefix (the net-new one replaced by a shared one in upper case) is ignored: refused on the whole-export count',
+  check('E a malformed id (the net-new one replaced by a shared one in upper case) is ignored: refused on the whole-export count',
     !!refused && !admitted && refused.shared === 0, JSON.stringify({ refused }));
 }
-{ // F
-  const { refused, admitted } = await scene('netnew-F', 5, 1, { wOpts: { replayCacheBytes: 512 * 1024 } });
-  check('F the byte cap still binds: a W whose byte cap cannot hold the 1 MiB reserve refuses even a net-new count that fits',
-    !!refused && !admitted && refused.netBodies === 1, JSON.stringify({ refused }));
+{ // F duplicated id
+  const { refused, admitted } = await scene('netnew-F', 5, 1, { tapHeader: (h) => { h.idx = [...h.idx]; h.idx[h.idx.length - 1] = h.idx[0]; return h; } });
+  check('F a duplicated id (the net-new one replaced by a shared one) is ignored: refused on the whole-export count',
+    !!refused && !admitted && refused.shared === 0, JSON.stringify({ refused }));
 }
-{ // G
-  const a = new Set(), b = new Set();
-  for (let k = 0; k < 1024; k++) { a.add(randomBytes(32).toString('hex').slice(0, ADMIT_INDEX_PREFIX)); b.add(randomBytes(32).toString('hex').slice(0, ADMIT_INDEX_PREFIX)); }
-  let both = 0; for (const p of a) if (b.has(p)) both++;
-  check(`G two random caches of 1024 ids share no ${ADMIT_INDEX_PREFIX}-hex prefix`, both === 0 && a.size === 1024 && b.size === 1024, JSON.stringify({ both }));
+{ // G the frame names an id the index did not
+  const FAKE = 'a'.repeat(64);
+  const { S, ids, refused, admitted } = await scene('netnew-G', 5, 1, { tapHeader: (h) => { h.idx = [...h.idx]; h.idx[h.idx.length - 1] = FAKE; return h; } });
+  const violated = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+  const own = ids[ids.length - 1];
+  check('G precondition: admitted on the index (5 shared + 1 named net-new)', !!admitted && admitted.shared === 5 && admitted.netBodies === 1, JSON.stringify({ admitted, refused }));
+  check('G the frame carrying an id outside the index ABORTS the round, and L stays root',
+    !!violated && violated.why === 'id-outside-index' && S.lRole.isRoot === true, JSON.stringify({ violated, lRoot: S.lRole.isRoot }));
+  check('G W holds exactly its pre-round five: the unnamed body was not kept, nothing of the baseline was lost',
+    S.wRole.cache.length === 5 && !S.wRole.cacheIds.has(own) && ids.slice(0, 5).every((id) => S.wRole.cacheIds.has(id)) && S.wRole.sync.openPulls.size === 0,
+    JSON.stringify({ w: S.wRole.cache.length, hasOwn: S.wRole.cacheIds.has(own), pulls: S.wRole.sync.openPulls.size }));
+}
+{ // G2 a LATER frame breaks the index, after an earlier one added a body
+  const S = await splitScene('netnew-G2', { wOpts: { replayCacheSize: CAP } });
+  const shared = []; for (let k = 0; k < 4; k++) shared.push(await S.stamp(S.W, 100 + k));   // 4 held + 2 net-new fits the cap of 6
+  for (const c of S.wRole.cache) S.Ln.am._cachePush(S.lRole, { msgId: c.msgId, publishTs: c.publishTs, json: c.json, seq: c.seq });
+  const big1 = await S.stamp(S.Ln, 201, 24 * 1024), big2 = await S.stamp(S.Ln, 202, 24 * 1024);
+  let frames = 0, firstAdded = null;
+  const orig = S.W.am._mergeIngestFrame.bind(S.W.am);
+  S.W.am._mergeIngestFrame = (payload, meta) => {
+    if (payload?.slice && !payload.header) {
+      frames++;
+      if (frames === 2) { firstAdded = [big1, big2].filter((id) => S.wRole.cacheIds.has(id)); payload = { ...payload, slice: { ...payload.slice, bodies: [...payload.slice.bodies, 'b'.repeat(64)] } }; }
+    }
+    return orig(payload, meta);
+  };
+  await S.trigger();
+  const violated = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+  check('G2 precondition: the export spans at least two frames, and the first one added a net-new body to W',
+    frames >= 2 && Array.isArray(firstAdded) && firstAdded.length >= 1, JSON.stringify({ frames, firstAdded }));
+  check('G2 the second frame breaks the index: the round aborts, the body the first frame added is removed, W holds its pre-round four, L stays root',
+    !!violated && violated.added >= 1 && S.wRole.cache.length === 4 && shared.every((id) => S.wRole.cacheIds.has(id)) && !S.wRole.cacheIds.has(big1) && !S.wRole.cacheIds.has(big2) && S.lRole.isRoot === true,
+    JSON.stringify({ violated, w: S.wRole.cache.length, lRoot: S.lRole.isRoot }));
+}
+{ // I a frame that outgrows the header, on an UNINDEXED round
+  const S = await splitScene('netnew-I', { wOpts: { replayCacheSize: CAP } });
+  for (let k = 0; k < 2; k++) await S.stamp(S.W, 100 + k);
+  for (let k = 0; k < 2; k++) await S.stamp(S.Ln, 200 + k);
+  const base = S.wRole.cache.map((c) => c.msgId);
+  const orig = S.W.am._mergeIngestFrame.bind(S.W.am);
+  let tapped = false;
+  S.W.am._mergeIngestFrame = (payload, meta) => {
+    if (payload?.header) { const h = { ...payload.header }; delete h.idx; payload = { ...payload, header: h }; }
+    else if (payload?.slice && !tapped) { tapped = true; payload = { ...payload, slice: { ...payload.slice, bodies: [...payload.slice.bodies, 'c'.repeat(64)] } }; }
+    return orig(payload, meta);
+  };
+  await S.trigger();
+  const violated = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+  check('I a frame whose ids outgrow the header\'s body count is aborted before pinning, even with no index; W keeps its baseline, L stays root',
+    !!violated && violated.why === 'manifest-overrun' && S.lRole.isRoot === true && S.wRole.cache.length === base.length && base.every((id) => S.wRole.cacheIds.has(id)),
+    JSON.stringify({ violated, w: S.wRole.cache.length, lRoot: S.lRole.isRoot }));
+}
+{ // H byte cap
+  const { refused, admitted } = await scene('netnew-H', 5, 1, { wOpts: { replayCacheBytes: 512 * 1024 } });
+  check('H the byte cap still binds: a W whose byte cap cannot hold the 1 MiB reserve refuses even a net-new count that fits',
+    !!refused && !admitted && refused.netBodies === 1, JSON.stringify({ refused }));
 }
 
 console.log(`\nfence_merge_admission_net_new: ${passed} passed, ${failed} failed`);

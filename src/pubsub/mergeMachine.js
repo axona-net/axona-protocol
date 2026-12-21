@@ -81,7 +81,7 @@ import {
   T, REPLAY_CHUNK_BYTES, MERGE_FRAME_BYTES, FUTURE_TOLERANCE_MS,
   MERGE_TIMEOUT_MS, MERGE_GATE_FWD_MAX, MERGE_GATE_REENTRY_MS,
   MERGE_TIMING_VERSION, EXPORT_BYTES_MAX, MERGE_A_MIN_MS, MERGE_A_MAX_MS, MERGE_E_MAX_MS,
-  MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, ADMIT_INDEX_PREFIX, ADMIT_INDEX_MAX,
+  MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, ADMIT_INDEX_MAX,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { makeMergeState, RootClaim, makeRole } from './rootClaim.js';
@@ -397,24 +397,41 @@ export const mergeMachineMethods = {
   _mergeTimingAccepted(t) {
     return !!t && t.version === MERGE_TIMING_VERSION && Number.isInteger(t.A) && t.A >= MERGE_A_MIN_MS && t.A <= MERGE_A_MAX_MS && Number.isInteger(t.E) && t.E >= 0 && t.E <= MERGE_E_MAX_MS;
   },
-  // 4.175.0: how many of the header's bodies W already holds, and W's own bytes
-  // for them. Zero unless the index is an array of exactly `bodies` strings of
-  // ADMIT_INDEX_PREFIX hex characters; a prefix W holds is counted once.
+  // 4.175.0: how many of the header's bodies W already holds, exactly, and the
+  // index as a set so the round can be bound to it. Zero and no set unless the
+  // index is an array of exactly `bodies` DISTINCT lower-case 64-hex ids.
   _mergeSharedAtAdmission(role, h) {
     const idx = h?.idx;
     const n = h?.bodies | 0;
-    if (!Array.isArray(idx) || idx.length !== n || n === 0 || n > ADMIT_INDEX_MAX) return { shared: 0, sharedBytes: 0 };
-    const held = new Map();
-    for (const c of role.cache) held.set(String(c.msgId).slice(0, ADMIT_INDEX_PREFIX), c.bytes | 0);
-    let shared = 0, sharedBytes = 0;
-    const seen = new Set();
-    for (const p of idx) {
-      if (typeof p !== 'string' || p.length !== ADMIT_INDEX_PREFIX || !/^[0-9a-f]+$/.test(p)) return { shared: 0, sharedBytes: 0 };
-      if (seen.has(p)) continue;
-      seen.add(p);
-      if (held.has(p)) { shared++; sharedBytes += held.get(p); }
+    const none = { shared: 0, idxSet: null };
+    if (!Array.isArray(idx) || idx.length !== n || n === 0 || n > ADMIT_INDEX_MAX) return none;
+    const idxSet = new Set();
+    for (const id of idx) {
+      if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id) || idxSet.has(id)) return none;
+      idxSet.add(id);
     }
-    return { shared, sharedBytes };
+    let shared = 0;
+    for (const id of idxSet) if (role.cacheIds.has(id)) shared++;
+    return { shared, idxSet };
+  },
+
+  // 4.175.0: the loser sent a body its index did not name. The round ends
+  // here: W refuses on capacity grounds, which leaves L root with custody, and
+  // W removes what THIS round added, so its pre-round baseline is what it holds.
+  _mergeAdmissionAbort(role, topicBig, p, corr, why, topicIdHex) {
+    this._log('warn', 'merge-admission-violated', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why, added: p.added?.size ?? 0 });
+    role.sync.openPulls.delete(corr);
+    this._mergeReleasePins(role, p, 'admission-violated');
+    const keep = new Set(p.baseline || []);
+    for (const id of p.added || []) {
+      if (keep.has(id) || role.merge?.pins?.has(id)) continue;
+      const i = role.cache.findIndex((c) => c.msgId === id);
+      if (i < 0) continue;
+      const [old] = role.cache.splice(i, 1);
+      role.cacheIds.delete(id); role.cacheBytes -= old.bytes;
+    }
+    this._route(idBig(p.loser), T.REPLAYACK, { topicId: topicIdHex, corr, winner: idHex(this.nodeId), winnerEpoch: role.epoch | 0, loser: p.loser, loserEpoch: p.loserEpoch, disposition: 'refused-capacity', retained: 0, delsActive: 0 });
+    this._stageEnd(role, corr, 'admission-violated');
   },
 
   async _mergeManifestHash(bodies, dels) {
@@ -690,11 +707,12 @@ export const mergeMachineMethods = {
       m.lastCursorSent = 'h';
       this._mergeManifestHash(manifest.bodies, manifest.dels).then((hash) => {
         m.hash = hash;
-        // 4.175.0 (Region Map v0.12 open question 14; Aster 7a66b2fa, Orion d04f6051):
-        // the header names WHICH bodies the export holds, as 12-hex prefixes, so W can
-        // count only the ones it does not hold. Omitted past ADMIT_INDEX_MAX ids, where
-        // W keeps the whole-export count it always used.
-        const idx = manifest.bodies.length <= ADMIT_INDEX_MAX ? manifest.bodies.map((id) => String(id).slice(0, ADMIT_INDEX_PREFIX)) : undefined;
+        // 4.175.0 (Region Map v0.12 open question 14; Aster 7a66b2fa and 8b4a564e,
+        // Orion d04f6051): the header names WHICH bodies the sealed export holds, by
+        // their FULL ids, so W counts exactly the ones it does not hold, and every
+        // data frame is checked against this list. Omitted past ADMIT_INDEX_MAX ids,
+        // where W keeps the whole-export count it always used.
+        const idx = manifest.bodies.length <= ADMIT_INDEX_MAX ? manifest.bodies.slice() : undefined;
         this._emitReplayUp(idBig(requester), { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, header: { bodies: manifest.bodies.length, dels: manifest.dels.length, bytes, hash, ...(idx ? { idx } : {}) }, cursor: null, more: true, msgs: [], dels: [] });
         this._log('info', 'merge-bound', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), winner: requester.slice(0, 10), winnerEpoch, bodies: manifest.bodies.length, dels: manifest.dels.length, bytes });
       });
@@ -785,25 +803,28 @@ export const mergeMachineMethods = {
       // export to the whole baseline, so a body both sides hold counted twice:
       // with CACHE_MAX 1024 and the 64 reserve, two roots sharing more than about
       // 480 cached messages were refused on every retry, and kept two roots for
-      // good. A header that carries a well-formed index of exactly `bodies`
-      // prefixes is counted net of what W holds; W subtracts the shared count
-      // from the bodies and ITS OWN stored bytes for them from the export bytes.
-      // Anything else (no index, a short or malformed one) keeps the old count.
-      // The reserve and both caps are unchanged. The count is the loser's claim,
-      // as `bodies` always was; the caps still bind at ingest.
-      const { shared, sharedBytes } = this._mergeSharedAtAdmission(role, h);
+      // good. A header whose index lists exactly `bodies` distinct full ids is
+      // counted net of the ids W holds NOW, exactly. The index is then BOUND to
+      // the round: every data frame's manifest ids must be in it, or the round
+      // aborts with W's baseline intact (_mergeAdmissionAbort). Without a
+      // well-formed index the 4.174.0 count stands. ENTRIES only: the byte check
+      // keeps the 4.174.0 whole-export count, because the header's bytes are
+      // WIRE bytes and W's cache counts STORED bytes, and the two are not
+      // subtracted from each other (Aster 8b4a564e). The reserve and both caps
+      // are unchanged.
+      const { shared, idxSet } = this._mergeSharedAtAdmission(role, h);
       const netBodies = Math.max(0, (h.bodies | 0) - shared);
-      const netBytes = Math.max(0, (h.bytes | 0) - sharedBytes);
       const needN = baselineN + netBodies + MERGE_WRITE_RESERVE_ENTRIES;
-      const needB = baselineB + netBytes + MERGE_WRITE_RESERVE_BYTES;
+      const needB = baselineB + (h.bytes | 0) + MERGE_WRITE_RESERVE_BYTES;
       if (needN > this._cacheMax || needB > this._cacheBytes) {
-        this._log('warn', 'refused-capacity', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), baselineN, baselineB, bodies: h.bodies, shared, netBodies, bytes: h.bytes, cacheMax: this._cacheMax, cacheBytes: this._cacheBytes });
+        this._log('warn', 'refused-capacity', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), baselineN, baselineB, bodies: h.bodies, shared, netBodies, bytes: h.bytes, indexed: !!idxSet, cacheMax: this._cacheMax, cacheBytes: this._cacheBytes });
         this._route(idBig(p.loser), T.REPLAYACK, { topicId: payload.topicId, corr, winner: idHex(this.nodeId), winnerEpoch: role.epoch | 0, loser: p.loser, loserEpoch: p.loserEpoch, disposition: 'refused-capacity', retained: 0, delsActive: 0 });
         role.sync.openPulls.delete(corr);
         this._stageEnd(role, corr, 'refused-capacity');
         return;
       }
       p.header = { ...h };
+      if (idxSet) { p.admitIdx = idxSet; p.added = new Set(); }   // the round is bound to its index
       if (!role.merge) role.merge = makeMergeState();
       p.baseline = role.cache.map((c) => c.msgId);                      // 4.159.0: this round's own pins, so ending another round cannot drop them
       for (const id of p.baseline) role.merge.pins.add(id);            // pin the baseline
@@ -817,6 +838,17 @@ export const mergeMachineMethods = {
     const got = payload.cursor == null ? null : String(payload.cursor);
     if (got !== p.cursor) { this._log('warn', 'merge-cursor-invalid', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), side: 'winner' }); return; }
     const slice = payload.slice || { bodies: [], dels: [] };
+    // 4.175.0 (Orion 9a54f7b2): the manifest may not outgrow what the header
+    // admitted, on any round, indexed or not, and an id may not come twice.
+    // Checked BEFORE anything is pinned.
+    const hb = p.header?.bodies | 0, hd = p.header?.dels | 0;
+    if (p.manifest.bodies.length + slice.bodies.length > hb || p.manifest.dels.length + slice.dels.length > hd) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'manifest-overrun', payload.topicId); return; }
+    { const seen = new Set(p.manifest.bodies); for (const id of slice.bodies) { if (seen.has(id)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'manifest-duplicate', payload.topicId); return; } seen.add(id); } }
+    // 4.175.0: a round admitted on its index takes only the ids it named.
+    if (p.admitIdx) {
+      for (const id of slice.bodies) if (!p.admitIdx.has(id)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'id-outside-index', payload.topicId); return; }
+      for (const id of slice.bodies) if (!role.cacheIds.has(id)) p.added.add(id);
+    }
     for (const id of slice.bodies) { role.merge.pins.add(id); p.manifest.bodies.push(id); }
     for (const id of slice.dels) { role.merge.pins.add(id); p.manifest.dels.push(id); }   // a manifest tombstone is pinned too: it must be active at the ack and until completion
     const cut = this._cutCapture(role);
