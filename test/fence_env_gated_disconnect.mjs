@@ -260,19 +260,43 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
     g1 === null && peers[0].closed === 1 && !ev.some((e) => e[0] === 'start') && sess.state === 'disconnected', JSON.stringify({ g1, ev, state: sess.state }));
   await sess.close();
 }
-{ // I3 a manual suspend while connect() is pending, then ready again BEFORE the cancelled connect returns
+{ // I3 a manual suspend while connect() is pending, then resume BEFORE the cancelled connect returns
   const { mon, sess, ev, held, peers } = stubSession();
   const p1 = sess.start(); await wait(5);
   await sess.suspend('manual');
-  const r = sess.resume();                                   // coalesces onto the running owner, which is on a cancelled attempt
-  await wait(5);
-  const connectsWhilePending = ev.filter((e) => e[0] === 'connect').length;
-  held[0].release(); await wait(10);
-  held[1]?.release(); const g = await r; await wait(10);
-  void p1; void mon;
-  check('I3 a suspend during a pending connect cancels it; the result is closed; the resume that arrived meanwhile gets ONE fresh generation after it',
-    connectsWhilePending === 1 && peers[0].closed === 1 && g === 2 && sess.state === 'active' && ev.filter((e) => e[0] === 'start').length === 1 && ev.find((e) => e[0] === 'start')[1] === 2,
-    JSON.stringify({ connectsWhilePending, closed: peers[0].closed, g, state: sess.state, ev }));
+  const g1 = await p1;                                       // the cancelled attempt has ended; its dial has not returned
+  const r = sess.resume(); await wait(5);
+  const connectsWhileOldDialPending = ev.filter((e) => e[0] === 'connect').length;
+  held[1].release(); const g = await r; await wait(10);
+  const closedBeforeArrival = peers[0].closed;
+  held[0].release(); await wait(10);                         // the cancelled dial returns, late
+  void mon;
+  check('I3 a suspend during a pending connect cancels the attempt at once: it does not wait for the dial, and a resume gets a fresh generation',
+    g1 === null && connectsWhileOldDialPending === 2 && g === 2 && sess.state === 'active' && ev.filter((e) => e[0] === 'start').length === 1 && ev.find((e) => e[0] === 'start')[1] === 2,
+    JSON.stringify({ g1, connectsWhileOldDialPending, g, state: sess.state, ev }));
+  check('I3 the cancelled dial\'s peer is closed when it finally arrives, and is never adopted', closedBeforeArrival === 0 && peers[0].closed === 1 && sess.gen === 2 && sess.peer === peers[1], JSON.stringify({ closedBeforeArrival, closed: peers[0].closed, gen: sess.gen }));
+  await sess.close();
+}
+{ // I4 (r3, Aster 9b9ca81a b) a connector that ignores cancellation for ever cannot strand re-entry
+  const mon = new EnvironmentMonitor(); const ev = []; let calls = 0; const made = [];
+  const sess = createManagedSession({
+    monitor: mon, flapWindowMs: 0, connectTimeoutMs: 80,
+    connect: ({ gen }) => { calls++; ev.push(['connect', gen]); if (calls === 1) return new Promise(() => {}); const p = { nodeId: `n${gen}`, closeUrgent: async () => ({ handoff: 'skipped-urgent' }), leave: async () => ({ handoff: 'none' }) }; made.push(p); return Promise.resolve(p); },
+    onStopSubscriptions: () => {}, onStartSubscriptions: async (e) => { ev.push(['start', e.sessionGen]); },
+  });
+  const t0 = Date.now(); const g1 = await sess.start(); const ms = Date.now() - t0;
+  const g2 = await sess.start(); await wait(10);
+  check('I4 a connect that never returns and ignores its signal is given up at connectTimeoutMs, and the next start connects',
+    g1 === null && ms >= 70 && ms < 600 && g2 === 2 && sess.state === 'active' && sess.cancelledConnects === 1 && sess.history.some((h) => h.reason === 'connect-timeout'), JSON.stringify({ g1, ms, g2, state: sess.state, ev }));
+  await sess.close();
+}
+{ // P (r3, Aster 9b9ca81a) start() and resume() on an ACTIVE session make no second peer
+  const { sess, ev, held, peers } = stubSession();
+  const p1 = sess.start(); await wait(5); held[0].release(); const g1 = await p1; await wait(10);
+  const a = await sess.resume(), b2 = await sess.start(), c2 = await sess.resume(); await wait(20);
+  check('P on an active stub session, resume() and start() return the live generation: one connect, one onStartSubscriptions, no stop',
+    g1 === 1 && a === 1 && b2 === 1 && c2 === 1 && ev.filter((e) => e[0] === 'connect').length === 1 && ev.filter((e) => e[0] === 'start').length === 1 && !ev.some((e) => e[0] === 'stop') && peers.length === 1 && sess.peer === peers[0],
+    JSON.stringify({ g1, a, b2, c2, ev }));
   await sess.close();
 }
 { // J an orderly leave still on the wire when ready returns
@@ -439,6 +463,21 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   await hard.x.peer.leave({ drain: false, notify: false, hardDeadlineMs: 100 });
   check('O leave({ hardDeadlineMs }) tells a handoff it cut off to end AT the cut-off, before the manager stops', flagAtStop === true, String(flagAtStop));
   await c.peer.closeUrgent();
+}
+
+{ // P2 (r3) the same on REAL peers over the sim network: the first peer's manager, transport and subscription are all still its own
+  if (!session.peer) { await session.resume(); await wait(300); }
+  await session.whenRegistered(session.gen);
+  const g = session.gen, peer1 = session.peer, am1 = peer1._requireAxonaManager('env-fence');
+  const tb = (await peer1._resolveReadTopic(T, 'env-fence')).topicIdBig;
+  const before = { connects: events.filter((e) => e[0] === 'connect').length, starts: events.filter((e) => e[0] === 'start').length, stops: events.filter((e) => e[0] === 'stop').length, ids: ids.length, hist: session.history.length };
+  const r1 = await session.resume(), r2 = await session.start(); await wait(300);
+  const after = { connects: events.filter((e) => e[0] === 'connect').length, starts: events.filter((e) => e[0] === 'start').length, stops: events.filter((e) => e[0] === 'stop').length, ids: ids.length, hist: session.history.length };
+  check('P2 precondition: the real session is active on one generation with its subscription registered', session.state === 'active' && am1.mySubscriptions.has(tb) && peer1._started === true, JSON.stringify({ state: session.state, g }));
+  check('P2 resume() then start() on the active real session: the same generation, no new connect, no new node id, no stop, no close',
+    r1 === g && r2 === g && session.gen === g && after.connects === before.connects && after.starts === before.starts && after.stops === before.stops && after.ids === before.ids && after.hist === before.hist, JSON.stringify({ r1, r2, g, before, after }));
+  check('P2 the first peer is accounted for: it is still the session\'s peer, started, its manager ticking and holding the subscription, its transport not stopped',
+    session.peer === peer1 && peer1._started === true && am1._stopped !== true && !!am1._timer && am1.mySubscriptions.has(tb) && session.state === 'active', JSON.stringify({ same: session.peer === peer1, started: peer1._started, stopped: am1._stopped, timer: !!am1._timer }));
 }
 
 await session.close();

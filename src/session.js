@@ -24,10 +24,15 @@
 //   nor by one that ended while a check was awaited; each check is bounded;
 //   silence is never readiness. On partial-timeout only `seated` topics may
 //   flush an outbox.
+//   ATTACHMENT-SCOPED (Aster 9b9ca81a a): 'seated' proves a subscription seat.
+//   It does NOT prove the app has processed replay through its checkpoint. An
+//   outbox whose writes depend on continuity needs the app's own per-topic
+//   replay-ready decision, which this prototype does not provide.
 // =====================================================================
 
 export const SESSION_DEFAULTS = Object.freeze({
   leaveHardDeadlineMs: 1500,
+  connectTimeoutMs: 30_000,     // a connector that ignores its signal cannot hold re-entry past this
   flapWindowMs: 30_000,
   backoffMinMs: 2_000,
   backoffMaxMs: 30_000,
@@ -105,13 +110,38 @@ export function createManagedSession({
       await sleep(s.backoffMs);
     } else s.backoffMs = 0;
     if (!eligible()) return null;
+    // r3 (Aster 9b9ca81a): start() and resume() are IDEMPOTENT. With a live
+    // generation there is nothing to start: r2 minted a second peer beside the
+    // first, with no stop and no leave for it.
+    if (s.peer) return s.gen;
     const gen = ++s.gen;
     s.state = 'connecting';
     const controller = s.controller = new AbortController();
     const signal = controller.signal;
     let peer;
-    try { peer = await connect({ gen, signal }); }
-    catch (e) { setState(gen, s.closed ? 'closed' : 'disconnected'); if (signal.aborted) { s.cancelledConnects++; return null; } throw e; }
+    // r3 (Aster 9b9ca81a b): the connect is BOUNDED and does not hold re-entry.
+    // It races its own cancellation and connectTimeoutMs. A connector that
+    // ignores the signal loses the race; whatever it returns later is closed.
+    const dial = Promise.resolve().then(() => connect({ gen, signal }));
+    let ct = null, onAbort = null;
+    const gaveUp = new Promise((res) => {
+      ct = setTimeout(() => res('timeout'), cfg.connectTimeoutMs);
+      onAbort = () => res('cancelled');
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    let outcome;
+    try { outcome = await Promise.race([dial.then((p) => ({ peer: p })), gaveUp]); }
+    catch (e) { clearTimeout(ct); signal.removeEventListener('abort', onAbort); setState(gen, s.closed ? 'closed' : 'disconnected'); if (signal.aborted) { s.cancelledConnects++; return null; } throw e; }
+    clearTimeout(ct); signal.removeEventListener('abort', onAbort);
+    if (typeof outcome === 'string') {
+      s.cancelledConnects++;
+      try { controller.abort(); } catch { /* */ }
+      dial.then((late) => late?.closeUrgent?.(), () => {}).catch(() => {});   // the late peer is closed when it arrives, never adopted
+      setState(gen, s.closed ? 'closed' : 'disconnected');
+      if (outcome === 'timeout') { s.history.push({ gen, reason: 'connect-timeout', urgent: true, report: { handoff: 'none', connectTimeoutMs: cfg.connectTimeoutMs } }); }
+      return null;
+    }
+    peer = outcome.peer;
     // Eligibility is asked AGAIN: a loss, a suspend or a close while connect()
     // was pending found no peer to end. Its result is closed here, never adopted.
     if (gen !== s.gen || signal.aborted || !eligible()) {
@@ -137,6 +167,7 @@ export function createManagedSession({
     // ONE coalesced owner. A request that arrives while it runs is remembered:
     // if the running attempt was cancelled, the owner tries once more.
     if (s.reconnect) { s.again = true; return s.reconnect; }
+    if (s.peer && !s.teardown) return Promise.resolve(s.gen);   // r3: already serving; nothing to schedule
     s.reconnects++;
     s.reconnect = (async () => {
       try {
