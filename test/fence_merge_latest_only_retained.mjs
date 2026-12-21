@@ -355,5 +355,27 @@ const body = async (k, ts) => { const env = await buildEnvelope({ topic: mDesc, 
     r?.retained === true && !role.cacheIds.has(older.msgId), JSON.stringify(r));
 }
 
+{ // r7 (Aster 5142569e) a staged legacy deletion that names the ONLY cover
+  for (const [name, lOpts, expectFull] of [['cv1', { killProofs: false }, false], ['cv2', {}, true]]) {
+    const S = await splitScene(METRIC(name), { lOpts });
+    const A = await S.stamp(S.Ln, 1);                                   // older, at L
+    const B = await S.stamp(S.W, 2);                                    // newer, at W
+    await S.kill(S.Ln, B, 5000);                                        // L records the author's deletion of B
+    let kills = 0, delFans = 0;
+    const ok0 = S.W.am._applyKill.bind(S.W.am); S.W.am._applyKill = (role, t, m, ...x) => { if (m?.msgId === B) kills++; return ok0(role, t, m, ...x); };
+    const of0 = S.W.am._fanout.bind(S.W.am); S.W.am._fanout = (role, m, ...x) => { if (m?.msgId === B && (m.del || m.kill || m.killTs)) delFans++; return of0(role, m, ...x); };
+    await S.trigger();
+    const acked = S.logs(S.W, 'merge-acked')[0]?.ctx;
+    if (!expectFull) {
+      check('CV precondition: a latest-only topic, L holds older A and a proof-less deletion of W\'s newer B', S.wRole.latestOnly === true && !!acked && S.lRole.tombstones.has(B) && !S.lRole.tombstones.get(B)?.kill, JSON.stringify({ lo: S.wRole.latestOnly, acked, proof: !!S.lRole.tombstones.get(B)?.kill }));
+      check('CV the deletion would remove A\'s only cover, so the round is acked SHORT and NO marker is applied: B intact, no tombstone, no delete fanned out, L keeps custody (r6: deletion applied, then short, neither snapshot held)',
+        acked?.full === false && kills === 0 && delFans === 0 && S.wRole.cacheIds.has(B) && !S.wRole.tombstones.has(B) && S.lRole.isRoot === true && S.lRole.cacheIds.has(A),
+        JSON.stringify({ acked, kills, delFans, hasB: S.wRole.cacheIds.has(B), tomb: S.wRole.tombstones.has(B), lRoot: S.lRole.isRoot }));
+    } else {
+      check('CV control: with the deletion carried as a signed kill the same round is full, as before (the verified retraction path is separate)',
+        acked?.full === true && S.lRole.isRoot === false, JSON.stringify({ acked, lRoot: S.lRole.isRoot, hasB: S.wRole.cacheIds.has(B), tomb: S.wRole.tombstones.has(B) }));
+    }
+  }
+}
 console.log(`\nfence_merge_latest_only_retained: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -1043,6 +1043,7 @@ export const mergeMachineMethods = {
     // promised at admission, where the header carries a hash.
     const headerHashOk = typeof p.header?.hash !== 'string' || hash === p.header.hash;
     const stagedIds = new Set(plan.map((d) => d.msgId));
+    let stagedDropped = false;                                         // r7: a round that dropped its markers did not deliver their deletions, so it is never full
     {
       // r6 (Aster d2fa56e7): NO AWAIT FROM HERE TO THE ACK. The markers were
       // planned above (their claims verified, nothing mutated) and the round
@@ -1056,8 +1057,29 @@ export const mergeMachineMethods = {
       const cutOk = this._cutHolds(role, cutNow);
       let d0 = 0;
       for (const id of p.manifest.dels) if ((role.tombstones.get(id)?.exp ?? 0) > now || role.cacheIds.has(id) || (cutOk && stagedIds.has(id))) d0++;
-      const wouldFull = retained === man.bodies && d0 === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash && headerHashOk;
+      // r7 (Aster 5142569e): RETENTION IS COUNTED IN THE STATE THE MARKERS WOULD
+      // LEAVE. On a latest-only topic a superseded manifest body is retained only
+      // by the newer body that covers it. If a staged marker retracts that
+      // cover, the body it covered is no longer retained: r6 counted the cover
+      // before the deletion, applied the deletion, and then acked short with
+      // neither snapshot held. So the count here leaves out, as a cover, every
+      // held body a staged marker names. If the round is not full in that
+      // state, no marker is applied and the round is acked short.
+      let plannedRetained = retained;
+      if (plan.length) {
+        const gone = new Set(plan.filter((d) => role.cacheIds.has(d.msgId)).map((d) => d.msgId));
+        let cov = null;
+        if (role.latestOnly === true && p.superseded?.size) for (const e of role.cache) { if (gone.has(e.msgId)) continue; if (!cov || (e.publishTs ?? 0) > (cov.publishTs ?? 0)) cov = e; }
+        const newest = cov ? (cov.publishTs ?? -Infinity) : -Infinity;
+        plannedRetained = 0;
+        for (const id of p.manifest.bodies) {
+          if (role.cacheIds.has(id) || (role.tombstones.get(id)?.exp ?? 0) > now) plannedRetained++;   // held, or retracted and then held by its tombstone
+          else if (p.superseded?.has(id) === true && newest >= p.superseded.get(id)) plannedRetained++;
+        }
+      }
+      const wouldFull = plannedRetained === man.bodies && d0 === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash && headerHashOk;
       p.stagedDels = null;
+      if (plan.length && !wouldFull) stagedDropped = true;
       if (plan.length && wouldFull) {
         for (const dd of plan) this._applyKill(role, topicBig, dd, cutNow);
         retained = countRetained();                                      // a marker may have retracted a body; it then counts by its tombstone
@@ -1072,7 +1094,7 @@ export const mergeMachineMethods = {
     // ack could outlive its cover under cache pressure.
     if (usedCover && coverEntry && role.merge) { p.cover = coverEntry.msgId; role.merge.pins.add(coverEntry.msgId); }
     for (const id of p.manifest.dels) if ((role.tombstones.get(id)?.exp ?? 0) > now || role.cacheIds.has(id)) delsActive++;   // 4.131.0 (Orion): a del superseded by a held republication is retained, as on the bodies line
-    const full = retained === man.bodies && delsActive === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash && headerHashOk;
+    const full = retained === man.bodies && delsActive === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash && headerHashOk && !stagedDropped;
     p.state = 'acked'; p.tS = now; p.hash = hash; p.full = full;
     this._route(idBig(p.loser), T.REPLAYACK, { topicId: payload.topicId, corr, winner: idHex(this.nodeId), winnerEpoch: role.epoch | 0, loser: p.loser, loserEpoch: p.loserEpoch, retained, delsActive, hash, disposition: full ? 'full' : 'short' });
     this._log(full ? 'info' : 'warn', 'merge-acked', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), loser: p.loser.slice(0, 10), retained, delsActive, bodies: man.bodies, dels: man.dels, full, frames: p.framesIn });

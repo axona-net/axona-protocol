@@ -105,6 +105,12 @@ async function main() {
   ok('2a. the two publishes carry the SAME msgId', envA.msgId === envB.msgId, `${envA.msgId} vs ${envB.msgId}`);
   P.pubsubPublish(topicA, JSON.stringify(envA)); await settle();
   P.pubsubPublish(topicB, JSON.stringify(envB)); await settle();
+  // BOUNDED COMPLETION (Aster 5142569e): six event-loop turns were not always
+  // enough for B's delivery (2 of 30 runs alone on 4.174.0 failed 3b with the
+  // body simply late). Wait for both callbacks, at most 2 s, then drain once
+  // more so a duplicate or a cross-topic leak has had time to show.
+  { const until = Date.now() + 2000; while ((gotA.length < 1 || gotB.length < 1) && Date.now() < until) await new Promise((r) => setTimeout(r, 5)); }
+  await settle();
 
   // Each subscriber must have received ITS topic's copy of the shared msgId.
   const aGot = gotA.filter((d) => d.topic === String(topicA) && d.msgId === envA.msgId).length;
