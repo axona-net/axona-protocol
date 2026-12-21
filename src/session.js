@@ -20,7 +20,8 @@
 //   (local: a peer.sub() resolves after it sends the SUB).
 // whenSeated(gen, { topics, timeoutMs }): current-generation attachment
 //   evidence per topic; { status: 'seated' | 'partial-timeout' | 'aborted',
-//   seated, timedOut, unavailable }. Never satisfied by an older generation;
+//   seated, timedOut, unavailable }. Never satisfied by an older generation,
+//   nor by one that ended while a check was awaited; each check is bounded;
 //   silence is never readiness. On partial-timeout only `seated` topics may
 //   flush an outbox.
 // =====================================================================
@@ -35,7 +36,7 @@ export const SESSION_DEFAULTS = Object.freeze({
 
 /**
  * @param {object} o
- * @param {(ctx:{gen:number}) => Promise<object>} o.connect   builds and starts a NEW peer under a NEW transport identity
+ * @param {(ctx:{gen:number, signal:AbortSignal}) => Promise<object>} o.connect   builds and starts a NEW peer under a NEW transport identity; `signal` aborts if the generation is cancelled while connecting
  * @param {(e:object) => void}           o.onStopSubscriptions REQUIRED, synchronous
  * @param {(e:object) => Promise<void>}  o.onStartSubscriptions REQUIRED
  * @param {(e:object) => void}           [o.onDisconnected]
@@ -53,45 +54,73 @@ export function createManagedSession({
   const cfg = { ...SESSION_DEFAULTS, ...opts };
   const s = {
     gen: 0, state: 'idle', peer: null, nodeId: null, closed: false, suspendedBy: null,
-    controller: null, registered: new Map(), lastStartAt: null, backoffMs: 0, reconnect: null, reconnects: 0,
+    controller: null, registered: new Map(), lastStartAt: null, backoffMs: 0, reconnect: null, again: false, reconnects: 0,
+    cancelledConnects: 0, teardown: null,
     history: [],
   };
 
   const isCurrentGen = (g) => g === s.gen && s.state !== 'idle' && s.state !== 'closed';
+  // May a generation serve right now? Asked before a connect and again after it.
+  const eligible = () => !s.closed && !s.suspendedBy && (!monitor || monitor.serving);
+  // A state write belongs to a generation; a finished one never writes over its successor.
+  const setState = (gen, st) => { if (gen === s.gen) s.state = st; };
 
-  async function endGeneration(reason, { urgent, hardDeadlineMs }) {
+  // End the current generation. Returns the TEARDOWN promise, which the next
+  // generation waits on, so onDisconnected(g) always precedes connect(g + 1).
+  // With no peer yet (a connect in flight) it cancels that connect instead:
+  // its signal aborts, and its late result is closed and never adopted.
+  function endGeneration(reason, { urgent, hardDeadlineMs } = {}) {
     const peer = s.peer, gen = s.gen;
-    if (!peer) return;
+    if (!peer) {
+      if (s.state === 'connecting' && s.controller && !s.controller.signal.aborted) { try { s.controller.abort(); } catch { /* */ } }
+      return s.teardown ?? Promise.resolve();
+    }
     s.state = 'stopping';
     // Fence the generation BEFORE any await: the app stops, the signal aborts.
     try { s.controller?.abort(); } catch { /* */ }
     try { onStopSubscriptions({ sessionGen: gen, reason, urgent }); } catch { /* the app's handler never blocks teardown */ }
     s.peer = null;
-    let report;
-    try {
-      report = urgent ? await peer.closeUrgent() : await peer.leave({ drain: true, notify: true, hardDeadlineMs: hardDeadlineMs ?? cfg.leaveHardDeadlineMs });
-    } catch (e) { report = { handoff: 'error', error: String(e?.message || e) }; }
-    if (!urgent) { const t = peer._transport ?? peer._node?.transport; try { await t?.stop?.(); } catch { /* */ } }
-    s.state = s.closed ? 'closed' : 'disconnected';
-    s.history.push({ gen, reason, urgent: !!urgent, report });
-    try { onDisconnected({ sessionGen: gen, reason, urgent: !!urgent, report }); } catch { /* */ }
+    const td = (async () => {
+      let report;
+      try {
+        report = urgent ? await peer.closeUrgent() : await peer.leave({ drain: true, notify: true, hardDeadlineMs: hardDeadlineMs ?? cfg.leaveHardDeadlineMs });
+      } catch (e) { report = { handoff: 'error', error: String(e?.message || e) }; }
+      if (!urgent) { const t = peer._transport ?? peer._node?.transport; try { await t?.stop?.(); } catch { /* */ } }
+      setState(gen, s.closed ? 'closed' : 'disconnected');
+      s.history.push({ gen, reason, urgent: !!urgent, report });
+      try { onDisconnected({ sessionGen: gen, reason, urgent: !!urgent, report }); } catch { /* */ }
+    })();
+    const tracked = td.finally(() => { if (s.teardown === tracked) s.teardown = null; });
+    s.teardown = tracked;
+    return tracked;
   }
 
   async function startGeneration(reason) {
+    // The old generation is off the wire and has reported before the new one connects.
+    while (s.teardown) await s.teardown;
     // Flap control on RE-ENTRY: if the last generation lived under the window,
     // wait, doubling from backoffMinMs to backoffMaxMs.
     if (s.lastStartAt !== null && now() - s.lastStartAt < cfg.flapWindowMs) {
       s.backoffMs = s.backoffMs ? Math.min(cfg.backoffMaxMs, s.backoffMs * 2) : cfg.backoffMinMs;
       await sleep(s.backoffMs);
     } else s.backoffMs = 0;
-    if (s.closed || s.suspendedBy || (monitor && !monitor.serving)) return null;
+    if (!eligible()) return null;
     const gen = ++s.gen;
     s.state = 'connecting';
-    s.controller = new AbortController();
-    const signal = s.controller.signal;
+    const controller = s.controller = new AbortController();
+    const signal = controller.signal;
     let peer;
-    try { peer = await connect({ gen }); } catch (e) { s.state = 'disconnected'; throw e; }
-    if (gen !== s.gen || signal.aborted || s.closed) { try { await peer.closeUrgent?.(); } catch { /* */ } return null; }
+    try { peer = await connect({ gen, signal }); }
+    catch (e) { setState(gen, s.closed ? 'closed' : 'disconnected'); if (signal.aborted) { s.cancelledConnects++; return null; } throw e; }
+    // Eligibility is asked AGAIN: a loss, a suspend or a close while connect()
+    // was pending found no peer to end. Its result is closed here, never adopted.
+    if (gen !== s.gen || signal.aborted || !eligible()) {
+      s.cancelledConnects++;
+      try { controller.abort(); } catch { /* */ }
+      try { await peer?.closeUrgent?.(); } catch { /* */ }
+      setState(gen, s.closed ? 'closed' : 'disconnected');
+      return null;
+    }
     const nodeId = typeof peer.nodeId === 'string' ? peer.nodeId : (peer._nodeIdHex?.() ?? null);
     const nodeIdChanged = s.nodeId === null ? true : nodeId !== s.nodeId;   // the old id is compared, never reported
     s.nodeId = nodeId; s.peer = peer; s.lastStartAt = now();
@@ -105,53 +134,97 @@ export function createManagedSession({
   }
 
   function scheduleReconnect(reason) {
-    if (s.reconnect) return s.reconnect;                       // ONE coalesced owner
+    // ONE coalesced owner. A request that arrives while it runs is remembered:
+    // if the running attempt was cancelled, the owner tries once more.
+    if (s.reconnect) { s.again = true; return s.reconnect; }
     s.reconnects++;
-    s.reconnect = (async () => { try { return await startGeneration(reason); } finally { s.reconnect = null; } })();
+    s.reconnect = (async () => {
+      try {
+        for (;;) {
+          s.again = false;
+          const g = await startGeneration(reason);
+          if (g !== null || !s.again || !eligible()) return g;
+        }
+      } finally { s.reconnect = null; }
+    })();
     return s.reconnect;
   }
 
   if (monitor) {
-    monitor._onLoss = (e) => { if (s.peer) endGeneration(e.reason, { urgent: e.urgent, hardDeadlineMs: e.hardDeadlineMs }); };
-    monitor._onReady = (e) => { if (!s.peer && !s.closed && !s.suspendedBy) scheduleReconnect(e.reason); };
+    monitor._onLoss = (e) => { endGeneration(e.reason, { urgent: e.urgent, hardDeadlineMs: e.hardDeadlineMs }); };
+    monitor._onReady = (e) => { if (!s.peer && eligible()) scheduleReconnect(e.reason); };
   }
+
+  // A check that cannot outlive its deadline or its generation.
+  const bounded = (make, ms, signal) => {
+    let t, onAbort;
+    const late = new Promise((r) => { t = setTimeout(() => r({ late: true }), Math.max(0, ms)); onAbort = () => r({ late: true }); signal?.addEventListener?.('abort', onAbort, { once: true }); });
+    const run = Promise.resolve().then(make).then((v) => ({ v: !!v }), () => ({ v: false }));
+    return Promise.race([run, late]).finally(() => { clearTimeout(t); signal?.removeEventListener?.('abort', onAbort); });
+  };
 
   return {
     get gen() { return s.gen; },
     get state() { return s.state; },
     get peer() { return s.peer; },
     get reconnects() { return s.reconnects; },
+    get cancelledConnects() { return s.cancelledConnects; },
     get history() { return s.history.slice(); },
     isCurrentGen,
     start() { return scheduleReconnect('start'); },
     async suspend(reason = 'manual', { urgent = false, hardDeadlineMs } = {}) {
       s.suspendedBy = reason;
-      if (s.peer) await endGeneration(reason, { urgent, hardDeadlineMs });
+      await endGeneration(reason, { urgent, hardDeadlineMs });
     },
     resume() { s.suspendedBy = null; return scheduleReconnect('resume'); },
-    async close() { s.closed = true; s.suspendedBy = 'closed'; if (s.peer) await endGeneration('closed', { urgent: false }); s.state = 'closed'; },
+    async close() { s.closed = true; s.suspendedBy = 'closed'; await endGeneration('closed', { urgent: false }); if (!s.peer) s.state = 'closed'; },
     whenRegistered(gen) { return s.registered.get(gen) ?? Promise.resolve(gen < s.gen ? 'aborted' : 'unknown'); },
     async whenSeated(gen, { topics = [], timeoutMs = 5000 } = {}) {
       const deadline = now() + timeoutMs;
       const seated = new Set();
+      // The peer and the signal of THIS generation, captured once. A suspend
+      // aborts the signal and clears the peer without changing the number, so
+      // the number alone does not say the generation is alive.
+      const peer = gen === s.gen ? s.peer : null;
+      const signal = gen === s.gen ? s.controller?.signal : null;
+      const alive = () => gen === s.gen && !!peer && s.peer === peer && !!signal && !signal.aborted;
+      const aborted = () => ({ status: 'aborted', seated: [], timedOut: [...topics], unavailable: [] });   // an ended generation releases nothing
       while (true) {
-        if (gen !== s.gen || !s.peer || s.controller?.signal.aborted) return { status: 'aborted', seated: [...seated], timedOut: topics.filter((t) => !seated.has(t)), unavailable: [] };
-        for (const t of topics) if (!seated.has(t) && await seatedCheck(s.peer, t)) seated.add(t);
-        if (gen !== s.gen) return { status: 'aborted', seated: [...seated], timedOut: topics.filter((t) => !seated.has(t)), unavailable: [] };   // the generation ended during the checks
+        if (!alive()) return aborted();
+        for (const t of topics) {
+          if (seated.has(t)) continue;
+          const left = deadline - now();
+          if (left <= 0) break;
+          const r = await bounded(() => seatedCheck(peer, t, { signal, sessionGen: gen }), left, signal);
+          if (!alive()) return aborted();                              // revalidated after EVERY await
+          if (r.v === true) seated.add(t);
+        }
         if (seated.size === topics.length) return { status: 'seated', seated: [...seated], timedOut: [], unavailable: [] };
         if (now() >= deadline) return { status: 'partial-timeout', seated: [...seated], timedOut: topics.filter((t) => !seated.has(t)), unavailable: [] };
-        await sleep(cfg.seatPollMs);
+        await sleep(Math.max(1, Math.min(cfg.seatPollMs, deadline - now())));
       }
     },
   };
 }
 
-/** Evidence that a topic is attached in this peer: an upstream, an attachment or a role for it. */
+/**
+ * Evidence that a topic is SERVED in this peer, now:
+ *   - this node is the topic's ROOT, and not a role staged for a merge; or
+ *   - Topic Lifetime armed: the attachment names a parent and a generation and
+ *     a reply to this node's own request COMMITTED it. peer.sub() writes the
+ *     attachment record before it sends the SUB, so the record alone proves
+ *     nothing (Orion eb617ade); or
+ *   - Topic Lifetime off: an upstream is pinned.
+ * A backup, read-holder or staging role with no attachment is not evidence.
+ */
 export async function defaultSeatedCheck(peer, topic) {
   const am = peer?._requireAxonaManager?.('session') ?? peer?._axonaManager;
   if (!am) return false;
   let tb;
   try { tb = (await peer._resolveReadTopic(topic, 'session')).topicIdBig; } catch { return false; }
   if (!am.mySubscriptions?.has(tb)) return false;
-  return !!(am._upstream?.get(tb)?.length || am._attach?.get(tb) || am.axonRoles?.get(tb));
+  const role = am.axonRoles?.get(tb);
+  if (role?.isRoot && !role.staging) return true;
+  if (am._topicLifetime) { const a = am._attach?.get(tb); return !!(a && a.from && a.gen && a.committed > 0); }
+  return !!(am._upstream?.get(tb)?.length);
 }

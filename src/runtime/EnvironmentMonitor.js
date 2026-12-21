@@ -126,14 +126,36 @@ export class EnvironmentMonitor {
 }
 
 // ── adapters ─────────────────────────────────────────────────────────────
-// Thin translators. Each returns a detach function. Not exercised in Node
-// tests beyond construction; the state machine above is.
+// Thin translators. Each returns a detach function.
+
+/**
+ * The tick clock both adapters share. It RE-ARMS after every tick and picks its
+ * delay then: `fastMs` while a suspend is stabilizing, `baseMs` otherwise. A
+ * fixed 1000 ms interval could never produce two ticks within stableTickMaxMs
+ * (350), so a suspend was never cleared (Aster fe176420, Orion eb617ade).
+ */
+export function tickLoop(monitor, { baseMs = 1000, fastMs = 250, each = null, unref = false } = {}) {
+  let timer = null, stopped = false;
+  const arm = () => {
+    if (stopped) return;
+    timer = setTimeout(() => {
+      try { monitor.tick(); if (each) each(); } catch { /* a tick never throws into the timer */ }
+      arm();
+    }, monitor.blocking.has('suspended') ? fastMs : baseMs);
+    if (unref && typeof timer?.unref === 'function') timer.unref();
+  };
+  arm();
+  return () => { stopped = true; if (timer) clearTimeout(timer); timer = null; };
+}
 
 /** Browser: visibility, pagehide/pageshow, freeze/resume, online/offline. */
-export function attachBrowser(monitor, win = globalThis.window, doc = globalThis.document) {
+export function attachBrowser(monitor, win = globalThis.window, doc = globalThis.document, { baseMs = 1000, fastMs = 250 } = {}) {
   if (!win || !doc) return () => {};
   const listen = (t, el, ev, fn) => { el.addEventListener(ev, fn); t.push(() => el.removeEventListener(ev, fn)); };
   const off = [];
+  // The state the page is ALREADY in: no event is coming for it.
+  if (doc.visibilityState === 'hidden') monitor.signal('visibility-hidden');
+  if (win.navigator && win.navigator.onLine === false) monitor.signal('network-offline');
   listen(off, doc, 'visibilitychange', () => monitor.signal(doc.visibilityState === 'hidden' ? 'visibility-hidden' : 'visibility-visible'));
   listen(off, win, 'pagehide', () => monitor.signal('pagehide'));
   listen(off, win, 'pageshow', () => monitor.signal('pageshow'));
@@ -141,23 +163,20 @@ export function attachBrowser(monitor, win = globalThis.window, doc = globalThis
   listen(off, doc, 'resume', () => monitor.signal('page-resume'));
   listen(off, win, 'offline', () => monitor.signal('network-offline'));
   listen(off, win, 'online', () => monitor.signal('network-online'));
-  const timer = setInterval(() => monitor.tick(), monitor.blocking.has('suspended') ? 250 : 1000);
-  off.push(() => clearInterval(timer));
+  off.push(tickLoop(monitor, { baseMs, fastMs }));
   return () => { for (const f of off) try { f(); } catch { /* */ } };
 }
 
 /** Node: clock ticks and the presence of a non-loopback interface. */
-export function attachNode(monitor, { os, intervalMs = 1000 } = {}) {
+export function attachNode(monitor, { os, intervalMs = 1000, fastMs = 250 } = {}) {
   const live = () => {
     if (!os?.networkInterfaces) return true;
     return Object.values(os.networkInterfaces()).flat().some((i) => i && !i.internal);
   };
   let wasLive = live();
-  const timer = setInterval(() => {
-    monitor.tick();
+  if (!wasLive) monitor.signal('interfaces-none');                     // already offline at attach
+  return tickLoop(monitor, { baseMs: intervalMs, fastMs, unref: true, each: () => {
     const now = live();
     if (now !== wasLive) { monitor.signal(now ? 'interfaces-live' : 'interfaces-none'); wasLive = now; }
-  }, intervalMs);
-  if (typeof timer.unref === 'function') timer.unref();
-  return () => clearInterval(timer);
+  } });
 }
