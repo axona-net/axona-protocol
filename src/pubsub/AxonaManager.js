@@ -152,6 +152,7 @@ export class AxonaManager {
     pubHintLive = null,            // 4.154.0: DEFAULT OFF; env PUB_HINT_LIVE=1. A publish is pinned to its root hint only when the hint is a fresh beacon's root or a peer with an open, healthy channel, and never to a node on hold. A pinned publish this node is subscribed to and does not see come back puts the hint on hold (2 min, 10 on repeat) and drops the cached guess; the retry goes to the bare topic id.
     steppedHold = null,            // 4.154.0: DEFAULT OFF; env STEPPED_HOLD=1. A root evicted for no receipt is tombstoned 2 minutes, 10 on a repeat, where it was 10 always.
     mergeCapable = null,           // dual-root reconciliation (axona-docs 14a6bd8): DEFAULT-ON since 4.118.0; null = env MERGE_CAPABLE, else MERGE_CAPABLE_DEFAULT
+    oneShotRead = null,            // One-Shot Read v0.2 (axona-docs d4a99b7): a pull rides a SUB that reads once and never attaches. OFF unless set; a pre-candidate relay would seat it as a standing subscriber, so it runs only where every node is a candidate. null = env ONE_SHOT_READ
     topicLifetime = null,          // Topic Lifetime (axona-docs 11288d7): DEFAULT-ON since 4.118.0; null = env TOPIC_LIFETIME, else TOPIC_LIFETIME_DEFAULT
     ..._legacy   // accepted-and-ignored clean-break tunables (pickRelayPeer, rootSetSize, …)
   } = {}) {
@@ -456,6 +457,7 @@ export class AxonaManager {
     // with TOPIC_TERMINATED, tombstones included; a thin child steps down with
     // REHOME. See topicLifetime.js. Release and arming are David's words.
     this._topicLifetime   = !!(topicLifetime ?? envNum('TOPIC_LIFETIME', TOPIC_LIFETIME_DEFAULT));
+    this._oneShotRead     = !!(oneShotRead ?? envNum('ONE_SHOT_READ', 0));
     this._leftRecords     = new Map();  // topicIdBig -> { rootId, epoch, upstream, until (mono), why }  (4.2, LEFT only)
     this._childCooldown   = new Map();  // subHex -> wall ts  a node that stepped down is not re-promoted before this (4.7)
     this._genHighWater    = new Map();  // topicIdBig -> { epoch, until (mono) }  the epoch a generation this node ENDED carried (4.1; identity only)
@@ -2075,8 +2077,11 @@ export class AxonaManager {
       // requesterId), not corrId alone. _onPullResp requires the response's
       // requesterId to fold to this so a locally-routed response carrying a
       // FOREIGN requesterId cannot settle our read (Aster, council d17ece0b).
-      this._pending.set(corrId, { resolve, timer, requesterId: this.nodeId });
-      this._send(T.PULL, { topicId: idHex(topicId), via: hint ? [hint] : [], corrId, postHash: postHash || null, requesterId: idHex(this.nodeId) });
+      // ONE-SHOT READ (One-Shot Read v0.2): the pending entry also records the
+      // topic and what was asked for, so the reply is bound to the question.
+      this._pending.set(corrId, { resolve, timer, requesterId: this.nodeId, topicId, want: postHash || 'latest' });
+      if (this._oneShotRead) this._send(T.SUB, { topicId: idHex(topicId), via: hint ? [hint] : [], subscriberId: idHex(this.nodeId), once: true, corrId, want: postHash || 'latest' });
+      else this._send(T.PULL, { topicId: idHex(topicId), via: hint ? [hint] : [], corrId, postHash: postHash || null, requesterId: idHex(this.nodeId) });
     });
   }
   // Enumerate the topics THIS node currently roots, each with a locally-computed

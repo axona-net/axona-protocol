@@ -27,6 +27,7 @@ import { utf8Bytes, wireEntryBytes, packWireParts, WIRE_PACK_BODY } from '../tra
 const EAGER = Object.freeze({ eager: true });
 const HOLD_REENTRY_MS = 10_000;
 const HOLD_FWD_MAX    = 256;
+const ONCE_HOPS_MAX   = 16;       // One-Shot Read: a relay's miss climbs its upstream to the root at most this many hops
 const randomNonce = () => {
   const b = new Uint8Array(8); globalThis.crypto.getRandomValues(b);
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -269,6 +270,7 @@ export const wireHandlersMethods = {
   },
 
   async _onSub(payload, meta) {
+    if (payload?.once === true) return this._onSubOnce(payload, meta);   // One-Shot Read v0.2: never attaches
     const d = this._topicDecision(payload, meta);
     if (d === 'forward') return;
     // Return route (Closer-Born v0.6). Below the forward test (RR-2, Orion
@@ -1289,9 +1291,106 @@ export const wireHandlersMethods = {
     return drop();
   },
 
+  // ── ONE-SHOT READ (One-Shot Read v0.2, axona-docs d4a99b7) ────────────
+  // A SUB with `once: true` reads one message and attaches nowhere: no role is
+  // born, no subscriber is seated, nothing is counted as demand, no tombstone
+  // is replayed. Who may answer:
+  //   - an exact msgId: any role on the way that holds it, holds no tombstone
+  //     for it, and is not staged (a message id proves itself);
+  //   - 'latest': only after the hold and staging intercepts, and only a
+  //     serving root or a fan-out relay attached to the current tree.
+  // A miss or an empty cache on the way forwards. The terminus answers what it
+  // holds; with no role it answers 'not held' if it is eligible for the topic,
+  // and 'unavailable' if it is not.
+  async _onSubOnce(payload, meta) {
+    let topicBig; try { topicBig = idBig(payload.topicId); } catch { return 'consumed'; }
+    const want = payload.want;
+    const exact = typeof want === 'string' && /^[0-9a-f]{64}$/.test(want);
+    if (!exact && want !== 'latest') return 'consumed';
+    const held = (r) => exact && r && !r.staging && !r.tombstones.has(want) ? r.cache.find((c) => c.msgId === want) || null : null;
+    const role0 = this.axonRoles.get(topicBig);
+    const early = held(role0);
+    if (early) { this._answerOnce(payload, meta, early, 'ok'); return 'consumed'; }
+    const d = this._topicDecision(payload, meta);
+    if (d === 'forward') {
+      if (!exact && role0 && role0.cache.length && !role0.staging && !this._rootClaim.holdFor(topicBig)
+          && (role0.isRoot || this._attach?.get(topicBig))) {
+        this._answerOnce(payload, meta, this._newestEntry(role0), 'ok');
+        return 'consumed';
+      }
+      return;                                           // the routing layer carries it on
+    }
+    if (d === 'reroute') { this._reroute(T.SUB, payload); return 'consumed'; }
+    if (this._holdIntercept(topicBig, T.SUB, payload)) return 'consumed';
+    if (this._stagingIntercept(topicBig, T.SUB, payload)) return 'consumed';
+    const role = this.axonRoles.get(topicBig);
+    if (!role) {
+      const closer = this._liveCloserRoot(topicBig);
+      if (closer) { this._deferToRoot(topicBig, T.SUB, payload, closer); return 'consumed'; }
+      this._answerOnce(payload, meta, null, this._regionIneligible(topicBig) ? 'unavailable' : 'ok');
+      return 'consumed';
+    }
+    // A SUB stops at the FIRST node that holds a role, because a subscriber
+    // joins the tree there. A relay's cache holds only what passed through it,
+    // so a relay's miss is not the topic's miss, and a relay that is not
+    // attached to the current tree has no current 'latest'. Either goes on up
+    // the relay's upstream until a root answers. A hop cap answers
+    // 'unavailable' if the chain does not end.
+    const hit = exact ? held(role) : this._newestEntry(role);
+    const authoritative = role.isRoot || (!exact && !!this._attach?.get(topicBig));
+    if (!authoritative && !(exact && hit)) {
+      const hops = (payload.onceHops | 0) + 1;
+      const up = (this._upstream.get(topicBig) || [])[0];
+      if (hops > ONCE_HOPS_MAX || !up || lc(up) === lc(idHex(this.nodeId))) { this._answerOnce(payload, meta, null, 'unavailable'); return 'consumed'; }
+      this._route(idBig(up), T.SUB, { ...payload, onceHops: hops });
+      return 'consumed';
+    }
+    this._answerOnce(payload, meta, hit, 'ok');
+    return 'consumed';
+  },
+
+  _answerOnce(payload, meta, hit, status) {
+    this._noteReturn(meta, [meta?.originId, payload?.subscriberId]);
+    const resp = {
+      topicId: payload.topicId, from: idHex(this.nodeId), once: true, corrId: payload.corrId,
+      subscriberId: payload.subscriberId, status, held: !!hit,
+      msgs: hit ? [{ json: hit.json, publishTs: hit.publishTs, msgId: hit.msgId, seq: hit.seq }] : [],
+    };
+    let sub; try { sub = idBig(payload.subscriberId); } catch { return; }
+    if (sub === this.nodeId) this._onDeliver(resp, { targetId: this.nodeId });
+    else this._route(sub, T.DELIVER, resp);
+  },
+
+  // The requester's side. Handled before attachment, roles and app
+  // de-duplication, so a one-shot answer is never the empty re-pin ping and
+  // never touches a standing subscription. A reply that does not match the
+  // pending read's requester or topic leaves the pending entry alone; a
+  // matched reply of the wrong shape settles it as invalid-response.
+  _onDeliverOnce(payload) {
+    const p = this._pending.get(payload.corrId);
+    if (!p) return 'consumed';
+    let sub, tb; try { sub = idBig(payload.subscriberId); tb = idBig(payload.topicId); } catch { return 'consumed'; }
+    if (sub !== p.requesterId) return 'consumed';
+    if (p.topicId !== undefined && tb !== p.topicId) return 'consumed';
+    const done = (outcome) => { clearTimeout(p.timer); this._pending.delete(payload.corrId); p.resolve(outcome); return 'consumed'; };
+    const bad = (reason) => done({ kind: 'invalid-response', reason });
+    const msgs = payload.msgs;
+    if (!Array.isArray(msgs) || msgs.length > 1) return bad('one-shot reply: msgs is not an array of at most one');
+    if (payload.status === 'unavailable') return msgs.length === 0 ? done({ kind: 'unavailable' }) : bad('one-shot reply: unavailable with a body');
+    if (payload.status !== 'ok') return bad('one-shot reply: unknown status');
+    if (payload.held === true) {
+      if (msgs.length !== 1 || typeof msgs[0]?.json !== 'string') return bad('one-shot reply: held without exactly one body');
+      if (p.want && p.want !== 'latest' && msgs[0].msgId !== p.want) return bad('one-shot reply: the body is not the id asked for');
+      return this._onPullResp({ corrId: payload.corrId, requesterId: payload.subscriberId, json: msgs[0].json }, { targetId: this.nodeId });
+    }
+    if (payload.held !== false || msgs.length !== 0) return bad('one-shot reply: not held with a body');
+    return this._onPullResp({ corrId: payload.corrId, requesterId: payload.subscriberId, json: null }, { targetId: this.nodeId });
+  },
+
   // ── DELIVER (parent → subscriber; a relay re-fans down the tree) ──────
   async _onDeliver(payload, meta) {
     if (meta.targetId !== this.nodeId) return;        // forward (intermediate hop)
+    if (payload?.once === true) return this._onDeliverOnce(payload);   // One-Shot Read v0.2
     const topicBig = idBig(payload.topicId);
     // ARMED, a DELIVER that names a generation re-pins only if the attachment
     // decision below accepts it (Aster TL-B11: the decision precedes every
