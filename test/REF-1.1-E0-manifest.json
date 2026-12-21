@@ -5,7 +5,7 @@
     "onNotification",
     "onRoutedMessage"
   ],
-  "treeHash": "6f6366597c0f81e61b22f87f8c1ae6a419204236",
+  "treeHash": "d8340dddc5bdef1316627468832464a675615b6b",
   "filesScanned": 94,
   "summary": {
     "migration-target": 48,
@@ -186,7 +186,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 6076,
+      "line": 6077,
       "callee": "onDirectMessage",
       "receiver": "peer",
       "wire": "<type>",
@@ -195,7 +195,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 6128,
+      "line": 6129,
       "callee": "registerFrame",
       "receiver": "peer._b6door",
       "wire": "__tunneled_direct__",
@@ -205,7 +205,7 @@
     },
     {
       "file": "dht/AxonaPeer.js",
-      "line": 7879,
+      "line": 7880,
       "callee": "onDirectMessage",
       "receiver": "def",
       "wire": "—",

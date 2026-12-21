@@ -5657,6 +5657,7 @@ export class AxonaPeer extends DHT {
             cacheSize:        r.replayCacheSize ?? r.cacheSize ?? 0,
             lastReplicaAt:    r.lastReplicaAt ?? null,
             lastReplicaAgeMs: r.lastReplicaAgeMs ?? null,
+            backupOf:         typeof r.backupOf === 'string' ? r.backupOf : null,   // 4.176.0: the sender a backup reports; null otherwise. Operator-only surface.
           });
         }
         axonRolesComplete = true;
