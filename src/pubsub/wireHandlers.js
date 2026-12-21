@@ -1075,6 +1075,20 @@ export const wireHandlersMethods = {
       return 'unvouched';
     }
     if (tv?.kind === 'suppress') { if (tv.viaClaim) this._promoteClaim(role, m.msgId, tv); return 'held'; }   // killed → don't resurrect via replay-up (verified above)
+    // 4.175.0 r5 (Aster cfff56e4 #1): THE RESERVATION IS THE ROLE'S. While an
+    // inbound merge pull holds its reserve, a stamped import that is not that
+    // merge's own frame (a HANDOFF, a replay-up) is checked HERE, at the cache
+    // commit, against everything the reservation speaks for. One that does not
+    // fit is refused as a cut refusal is: the batch stops, a HANDOFF sends no
+    // ack, and the leaver retries elsewhere. A merge frame passes `inserted`
+    // and has already checked its own room in.
+    if (!inserted && role.merge?.reserve) {
+      const sp = this._mergeRoomSpoken(role);
+      if (sp && (role.cache.length + 1 + sp.entries > this._cacheMax || role.cacheBytes + m.json.length + 80 + sp.bytes > this._cacheBytes)) {
+        this._log('warn', 'refused-merge-room', { topic: idHex(role.topicId).slice(0, 12), msgId: String(m.msgId).slice(0, 12), cache: role.cache.length, spoken: sp.entries, cacheMax: this._cacheMax });
+        return 'refused';
+      }
+    }
     const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq }, cut);
     if (!pushed) return 'refused';
     // 4.175.0 r4 (Aster 225abe6d): the caller's record of what THIS call put in

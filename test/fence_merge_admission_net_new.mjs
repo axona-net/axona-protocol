@@ -58,6 +58,19 @@
 //   [R] (r4, Orion a3123073) the abort's removal clears the replica chain and
 //       tells the tombstone-authority mirror; [R2][R3] a malformed slice aborts.
 //
+//   [X][X2][X3] (r5, Aster cfff56e4) a HANDOFF or a replay-up arriving during
+//       a near-cap merge is refused at the cache commit when it does not fit
+//       beside what the reservation speaks for; the ordinary write is kept and
+//       the merge completes. With room to spare the HANDOFF is taken.
+//   [Y] (r5) a terminal manifest that fails leaves a staged bare marker
+//       unapplied. [Z] one id as a body and a deletion is refused.
+//   [Z2][Z3] (r5, Orion 0b6f60b5) a deletion id twice is refused; a terminal
+//       manifest that is not the header's is acked short.
+// r5 mutants (each red): imports ignore the reservation → X, X2; the room owed
+// to the round, or the unused reserve, is not counted → X; staged markers
+// applied whatever the verdict → Y; body-and-deletion accepted → Z; a deletion
+// id twice → Z2; header hash not bound → Z3.
+//
 // r4 mutants (each red): frame check without the reserve → Q, K3; without
 // pending → K4; added recorded before verification → P2; every marker applied
 // at once → D2; staged markers never applied → D3; no cleanup after an abort
@@ -382,6 +395,104 @@ function delFrameScene(S, X, { strip = false, abort = true } = {}) {
     check(`${name.slice(7)} a slice of shape ${JSON.stringify(bad)} aborts the round as malformed-slice and throws nothing; W keeps its four, L stays root`,
       threw === null && v2?.why === 'malformed-slice' && T2.S.wRole.cache.length === 4 && T2.S.lRole.isRoot === true, JSON.stringify({ threw, v2, w: T2.S.wRole.cache.length }));
   }
+}
+// ── r5 (Aster cfff56e4) ──────────────────────────────────────────────────
+{ // X a normal incoming HANDOFF during a near-cap merge, with an ordinary write still retained
+  for (const [name, kind] of [['netnew-X', 'HANDOFF'], ['netnew-X2', 'REPLAY_UP']]) {
+    const { S, shared, big1, big2 } = await twoFrameScene(name);                // admitted at exactly the cap: 4 + 2 + 64 = 70
+    S.fab.clock += 10;
+    const wEnv = await buildEnvelope({ topic: S.Lt.desc, message: { k: 901 }, seq: 901, identity: author, ts: S.fab.clock });
+    const hEnv = await buildEnvelope({ topic: S.Lt.desc, message: { k: 902 }, seq: 902, identity: author, ts: S.fab.clock });
+    const from = idHex(S.Lt.publisher);
+    let wrote = null, spokenAtImport = null;
+    crossAwait(S, async () => {
+      wrote = await pubAtW(S, JSON.stringify(wEnv));
+      spokenAtImport = S.W.am._mergeRoomSpoken(S.wRole);
+      const payload = { topicId: idHex(S.Lt.topicId), from, msgs: [{ msgId: hEnv.msgId, json: JSON.stringify(hEnv), publishTs: S.fab.clock, seq: 902 }], dels: [] };
+      if (kind === 'HANDOFF') await S.W.am._onHandoff(payload, { targetId: S.W.id, isTerminal: true, hopCount: 1, fromId: from });
+      else await S.W.am._syncIngest(payload, { targetId: S.W.id }, 'REPLAY_UP');
+    });
+    await S.trigger();
+    const refusedRoom = S.logs(S.W, 'refused-merge-room')[0]?.ctx;
+    const hacks = S.frames('pubsub:handoffack');
+    check(`${name.slice(7)} precondition (${kind}): the import arrived inside frame 1's await, after an accepted ordinary write, with the round still owed one body`,
+      wrote !== null && !!spokenAtImport && spokenAtImport.entries === (MERGE_WRITE_RESERVE_ENTRIES - 1) + 1 + 1, JSON.stringify({ wrote, spokenAtImport }));
+    check(`${name.slice(7)} the ${kind} body is refused at the cache commit: not cached, ${kind === 'HANDOFF' ? 'NO HANDOFFACK (the leaver retries elsewhere)' : 'nothing applied'}`,
+      !!refusedRoom && !S.wRole.cacheIds.has(hEnv.msgId) && (kind !== 'HANDOFF' || hacks.length === 0), JSON.stringify({ refusedRoom, held: S.wRole.cacheIds.has(hEnv.msgId), hacks: hacks.length }));
+    check(`${name.slice(7)} the merge COMPLETES and the ordinary write is still held: W has its four, both of L's bodies and the write, inside its cap; L demotes`,
+      S.lRole.isRoot === false && shared.every((id) => S.wRole.cacheIds.has(id)) && S.wRole.cacheIds.has(big1) && S.wRole.cacheIds.has(big2) && S.wRole.cacheIds.has(wEnv.msgId) && S.wRole.cache.length === 7 && S.wRole.cache.length <= CAP,
+      JSON.stringify({ lRoot: S.lRole.isRoot, w: S.wRole.cache.length, hasWrite: S.wRole.cacheIds.has(wEnv.msgId) }));
+  }
+  // control: with room to spare the same HANDOFF is taken and acknowledged
+  const { S } = await twoFrameScene('netnew-X3', { wOpts: { replayCacheSize: CAP + 4 } });
+  S.fab.clock += 10;
+  const hEnv = await buildEnvelope({ topic: S.Lt.desc, message: { k: 903 }, seq: 903, identity: author, ts: S.fab.clock });
+  const from = idHex(S.Lt.publisher);
+  crossAwait(S, async () => { await S.W.am._onHandoff({ topicId: idHex(S.Lt.topicId), from, msgs: [{ msgId: hEnv.msgId, json: JSON.stringify(hEnv), publishTs: S.fab.clock, seq: 903 }], dels: [] }, { targetId: S.W.id, isTerminal: true, hopCount: 1, fromId: from }); });
+  await S.trigger();
+  check('X3 control: with four entries of room beyond the reservation the same HANDOFF is cached, and the merge still completes',
+    S.wRole.cacheIds.has(hEnv.msgId) && S.logs(S.W, 'refused-merge-room').length === 0 && S.lRole.isRoot === false, JSON.stringify({ held: S.wRole.cacheIds.has(hEnv.msgId), lRoot: S.lRole.isRoot }));
+}
+{ // Y a terminal manifest that fails leaves a staged bare marker unapplied
+  let X = null;
+  const { S, shared } = await twoFrameScene('netnew-Y', { before: async (S, sh) => { X = sh[1]; await S.kill(S.Ln, X, 5000); } });
+  let stripped = 0, terminal = 0;
+  const orig = S.W.am._mergeIngestFrame.bind(S.W.am);
+  S.W.am._mergeIngestFrame = (payload, meta) => {
+    if (payload?.slice && !payload.header) {
+      if ((payload.dels || []).some((d) => d.kill)) { stripped++; payload = { ...payload, dels: payload.dels.map(({ kill, claims, ...rest }) => rest) }; }
+      if (!payload.more && payload.manifest) { terminal++; payload = { ...payload, manifest: { ...payload.manifest, hash: 'f'.repeat(64) } }; }   // the terminal manifest does not verify
+    }
+    return orig(payload, meta);
+  };
+  await S.trigger();
+  const acked = S.logs(S.W, 'merge-acked')[0]?.ctx, dropped = S.logs(S.W, 'merge-staged-dels-dropped')[0]?.ctx;
+  check('Y precondition: every frame passed its own checks, the bare marker was staged, and the terminal manifest hash did not verify, so W acked SHORT',
+    stripped === 1 && terminal === 1 && !!acked && acked.full === false && S.logs(S.W, 'merge-admission-violated').length === 0, JSON.stringify({ stripped, terminal, acked }));
+  check('Y the staged bare marker was NOT applied: W still holds the body, there is no tombstone, and L stays root (r4 applied it before checking the manifest)',
+    !!dropped && dropped.n === 1 && S.wRole.cacheIds.has(X) && !S.wRole.tombstones.has(X) && shared.every((id) => S.wRole.cacheIds.has(id)) && S.lRole.isRoot === true,
+    JSON.stringify({ dropped, held: S.wRole.cacheIds.has(X), tomb: S.wRole.tombstones.has(X), lRoot: S.lRole.isRoot }));
+}
+{ // Z one id as both a body and a deletion in the manifest
+  let X = null;
+  const { S, shared, big1 } = await twoFrameScene('netnew-Z', { before: async (S, sh) => { X = sh[1]; await S.kill(S.Ln, X, 5000); } });
+  let hit = false;
+  const orig = S.W.am._mergeIngestFrame.bind(S.W.am);
+  S.W.am._mergeIngestFrame = (payload, meta) => {
+    if (payload?.slice && !payload.header && (payload.dels || []).length && !hit) {
+      hit = true;                                                       // the deletion now names a body an EARLIER frame carried
+      payload = { ...payload, dels: payload.dels.map(({ kill, claims, ...rest }) => ({ ...rest, msgId: big1 })), slice: { ...payload.slice, dels: [big1] } };
+    }
+    return orig(payload, meta);
+  };
+  await S.trigger();
+  const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+  check('Z a manifest naming one id as a body AND a deletion is refused before the frame changes anything: no tombstone for it, W back to its four, L stays root',
+    hit && v?.why === 'manifest-body-and-del' && !S.wRole.tombstones.has(big1) && !S.wRole.cacheIds.has(big1) && S.wRole.cache.length === 4 && shared.every((id) => S.wRole.cacheIds.has(id)) && S.lRole.isRoot === true,
+    JSON.stringify({ hit, v, w: S.wRole.cache.length, lRoot: S.lRole.isRoot }));
+}
+{ // Z2, Z3 (Orion 0b6f60b5) a deletion id twice; a terminal manifest that is not the header's
+  let X = null;
+  const A = await twoFrameScene('netnew-Z2', { before: async (S, sh) => { X = sh[1]; await S.kill(S.Ln, X, 5000); } });
+  let hit = false;
+  const origA = A.S.W.am._mergeIngestFrame.bind(A.S.W.am);
+  A.S.W.am._mergeIngestFrame = (payload, meta) => {
+    if (payload?.header) payload = { ...payload, header: { ...payload.header, dels: (payload.header.dels | 0) + 1 } };   // room for the second copy, so the count check is not what refuses it
+    else if (payload?.slice && (payload.dels || []).length && !hit) { hit = true; payload = { ...payload, dels: [...payload.dels, payload.dels[0]], slice: { ...payload.slice, dels: [...payload.slice.dels, payload.slice.dels[0]] } }; }
+    return origA(payload, meta);
+  };
+  await A.S.trigger();
+  const vA = A.S.logs(A.S.W, 'merge-admission-violated')[0]?.ctx;
+  check('Z2 a manifest naming one deletion id twice is refused before the frame changes anything; W holds the body, L stays root',
+    hit && vA?.why === 'manifest-duplicate' && A.S.wRole.cacheIds.has(X) && !A.S.wRole.tombstones.has(X) && A.S.lRole.isRoot === true, JSON.stringify({ hit, vA }));
+  const B = await twoFrameScene('netnew-Z3');
+  const hdr = B.S.logs; let headerHash = null, sawHeader = false;
+  const origB = B.S.W.am._mergeIngestFrame.bind(B.S.W.am);
+  B.S.W.am._mergeIngestFrame = (payload, meta) => { if (payload?.header) { sawHeader = true; headerHash = payload.header.hash; payload = { ...payload, header: { ...payload.header, hash: 'a'.repeat(64) } }; } return origB(payload, meta); };
+  await B.S.trigger(); void hdr;
+  const ackB = B.S.logs(B.S.W, 'merge-acked')[0]?.ctx;
+  check('Z3 a terminal manifest that hashes differently from the one the header promised is acked SHORT, and L stays root',
+    sawHeader && typeof headerHash === 'string' && !!ackB && ackB.full === false && B.S.lRole.isRoot === true, JSON.stringify({ sawHeader, hasHash: typeof headerHash, ackB, lRoot: B.S.lRole.isRoot }));
 }
 { // M the case that motivated the fix, at scale, on the default cap
   const S = await splitScene('netnew-M');
