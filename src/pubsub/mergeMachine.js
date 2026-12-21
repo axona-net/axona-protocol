@@ -81,7 +81,7 @@ import {
   T, REPLAY_CHUNK_BYTES, MERGE_FRAME_BYTES, FUTURE_TOLERANCE_MS,
   MERGE_TIMEOUT_MS, MERGE_GATE_FWD_MAX, MERGE_GATE_REENTRY_MS,
   MERGE_TIMING_VERSION, EXPORT_BYTES_MAX, MERGE_A_MIN_MS, MERGE_A_MAX_MS, MERGE_E_MAX_MS,
-  MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES,
+  MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, ADMIT_INDEX_PREFIX, ADMIT_INDEX_MAX,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { makeMergeState, RootClaim, makeRole } from './rootClaim.js';
@@ -397,6 +397,26 @@ export const mergeMachineMethods = {
   _mergeTimingAccepted(t) {
     return !!t && t.version === MERGE_TIMING_VERSION && Number.isInteger(t.A) && t.A >= MERGE_A_MIN_MS && t.A <= MERGE_A_MAX_MS && Number.isInteger(t.E) && t.E >= 0 && t.E <= MERGE_E_MAX_MS;
   },
+  // 4.175.0: how many of the header's bodies W already holds, and W's own bytes
+  // for them. Zero unless the index is an array of exactly `bodies` strings of
+  // ADMIT_INDEX_PREFIX hex characters; a prefix W holds is counted once.
+  _mergeSharedAtAdmission(role, h) {
+    const idx = h?.idx;
+    const n = h?.bodies | 0;
+    if (!Array.isArray(idx) || idx.length !== n || n === 0 || n > ADMIT_INDEX_MAX) return { shared: 0, sharedBytes: 0 };
+    const held = new Map();
+    for (const c of role.cache) held.set(String(c.msgId).slice(0, ADMIT_INDEX_PREFIX), c.bytes | 0);
+    let shared = 0, sharedBytes = 0;
+    const seen = new Set();
+    for (const p of idx) {
+      if (typeof p !== 'string' || p.length !== ADMIT_INDEX_PREFIX || !/^[0-9a-f]+$/.test(p)) return { shared: 0, sharedBytes: 0 };
+      if (seen.has(p)) continue;
+      seen.add(p);
+      if (held.has(p)) { shared++; sharedBytes += held.get(p); }
+    }
+    return { shared, sharedBytes };
+  },
+
   async _mergeManifestHash(bodies, dels) {
     return sha256Hex(`${bodies.join(',')}|${dels.join(',')}`);
   },
@@ -670,7 +690,12 @@ export const mergeMachineMethods = {
       m.lastCursorSent = 'h';
       this._mergeManifestHash(manifest.bodies, manifest.dels).then((hash) => {
         m.hash = hash;
-        this._emitReplayUp(idBig(requester), { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, header: { bodies: manifest.bodies.length, dels: manifest.dels.length, bytes, hash }, cursor: null, more: true, msgs: [], dels: [] });
+        // 4.175.0 (Region Map v0.12 open question 14; Aster 7a66b2fa, Orion d04f6051):
+        // the header names WHICH bodies the export holds, as 12-hex prefixes, so W can
+        // count only the ones it does not hold. Omitted past ADMIT_INDEX_MAX ids, where
+        // W keeps the whole-export count it always used.
+        const idx = manifest.bodies.length <= ADMIT_INDEX_MAX ? manifest.bodies.map((id) => String(id).slice(0, ADMIT_INDEX_PREFIX)) : undefined;
+        this._emitReplayUp(idBig(requester), { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, header: { bodies: manifest.bodies.length, dels: manifest.dels.length, bytes, hash, ...(idx ? { idx } : {}) }, cursor: null, more: true, msgs: [], dels: [] });
         this._log('info', 'merge-bound', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), winner: requester.slice(0, 10), winnerEpoch, bodies: manifest.bodies.length, dels: manifest.dels.length, bytes });
       });
       return;
@@ -756,10 +781,23 @@ export const mergeMachineMethods = {
       // MERGE_WRITE_RESERVE must fit under the caps. Fail closed.
       const h = payload.header;
       const baselineN = role.cache.length, baselineB = role.cacheBytes;
-      const needN = baselineN + (h.bodies | 0) + MERGE_WRITE_RESERVE_ENTRIES;
-      const needB = baselineB + (h.bytes | 0) + MERGE_WRITE_RESERVE_BYTES;
+      // 4.175.0 NET-NEW ADMISSION (open question 14). 4.174.0 added the whole
+      // export to the whole baseline, so a body both sides hold counted twice:
+      // with CACHE_MAX 1024 and the 64 reserve, two roots sharing more than about
+      // 480 cached messages were refused on every retry, and kept two roots for
+      // good. A header that carries a well-formed index of exactly `bodies`
+      // prefixes is counted net of what W holds; W subtracts the shared count
+      // from the bodies and ITS OWN stored bytes for them from the export bytes.
+      // Anything else (no index, a short or malformed one) keeps the old count.
+      // The reserve and both caps are unchanged. The count is the loser's claim,
+      // as `bodies` always was; the caps still bind at ingest.
+      const { shared, sharedBytes } = this._mergeSharedAtAdmission(role, h);
+      const netBodies = Math.max(0, (h.bodies | 0) - shared);
+      const netBytes = Math.max(0, (h.bytes | 0) - sharedBytes);
+      const needN = baselineN + netBodies + MERGE_WRITE_RESERVE_ENTRIES;
+      const needB = baselineB + netBytes + MERGE_WRITE_RESERVE_BYTES;
       if (needN > this._cacheMax || needB > this._cacheBytes) {
-        this._log('warn', 'refused-capacity', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), baselineN, baselineB, bodies: h.bodies, bytes: h.bytes, cacheMax: this._cacheMax, cacheBytes: this._cacheBytes });
+        this._log('warn', 'refused-capacity', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), baselineN, baselineB, bodies: h.bodies, shared, netBodies, bytes: h.bytes, cacheMax: this._cacheMax, cacheBytes: this._cacheBytes });
         this._route(idBig(p.loser), T.REPLAYACK, { topicId: payload.topicId, corr, winner: idHex(this.nodeId), winnerEpoch: role.epoch | 0, loser: p.loser, loserEpoch: p.loserEpoch, disposition: 'refused-capacity', retained: 0, delsActive: 0 });
         role.sync.openPulls.delete(corr);
         this._stageEnd(role, corr, 'refused-capacity');
@@ -771,7 +809,7 @@ export const mergeMachineMethods = {
       for (const id of p.baseline) role.merge.pins.add(id);            // pin the baseline
       role.merge.reserve = { entries: MERGE_WRITE_RESERVE_ENTRIES, bytes: MERGE_WRITE_RESERVE_BYTES };
       p.cursor = 'h';
-      this._log('info', 'merge-admitted', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), bodies: h.bodies, dels: h.dels, bytes: h.bytes, baselineN });
+      this._log('info', 'merge-admitted', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), bodies: h.bodies, shared, netBodies, dels: h.dels, bytes: h.bytes, baselineN });
       this._mergePull(topicBig, role, corr, 'h');
       return;
     }

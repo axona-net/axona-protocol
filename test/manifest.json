@@ -1627,6 +1627,11 @@
       "note": "dual-root 4(d) d3, capacity_refused + growth_offer_to_cut + full_w_unique_baseline: admission sized at the cut, fail closed — two valid caches whose union exceeds W's cap are refused on the header (refused-capacity; L clears its gate, keeps custody; W's baseline intact); an export that grew from 3 at the offer to 5 at the cut is refused although the offer fit; a full W with unique bodies refuses a one-body export; a tombstone-only export is refused when the baseline alone fails; a fitting union is admitted. Mutant: admit on the offer's count -> A, B, C fail."
     },
     {
+      "file": "fence_merge_admission_net_new.mjs",
+      "class": "default",
+      "note": "4.175.0 (Region Map v0.12 open question 14; Aster 7a66b2fa, Orion d04f6051; David 2026-12-21): merge header admission counts only the bodies W does not hold. The header carries idx, the export body ids as 12-hex prefixes; W subtracts the shared count from bodies and its own stored bytes for them from bytes. A shared history that fits is admitted (A); an export with too many net-new bodies stays refused (B); no index, a short index or a malformed prefix keeps the whole-export count (C, D, E); the byte cap still binds (F); the 48-bit prefix bound holds on random caches (G). 9 checks. Mutants: ignore the index -> A, B, F; no length check -> D; no format check -> E."
+    },
+    {
       "file": "fence_merge_reserve_exhaustion.mjs",
       "class": "default",
       "note": "dual-root 4(d) d3: W's own writes during a round draw on MERGE_WRITE_RESERVE_ENTRIES and the next is refused with refused-merge-reserve; nothing pinned is evicted; after completion the refused write re-sent is stamped; the reserve and pins clear at completion. Mutant: admit past the reserve -> 1 fails."
