@@ -97,21 +97,35 @@ export const topicStoreMethods = {
     // every other UNPINNED entry goes. Pins (dual-root 4(d)) are exempt as they
     // are from the caps; this also trims history held from before the role knew
     // it was a metric topic.
-    if (role.latestOnly === true && role.cache.length > 1) {
-      for (let i = role.cache.length - 2; i >= 0; i--) {
-        const old = role.cache[i];
-        if (held(old.msgId)) continue;
-        role.cache.splice(i, 1);
-        role.cacheIds.delete(old.msgId);
-        role.cacheBytes -= old.bytes;
-        if (this._tombAuthority) this._taObserveEvict(role, old.msgId);
-      }
-    }
+    this._latestOnlyTrim(role);
     // NOTE: the body OBSERVE is NOT here — a cache write is not a local
     // verification, and _cachePush is also reached from the relay _onDeliver path
     // (unverified). Body observation is driven from the verified ingress
     // (_ingestPublish / _ingestStamped) with a cache-survival guard.
     return true;
+  },
+
+  // LATEST-ONLY TRIM (4.174.0, factored out of _cachePush). On a metric role,
+  // keep the NEWEST entry and every entry a merge round pins or holds in
+  // custody; drop the rest. Called after a cache push and when a round's pins
+  // are rebuilt, so a cache that grew while pins held it shrinks back at once
+  // (Orion 2febed42).
+  _latestOnlyTrim(role) {
+    if (role?.latestOnly !== true || role.cache.length <= 1) return;
+    const pins = role.merge?.pins;
+    const custody = role.merge?.custody;
+    let newest = 0;
+    for (let i = 1; i < role.cache.length; i++) if ((role.cache[i].publishTs ?? 0) > (role.cache[newest].publishTs ?? 0)) newest = i;
+    for (let i = role.cache.length - 1; i >= 0; i--) {
+      if (i === newest) continue;
+      const old = role.cache[i];
+      if ((pins && pins.has(old.msgId)) || (custody && custody.has(old.msgId))) continue;
+      role.cache.splice(i, 1);
+      if (i < newest) newest--;
+      role.cacheIds.delete(old.msgId);
+      role.cacheBytes -= old.bytes;
+      if (this._tombAuthority) this._taObserveEvict(role, old.msgId);
+    }
   },
 
   // Decide ONCE per role whether it holds a metric topic (axona:metric:<id>),

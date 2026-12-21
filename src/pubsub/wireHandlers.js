@@ -1089,14 +1089,17 @@ export const wireHandlersMethods = {
     // impossible by design (a PUB carries no return address — publisher
     // location privacy), so echoes are the only confirmation signal.
     this._confirmPending(role.topicId, m.msgId);
+    // 4.174.0 (Orion 2febed42 A, Aster eefe84db): a latest-only body older than
+    // the newest held was NOT cached. It stops here: no fan-out and no app
+    // delivery of a stale value over the newer one already sent, and lastTs and
+    // seq do not move (both are already at or above it, since a newer body is
+    // held). The pending confirm above stays: the body did reach a holder.
+    if (pushed === 'superseded') return 'superseded';
     if (m.publishTs > role.lastTs) role.lastTs = m.publishTs;            // continue stamping above recovered history
     if (Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;   // recover dense counter → a new root continues it
     this._fanout(role, { json: m.json, publishTs: m.publishTs, msgId: m.msgId, seq: m.seq }, null);
     this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq);
-    // 4.174.0: a latest-only body older than the newest held is accounted for
-    // (a newer value covers it) but is NOT in cacheIds. Report it apart so the
-    // merge ack can count it; every other caller treats it as 'held'.
-    return pushed === 'superseded' ? 'superseded' : 'held';
+    return 'held';
   },
 
   // ── graceful-leave cache handoff ─────────────────────────────────────
@@ -1245,8 +1248,19 @@ export const wireHandlersMethods = {
     const rd = payload.rd;
     const drop = () => { role.replicaChain = null; return false; };
     if (how !== 'inline' || !fromHex || !Number.isFinite(rd.hw)) return drop();
+    // 4.174.0 (Orion 2febed42 C, Aster eefe84db): on a latest-only role a body
+    // this push carried counts as retained when ingest VERIFIED it in this very
+    // push and found it superseded, AND a body at least as new is still held
+    // now. The raw frame's timestamp is never enough: an item that failed its
+    // envelope, topic or generation check is not in the set and is not covered.
+    const sup = this._replicaSuperseded?.get(payload) ?? null;
+    const newestHeld = (sup && role.latestOnly === true)
+      ? role.cache.reduce((t, e) => Math.max(t, e.publishTs ?? -Infinity), -Infinity) : -Infinity;
     for (const m of (Array.isArray(payload.msgs) ? payload.msgs : [])) {
-      if (!m || !(role.cacheIds.has(m.msgId) || role.tombstones.has(m.msgId))) return drop();
+      if (!m) return drop();
+      if (role.cacheIds.has(m.msgId) || role.tombstones.has(m.msgId)) continue;
+      if (sup && sup.has(m.msgId) && newestHeld >= sup.get(m.msgId)) continue;
+      return drop();
     }
     // DELETIONS TOO (Aster 650e31bf). Every push carries the sender's active
     // deletion records, and the eager kill path confirms a kill on this answer.
@@ -1446,7 +1460,11 @@ export const wireHandlersMethods = {
             if (d && await deriveTopicIdBig({ region: d.region, owner: d.owner, name: d.name, write: d.write }) === topicBig) this._noteMetricRole(role, d);
           } catch { /* undecided: cached as an ordinary topic until a bound body arrives */ }
         }
-        this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq });
+        const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq });
+        // 4.174.0 (Orion 2febed42 B, Aster eefe84db): a latest-only body older
+        // than the newest held was not cached. Keep the edge receipt; send it on
+        // to no child and to no app, and leave seq where it is.
+        if (pushed === 'superseded') { this._edgeRecv(m.msgId, lc(payload.from)); continue; }
         if (tv) {                                        // a tombstone stood: it falls only with a cached body (Orion D3)
           if (!role.cacheIds.has(m.msgId)) continue;     // not cached: no fan-out, no app delivery, the tombstone stands
           this._tombstoneCommit(role, m.msgId, tv);
