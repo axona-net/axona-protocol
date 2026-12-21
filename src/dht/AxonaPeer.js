@@ -3235,8 +3235,15 @@ export class AxonaPeer extends DHT {
    * @param {{drain?: boolean, notify?: boolean, timeoutMs?: number}} [opts]
    * @returns {Promise<void>}
    */
-  async leave({ drain = true, notify = true, timeoutMs = 5000 } = {}) {
-    if (!this._started) return;
+  async leave({ drain = true, notify = true, timeoutMs = 5000, hardDeadlineMs } = {}) {
+    if (!this._started) return { handoff: 'not-started', rolesAtStart: 0, notifySent: false };
+    // Environment-Gated Disconnect v0.2 (axona-docs fd0f9f0): an optional ONE
+    // end-to-end deadline. Every step below draws on what is left of it, and
+    // overrides the handoff's own 2 s floor. Absent, leave() runs as before.
+    const startedAt = Date.now();
+    const hardEnd = Number.isFinite(hardDeadlineMs) && hardDeadlineMs >= 0 ? startedAt + hardDeadlineMs : null;
+    const left = () => (hardEnd === null ? Infinity : Math.max(0, hardEnd - Date.now()));
+    const report = { handoff: 'none', rolesAtStart: this._axonaManager?.axonRoles?.size ?? 0, notifySent: false, hardDeadlineMs: hardEnd === null ? null : hardDeadlineMs };
     const selfId = this._nodeIdHex();
     // NOTE: deliberately REF'd (no unref). These sleeps are actively-awaited
     // steps of leave() itself — if they were unref'd and leave() is the
@@ -3262,8 +3269,8 @@ export class AxonaPeer extends DHT {
     // and an unconfirmed one gets the full window it asked for. Field report
     // (alert-bot, 2026-07-10): publish→leave with unconfirmed pendings
     // previously required long app-side sleeps to behave.
-    if (drain && timeoutMs > 0 && am) {
-      const deadline = Date.now() + timeoutMs;
+    if (drain && timeoutMs > 0 && am && left() > 0) {
+      const deadline = Date.now() + Math.min(timeoutMs, left());
       // Drain on EVIDENCE: while confirmations are still arriving (the pending
       // set is SHRINKING) keep waiting, up to the full window. But a non-root,
       // non-subscribed publisher never locally observes its own msgIds, so its
@@ -3329,11 +3336,13 @@ export class AxonaPeer extends DHT {
       // off singleton roots FIRST, so even a cut-off departure saves the
       // most vulnerable topics.
       const roleCount = this._axonaManager?.axonRoles?.size ?? 0;
-      const handoffMs = Math.max(timeoutMs, Math.min(60_000, 2_000 + 100 * roleCount));
-      await Promise.race([
-        this._axonaManager?.pubsubLeaveHandoff?.(),
-        sleep(handoffMs),
-      ]);
+      const handoffMs = Math.min(Math.max(timeoutMs, Math.min(60_000, 2_000 + 100 * roleCount)), left());
+      if (roleCount > 0 && handoffMs > 0) {
+        report.handoff = await Promise.race([
+          Promise.resolve(this._axonaManager?.pubsubLeaveHandoff?.()).then(() => 'completed', () => 'completed'),
+          sleep(handoffMs).then(() => 'partial-timeout'),
+        ]);
+      } else if (roleCount > 0) report.handoff = 'partial-timeout';
     } catch { /* best-effort */ }
 
     // (2b) notify peers — AFTER the handoff (see (2) above): receivers
@@ -3346,7 +3355,8 @@ export class AxonaPeer extends DHT {
     // constructor opt), so without this fallback leave() would silently
     // skip the announcement and receivers would only notice reactively.
     const announceVia = this._transport ?? this._node?.transport;
-    if (notify && announceVia && typeof announceVia.notify === 'function') {
+    if (notify && announceVia && typeof announceVia.notify === 'function' && left() > 0) {
+      report.notifySent = true;
       // peers() returns hex (display); convert to BigInt for the
       // transport contract.  The wire `from` field stays hex.  Use the
       // transport's notify directly (not peer.notify) so we don't tunnel
@@ -3357,7 +3367,7 @@ export class AxonaPeer extends DHT {
           Promise.resolve()
             .then(() => announceVia.notify(fromHex(peerHex), 'peer-leaving', { from: selfId }))
             .catch(() => { /* best-effort */ }))),
-        sleep(Math.min(timeoutMs, 2000)),
+        sleep(Math.min(timeoutMs, 2000, left())),
       ]);
     }
 
@@ -3413,6 +3423,36 @@ export class AxonaPeer extends DHT {
     }
 
     this._started = false;
+    report.elapsedMs = Date.now() - startedAt;
+    return report;
+  }
+
+  /**
+   * Environment-Gated Disconnect v0.2: close LOCALLY, at once. Sends nothing:
+   * no drain, no handoff, no peer-leaving notify. For a page freeze, an
+   * offline event, a wake from OS sleep, or an abort during connect, when the
+   * sockets are already dead or about to be. Every pending pull settles as
+   * { kind: 'aborted' } so no caller waits on a closed generation, the
+   * pub/sub machinery and its retry state stop, the peer stops, and the
+   * transport stops. Never throws.
+   * @returns {Promise<{handoff:'skipped-urgent', rolesAtStart:number, pullsAborted:number, elapsedMs:number}>}
+   */
+  async closeUrgent() {
+    const startedAt = Date.now();
+    const am = this._axonaManager;
+    const rolesAtStart = am?.axonRoles?.size ?? 0;
+    let pullsAborted = 0;
+    if (am?._pending) {
+      for (const p of am._pending.values()) {
+        try { clearTimeout(p.timer); } catch { /* */ }
+        try { p.resolve({ kind: 'aborted' }); pullsAborted++; } catch { /* */ }
+      }
+      am._pending.clear();
+    }
+    try { await this.stop(); } catch { /* ending */ }
+    const t = this._transport ?? this._node?.transport;
+    try { await t?.stop?.(); } catch { /* ending */ }
+    return { handoff: 'skipped-urgent', rolesAtStart, pullsAborted, elapsedMs: Date.now() - startedAt };
   }
 
   /**

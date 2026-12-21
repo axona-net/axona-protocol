@@ -1,0 +1,163 @@
+// =====================================================================
+// EnvironmentMonitor — Environment-Gated Disconnect v0.2 (axona-docs
+// fd0f9f0; Orion c2748669, 58f9e6f4, 8c5c486f; Aster aceddf45, 75bc4b84,
+// 233d2c56). CLIENT ONLY: browser/PWA apps and interactive Node seats. It is
+// never attached to a relay process.
+//
+// One state machine for every runtime. Signals are INJECTED (signal(kind) and
+// tick()), so the whole monitor runs in Node tests; the adapters at the bottom
+// only translate DOM or OS events into those calls.
+//
+// Each signal is classified:
+//   urgent      the runtime can no longer serve, and its sockets may already
+//               be dead: close locally, now (closeUrgent).
+//   orderly     the runtime is about to stop serving and can still talk:
+//               leave with one hard deadline.
+//   diagnostic  logged and reported, never acted on (thresholds unmeasured).
+//   restore     a blocking condition has cleared.
+// Serving is possible only when no blocking condition stands and, after a
+// suspend, `stabilizeTicks` consecutive ticks have each arrived within
+// `stableTickMaxMs` of the last.
+// =====================================================================
+
+export const MONITOR_DEFAULTS = Object.freeze({
+  sleepDriftMs: 2500,        // wall clock ahead of the monotonic clock by more than this across one tick: a suspend
+  stabilizeTicks: 2,         // good ticks needed after a suspend before serving again
+  stableTickMaxMs: 350,      // a good tick arrives within this of the previous one (ticks every 250 ms while stabilizing)
+  lagDiagMs: 350,            // a tick this late, with both clocks agreeing: a scheduling stall, diagnostic only
+});
+
+/** kind → { action, blocks?, clears?, hardDeadlineMs? } */
+export const SIGNALS = Object.freeze({
+  'visibility-hidden':   { action: 'orderly', blocks: 'hidden', hardDeadlineMs: 1500 },
+  'pagehide':            { action: 'orderly', blocks: 'hidden', hardDeadlineMs: 1000 },
+  'page-freeze':         { action: 'urgent',  blocks: 'frozen' },
+  'network-offline':     { action: 'urgent',  blocks: 'offline' },
+  'interfaces-none':     { action: 'urgent',  blocks: 'offline' },
+  'os-suspend-sleep':    { action: 'urgent',  blocks: 'suspended' },
+  'origin-lock-yield':   { action: 'orderly', blocks: 'follower', hardDeadlineMs: 1500 },
+  'origin-lock-lost':    { action: 'urgent',  blocks: 'follower' },
+  'visibility-visible':  { action: 'restore', clears: 'hidden' },
+  'pageshow':            { action: 'restore', clears: 'hidden' },
+  'page-resume':         { action: 'restore', clears: 'frozen' },
+  'network-online':      { action: 'restore', clears: 'offline' },
+  'interfaces-live':     { action: 'restore', clears: 'offline' },
+  'origin-lock-held':    { action: 'restore', clears: 'follower' },
+  'event-loop-lag':      { action: 'diagnostic' },
+  'clock-step':          { action: 'diagnostic' },
+  'connection-hint':     { action: 'diagnostic' },
+});
+
+export class EnvironmentMonitor {
+  /**
+   * @param {object} o
+   * @param {(e:{reason:string, urgent:boolean, hardDeadlineMs?:number}) => void} [o.onLoss]
+   * @param {(e:{reason:string}) => void} [o.onReady]      serving became possible again
+   * @param {(e:{kind:string, detail?:object}) => void} [o.onDiagnostic]
+   * @param {() => number} [o.now]   wall clock (ms)
+   * @param {() => number} [o.mono]  monotonic clock (ms)
+   */
+  constructor({ onLoss = () => {}, onReady = () => {}, onDiagnostic = () => {}, now = () => Date.now(), mono = () => performance.now(), ...opts } = {}) {
+    this.cfg = { ...MONITOR_DEFAULTS, ...opts };
+    this._onLoss = onLoss; this._onReady = onReady; this._onDiagnostic = onDiagnostic;
+    this._now = now; this._mono = mono;
+    this.blocking = new Set();
+    this._goodTicks = 0;
+    this._last = null;                    // { wall, mono } at the previous tick
+    this.diagnostics = [];
+  }
+
+  get serving() { return this.blocking.size === 0; }
+
+  /** Feed one named signal. Returns the action taken. */
+  signal(kind, detail = undefined) {
+    const def = SIGNALS[kind];
+    if (!def) return 'unknown';
+    if (def.action === 'diagnostic') { this._diag(kind, detail); return 'diagnostic'; }
+    if (def.action === 'restore') {
+      const was = this.serving;
+      this.blocking.delete(def.clears);
+      if (!was && this.serving) this._onReady({ reason: kind });
+      return 'restore';
+    }
+    const was = this.serving;
+    this.blocking.add(def.blocks);
+    if (def.blocks === 'suspended') this._goodTicks = 0;
+    if (was) this._onLoss({ reason: kind, urgent: def.action === 'urgent', ...(def.hardDeadlineMs ? { hardDeadlineMs: def.hardDeadlineMs } : {}) });
+    return def.action;
+  }
+
+  /**
+   * One clock sample. Call it on a timer (every second while serving, every
+   * 250 ms while stabilizing). Classifies what happened since the last tick:
+   *   wall jumped ahead of mono by > sleepDriftMs   → os-suspend-sleep (urgent)
+   *   wall jumped BACK                              → clock-step (diagnostic)
+   *   both clocks late by > lagDiagMs, agreeing     → event-loop-lag (diagnostic)
+   * After a suspend, `stabilizeTicks` consecutive ticks within
+   * `stableTickMaxMs` clear it.
+   */
+  tick() {
+    const wall = this._now(), mono = this._mono();
+    const last = this._last; this._last = { wall, mono };
+    if (!last) return 'first';
+    const dWall = wall - last.wall, dMono = mono - last.mono;
+    if (dWall - dMono > this.cfg.sleepDriftMs) { this.signal('os-suspend-sleep', { dWall, dMono }); return 'suspend'; }
+    if (dWall < 0) { this._diag('clock-step', { dWall, dMono }); return 'clock-step'; }
+    if (this.blocking.has('suspended')) {
+      if (dMono <= this.cfg.stableTickMaxMs) this._goodTicks++; else this._goodTicks = 0;
+      if (this._goodTicks >= this.cfg.stabilizeTicks) {
+        const was = this.serving;
+        this.blocking.delete('suspended'); this._goodTicks = 0;
+        if (!was && this.serving) this._onReady({ reason: 'stabilized' });
+        return 'stabilized';
+      }
+      return 'stabilizing';
+    }
+    if (dMono > this.cfg.lagDiagMs + 1000) { this._diag('event-loop-lag', { dWall, dMono }); return 'lag'; }
+    return 'ok';
+  }
+
+  _diag(kind, detail) {
+    const e = { kind, ...(detail ? { detail } : {}) };
+    this.diagnostics.push(e);
+    if (this.diagnostics.length > 64) this.diagnostics.shift();
+    try { this._onDiagnostic(e); } catch { /* a diagnostic sink never throws into the monitor */ }
+  }
+}
+
+// ── adapters ─────────────────────────────────────────────────────────────
+// Thin translators. Each returns a detach function. Not exercised in Node
+// tests beyond construction; the state machine above is.
+
+/** Browser: visibility, pagehide/pageshow, freeze/resume, online/offline. */
+export function attachBrowser(monitor, win = globalThis.window, doc = globalThis.document) {
+  if (!win || !doc) return () => {};
+  const listen = (t, el, ev, fn) => { el.addEventListener(ev, fn); t.push(() => el.removeEventListener(ev, fn)); };
+  const off = [];
+  listen(off, doc, 'visibilitychange', () => monitor.signal(doc.visibilityState === 'hidden' ? 'visibility-hidden' : 'visibility-visible'));
+  listen(off, win, 'pagehide', () => monitor.signal('pagehide'));
+  listen(off, win, 'pageshow', () => monitor.signal('pageshow'));
+  listen(off, doc, 'freeze', () => monitor.signal('page-freeze'));
+  listen(off, doc, 'resume', () => monitor.signal('page-resume'));
+  listen(off, win, 'offline', () => monitor.signal('network-offline'));
+  listen(off, win, 'online', () => monitor.signal('network-online'));
+  const timer = setInterval(() => monitor.tick(), monitor.blocking.has('suspended') ? 250 : 1000);
+  off.push(() => clearInterval(timer));
+  return () => { for (const f of off) try { f(); } catch { /* */ } };
+}
+
+/** Node: clock ticks and the presence of a non-loopback interface. */
+export function attachNode(monitor, { os, intervalMs = 1000 } = {}) {
+  const live = () => {
+    if (!os?.networkInterfaces) return true;
+    return Object.values(os.networkInterfaces()).flat().some((i) => i && !i.internal);
+  };
+  let wasLive = live();
+  const timer = setInterval(() => {
+    monitor.tick();
+    const now = live();
+    if (now !== wasLive) { monitor.signal(now ? 'interfaces-live' : 'interfaces-none'); wasLive = now; }
+  }, intervalMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  return () => clearInterval(timer);
+}

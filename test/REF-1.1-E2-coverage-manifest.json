@@ -154,8 +154,8 @@
       "rowType": "mesh:signal-routed"
     },
     {
-      "identity": "dht/AxonaPeer.js:5508|axona:direct|request|this._b6door",
-      "callSite": "dht/AxonaPeer.js:5508",
+      "identity": "dht/AxonaPeer.js:5548|axona:direct|request|this._b6door",
+      "callSite": "dht/AxonaPeer.js:5548",
       "primitive": "registerFrame",
       "receiver": "this._b6door",
       "wire": "axona:direct",
@@ -164,8 +164,8 @@
       "rowType": "direct:axona-direct-request"
     },
     {
-      "identity": "dht/AxonaPeer.js:5524|axona:direct|notification|this._b6door",
-      "callSite": "dht/AxonaPeer.js:5524",
+      "identity": "dht/AxonaPeer.js:5564|axona:direct|notification|this._b6door",
+      "callSite": "dht/AxonaPeer.js:5564",
       "primitive": "registerFrame",
       "receiver": "this._b6door",
       "wire": "axona:direct",
@@ -174,8 +174,8 @@
       "rowType": "direct:axona-direct-notify"
     },
     {
-      "identity": "dht/AxonaPeer.js:6128|__tunneled_direct__|routed|peer._b6door",
-      "callSite": "dht/AxonaPeer.js:6128",
+      "identity": "dht/AxonaPeer.js:6168|__tunneled_direct__|routed|peer._b6door",
+      "callSite": "dht/AxonaPeer.js:6168",
       "primitive": "registerFrame",
       "receiver": "peer._b6door",
       "wire": "__tunneled_direct__",
