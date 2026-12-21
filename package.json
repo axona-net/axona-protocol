@@ -7,6 +7,8 @@
   "exports": {
     ".": "./src/index.js",
     "./connect.js": "./src/connect.js",
+    "./session.js": "./src/session.js",
+    "./runtime/*.js": "./src/runtime/*.js",
     "./contracts": "./src/contracts/index.js",
     "./contracts/*.js": "./src/contracts/*.js",
     "./dht/*.js": "./src/dht/*.js",
