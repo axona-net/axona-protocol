@@ -416,7 +416,12 @@ export const syncEngineMethods = {
         // UNION_AT_ROOT — the cohort anti-entropy contract: co-hosting roots
         // converge to the union of cache+tombstones. We keep our claim.
         const cut = this._cutCapture(mine);
-        if (await this._applyDels(mine, topicBig, payload.dels, cut)) await this._ingestStampedBatch(mine, payload.msgs, cut);
+        if (await this._applyDels(mine, topicBig, payload.dels, cut)) {
+          const tally = await this._ingestStampedBatch(mine, payload.msgs, cut);
+          // 4.174.0 (Orion 34331633): the same verified-superseded record as the
+          // backup path below, so a co-hosting root's answer counts them too.
+          if (tally?.superseded?.length) (this._replicaSuperseded ??= new WeakMap()).set(payload, new Map(tally.superseded.map((x) => [x.msgId, x.publishTs])));
+        }
         return;
       }
       if (!this._rootReplicas) return;                  // backup duty disabled on this node

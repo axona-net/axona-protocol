@@ -33,12 +33,28 @@
 //       snapshot carries the higher seq. It goes nowhere, W's seq rises to it,
 //       and W's next publish stamps above it. [F] also checks a relay's seq
 //       follows a superseded body with a higher seq.
+//   r3 (Orion 34331633):
+//   [I]  a merge pins an older snapshot: replay to a child (since 0 and
+//        since:latest) and to the local app sends the newer only.
+//   [I2] the older is LAST in arrival order (cached before the role knew it
+//        was latest-only): pull, high-water, renew floor and since:latest all
+//        read the newer.
+//   [J]  a leaf reader with no role drops an older snapshot that arrives after
+//        a newer one; an ordinary topic at a leaf is unchanged.
+//   [K]  the pull times out while W computes the hash: the orphaned round does
+//        not ack and leaves no pin.
+//   [L]  a co-hosting ROOT answers retained for a verified superseded snapshot.
 //
 // Mutants (each red): drop covered(id) → A, E; do not pin the cover → E; let
 // _ingestStamped fan out a superseded body → A, E, G; let _onDeliver fan it out
 // → F; drop the verified-superseded set in _replicaRetained → G; move the seq
 // high-water below the early return in _ingestStamped → H; drop it in the
-// relay's superseded branch → F.
+// relay's superseded branch → F; replay every entry in _replayTo → I, in
+// _replayLocal → I; early pull reads the last entry → I2; _newestEntry returns
+// the last entry → I2; no leaf guard → J; no check after the hash → K; no
+// superseded record on the root replicate path → L. (The terminus pull line
+// runs only on an empty cache, where both reads give null: that mutant is
+// equivalent.)
 // Run: node test/fence_merge_latest_only_retained.mjs
 // =====================================================================
 import { splitScene } from './lib/mergeFixture.mjs';
@@ -172,6 +188,17 @@ const mDesc = { region: 'useast', owner: null, name: METRIC('fg'), write: 'open'
 const MT = await deriveTopicIdBig(mDesc);
 const body = async (k, ts) => { const env = await buildEnvelope({ topic: mDesc, message: { k }, seq: k, identity: author, ts }); return { json: JSON.stringify(env), publishTs: ts, msgId: env.msgId, seq: k }; };
 
+{ // K — the pull times out while W computes the hash: the orphaned round neither pins nor acks (Orion 34331633 2)
+  let orphaned = 0;
+  const { S, acked } = await scene(METRIC('k1'), 'l-older', (S) => {
+    for (const [c] of S.wRole.sync.openPulls || []) { S.wRole.sync.openPulls.delete(c); orphaned++; }
+    S.W.am._mergePinsRebuild?.(S.wRole);
+  });
+  const acks = S.frames(T.REPLAYACK).length;
+  check('K precondition: the round left openPulls during the hash', orphaned === 1, JSON.stringify({ orphaned }));
+  check('K no merge-acked and no REPLAYACK for the orphaned round; no pin left behind',
+    !acked && acks === 0 && (S.wRole.merge?.pins?.size ?? 0) === 0, JSON.stringify({ acked, acks, pins: S.wRole.merge?.pins?.size }));
+}
 { // F — relay DELIVER of a superseded snapshot (Orion 2febed42 B)
   const R_ID = MT ^ (1n << 12n);
   const R = new AxonaManager({ dht: sealTestDht(mkDht(R_ID)), now: () => nowRef.t });
@@ -214,6 +241,88 @@ const body = async (k, ts) => { const env = await buildEnvelope({ topic: mDesc, 
   const r3 = await push([forged], newer.publishTs);
   check('G a push carrying an older item that fails verification is NOT retained (no timestamp-only cover)',
     r3?.retained === false, JSON.stringify({ r3 }));
+}
+
+{ // I — a pinned older snapshot is held for the round and served to no reader (Orion 34331633 1A)
+  const R_ID = MT ^ (1n << 15n);
+  const R = new AxonaManager({ dht: sealTestDht(mkDht(R_ID)), now: () => nowRef.t, topicLifetime: false });
+  R.nodeId = R_ID; R.setLogSink(() => {});
+  const role = makeRole(MT, true, nowRef.t); role.latestOnly = true; R.axonRoles.set(MT, role);
+  const older = await body(5, nowRef.t - 6_000), newer = await body(6, nowRef.t - 2_000);
+  role.merge = { pins: new Set([older.msgId]) };          // an open round's baseline pins the older snapshot
+  R._cachePush(role, older); R._cachePush(role, newer);
+  check('I precondition: the latest-only cache holds both, the older pinned',
+    role.cacheIds.has(older.msgId) && role.cacheIds.has(newer.msgId) && role.cache.length === 2, JSON.stringify(role.cache.map((c) => c.seq)));
+  const sent = []; R._route = (t, type, pl) => { if (type === T.DELIVER) for (const m of pl.msgs || []) if (!m.del) sent.push(m.msgId); };
+  R._replayTo(role, idHex(MT ^ (1n << 16n)), 0, false, false);
+  const sentLatest = []; R._route = (t, type, pl) => { if (type === T.DELIVER) for (const m of pl.msgs || []) if (!m.del) sentLatest.push(m.msgId); };
+  R._replayTo(role, idHex(MT ^ (1n << 16n)), nowRef.t, false, true);
+  check('I a child replaying since 0, and since:latest, is sent the newer snapshot only',
+    sent.length === 1 && sent[0] === newer.msgId && sentLatest.length === 1 && sentLatest[0] === newer.msgId, JSON.stringify({ sent: sent.length, sentLatest: sentLatest.length }));
+  const app = []; R.mySubscriptions.set(MT, { since: 0 }); R._deliveryCallback = (t, j, id) => app.push(id);
+  R._replayLocal(role, 0, false);
+  check('I the local app replaying since 0 is given the newer snapshot only', app.length === 1 && app[0] === newer.msgId, JSON.stringify(app.length));
+  let answered = null; R._answerPull = (pl, hit) => { answered = hit; };
+  await R._onPull({ topicId: idHex(MT), reqId: 'r1' }, { targetId: R.nodeId, isTerminal: true, hopCount: 1, fromId: idHex(MT ^ (1n << 17n)) });
+  check('I a pull with no msgId answers the newer snapshot; the high-water and renew floor read it too',
+    answered?.msgId === newer.msgId && R._highWater(role) >= newer.publishTs && R._sinceFor(MT) >= newer.publishTs,
+    JSON.stringify({ answered: answered?.seq, hw: R._highWater(role) - newer.publishTs }));
+}
+
+{ // I2 — the cache's LAST entry is the older snapshot: it arrived before the role knew it was latest-only (Orion 34331633 1A)
+  const R_ID = MT ^ (1n << 21n);
+  const R = new AxonaManager({ dht: sealTestDht(mkDht(R_ID)), now: () => nowRef.t, topicLifetime: false });
+  R.nodeId = R_ID; R.setLogSink(() => {});
+  const role = makeRole(MT, true, nowRef.t); R.axonRoles.set(MT, role);   // latestOnly undecided
+  const newer = await body(14, nowRef.t - 2_000), older = await body(13, nowRef.t - 6_000);
+  R._cachePush(role, newer); R._cachePush(role, older);                  // both cached, older LAST
+  role.latestOnly = true; role.merge = { pins: new Set([older.msgId]) };  // decided now; a round pins the older
+  check('I2 precondition: arrival order puts the older snapshot last', role.cache.at(-1)?.msgId === older.msgId && role.cache.length === 2, JSON.stringify(role.cache.map((c) => c.seq)));
+  let answered = null; R._answerPull = (pl, hit) => { answered = hit; };
+  R._onPull({ topicId: idHex(MT), reqId: 'r2' }, { targetId: R.nodeId, isTerminal: true, hopCount: 1, fromId: idHex(MT ^ (1n << 22n)) });
+  role.lastTs = 0;
+  check('I2 a pull, the high-water and the renew floor all read the newer snapshot, not the last entry',
+    answered?.msgId === newer.msgId && R._highWater(role) === newer.publishTs && R._sinceFor(MT) === newer.publishTs,
+    JSON.stringify({ answered: answered?.seq, hw: R._highWater(role) - newer.publishTs, since: R._sinceFor(MT) - newer.publishTs }));
+  const sentLatest = []; R._route = (t, type, pl) => { if (type === T.DELIVER) for (const m of pl.msgs || []) if (!m.del) sentLatest.push(m.msgId); };
+  R._replayTo(role, idHex(MT ^ (1n << 16n)), nowRef.t, false, true);
+  check('I2 since:latest replays the newer snapshot', sentLatest.length === 1 && sentLatest[0] === newer.msgId, JSON.stringify(sentLatest.length));
+}
+
+{ // J — a leaf reader with no role (Orion 34331633 1B)
+  const F_ID = MT ^ (1n << 18n);
+  const F = new AxonaManager({ dht: sealTestDht(mkDht(F_ID)), now: () => nowRef.t, topicLifetime: false });
+  F.nodeId = F_ID; F.setLogSink(() => {});
+  const app = []; F.mySubscriptions.set(MT, { since: 0 }); F._deliveryCallback = (t, j, id) => app.push(id);
+  const newer = await body(8, nowRef.t - 1_500), older = await body(7, nowRef.t - 7_000), later = await body(9, nowRef.t - 500);
+  await F._onDeliver({ topicId: idHex(MT), msgs: [newer] }, { targetId: F.nodeId });
+  await F._onDeliver({ topicId: idHex(MT), msgs: [older] }, { targetId: F.nodeId });
+  await F._onDeliver({ topicId: idHex(MT), msgs: [later] }, { targetId: F.nodeId });
+  check('J precondition: the leaf holds no role for the topic', !F.axonRoles.get(MT), '');
+  check('J the leaf app sees newer, then later; the older snapshot that arrived between is dropped',
+    app.length === 2 && app[0] === newer.msgId && app[1] === later.msgId, JSON.stringify(app.length));
+  const OT = await deriveTopicIdBig({ region: 'useast', owner: null, name: 'ordinary-' + 'f'.repeat(8), write: 'open' });
+  const oDesc = { region: 'useast', owner: null, name: 'ordinary-' + 'f'.repeat(8), write: 'open' };
+  const ob = async (k, ts) => { const env = await buildEnvelope({ topic: oDesc, message: { k }, seq: k, identity: author, ts }); return { json: JSON.stringify(env), publishTs: ts, msgId: env.msgId, seq: k }; };
+  const oApp = []; F.mySubscriptions.set(OT, { since: 0 }); F._deliveryCallback = (t, j, id) => { if (t === OT) oApp.push(id); };
+  const o2 = await ob(2, nowRef.t - 1_000), o1 = await ob(1, nowRef.t - 4_000);
+  await F._onDeliver({ topicId: idHex(OT), msgs: [o2] }, { targetId: F.nodeId });
+  await F._onDeliver({ topicId: idHex(OT), msgs: [o1] }, { targetId: F.nodeId });
+  check('J an ordinary topic at a leaf still delivers an out-of-order older body (unchanged)', oApp.length === 2, JSON.stringify(oApp.length));
+}
+
+{ // L — a co-hosting ROOT answers a replicate push carrying a superseded snapshot (Orion 34331633 2)
+  const B_ID = MT ^ (1n << 19n), W_HEX = idHex(MT ^ (1n << 20n));
+  const B = new AxonaManager({ dht: sealTestDht(mkDht(B_ID)), now: () => nowRef.t, rootReplicas: 1, replicateDelta: true, topicLifetime: false });
+  B.nodeId = B_ID; B.setLogSink(() => {});
+  const role = B._becomeRoot(MT); role.latestOnly = true;
+  const newer = await body(12, nowRef.t - 1_000), older = await body(11, nowRef.t - 5_000);
+  B._cachePush(role, newer);
+  const meta = { targetId: B_ID, isTerminal: true, hopCount: 1, fromId: W_HEX };
+  const r = await B._onReplicate({ topicId: idHex(MT), from: W_HEX, msgs: [older], dels: [], rd: { hw: older.publishTs, since: null } }, meta);
+  check('L precondition: this node is root of the topic and holds the newer snapshot', role.isRoot === true && role.cacheIds.has(newer.msgId), '');
+  check('L the root answers retained for a verified superseded snapshot, and caches nothing older',
+    r?.retained === true && !role.cacheIds.has(older.msgId), JSON.stringify(r));
 }
 
 console.log(`\nfence_merge_latest_only_retained: ${passed} passed, ${failed} failed`);

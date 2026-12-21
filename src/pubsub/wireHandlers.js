@@ -1481,6 +1481,12 @@ export const wireHandlersMethods = {
         this._fanout(role, m, lc(payload.from));       // exclude the sender (m carries seq)
       }
       this._edgeRecv(m.msgId, lc(payload.from));   // edge-join receipt: from=upstream sender, to=self (Aster c755397a)
+      // 4.174.0 (Orion 34331633 1B): a leaf with no role. On a latest-only topic
+      // a snapshot no newer than the newest this app has seen goes no further.
+      if (!role && this.mySubscriptions.has(topicBig) && await this._leafLatestOnly(topicBig, m.json) === true) {
+        const prev = this._lastSeenTsByTopic.get(topicBig);
+        if (Number.isFinite(prev) && Number.isFinite(m.publishTs) && m.publishTs <= prev) continue;
+      }
       this._deliverToApp(topicBig, m.json, m.msgId, m.publishTs, m.seq);
     }
     return 'consumed';
@@ -1525,7 +1531,11 @@ export const wireHandlersMethods = {
         { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: batch, ...gx });
       batch = []; bytes = 0;
     };
-    for (const c of role.cache) {
+    // 4.174.0 (Orion 34331633): a latest-only topic replays its newest snapshot
+    // only. An older one a merge pins or custody keeps is held for the round; it
+    // is never sent to a reader over the newer.
+    const replayed = role.latestOnly === true ? [this._newestEntry(role)].filter(Boolean) : role.cache;
+    for (const c of replayed) {
       if (c.publishTs <= sinceTs) continue;
       // 4.164.0: the batch is budgeted by what it costs ON THE WIRE (UTF-8 bytes,
       // the body's escaping included), to the frame target. It was 96 KiB of
@@ -1538,7 +1548,7 @@ export const wireHandlersMethods = {
       bytes += cost;
     }
     if (latest && role.cache.length) {               // ensure the current value rides along
-      const newest = role.cache[role.cache.length - 1];
+      const newest = this._newestEntry(role);
       if (!inBatch.has(newest.msgId)) {
         const e = { json: newest.json, publishTs: newest.publishTs, msgId: newest.msgId, seq: newest.seq };
         if (batch.length && bytes + wireEntryBytes(e) > room) flush();
@@ -1577,9 +1587,10 @@ export const wireHandlersMethods = {
 
   _replayLocal(role, sinceTs, latest = false) {
     const seen = new Set();
-    for (const c of role.cache) if (c.publishTs > sinceTs) { this._deliverToApp(role.topicId, c.json, c.msgId, c.publishTs, c.seq); seen.add(c.msgId); }
+    const replayed = role.latestOnly === true ? [this._newestEntry(role)].filter(Boolean) : role.cache;   // 4.174.0: as _replayTo
+    for (const c of replayed) if (c.publishTs > sinceTs) { this._deliverToApp(role.topicId, c.json, c.msgId, c.publishTs, c.seq); seen.add(c.msgId); }
     if (latest && role.cache.length) {               // since:'latest' — newest regardless of age
-      const newest = role.cache[role.cache.length - 1];
+      const newest = this._newestEntry(role);
       if (!seen.has(newest.msgId)) this._deliverToApp(role.topicId, newest.json, newest.msgId, newest.publishTs, newest.seq);
     }
     // kills replay alongside the cache (exactly-once on the kill-specific key).
@@ -1982,14 +1993,14 @@ export const wireHandlersMethods = {
     // early-answer (nothing on hand) — it forwards so a populated node / the root answers.
     if (role && role.cache.length) {
       const hit = payload.postHash ? role.cache.find(c => c.msgId === payload.postHash)
-                                   : role.cache[role.cache.length - 1];
+                                   : this._newestEntry(role);
       if (hit) { this._answerPull(payload, hit, meta); return 'consumed'; }
     }
     const d = this._topicDecision(payload, meta);
     if (d === 'forward') return;
     if (d === 'reroute') { this._reroute(T.PULL, payload); return 'consumed'; }
     // Terminus (root/closest) fall-through: answer if we hold it, else a genuine null.
-    const hit = role ? (payload.postHash ? role.cache.find(c => c.msgId === payload.postHash) : role.cache[role.cache.length - 1]) : null;
+    const hit = role ? (payload.postHash ? role.cache.find(c => c.msgId === payload.postHash) : this._newestEntry(role)) : null;
     this._answerPull(payload, hit || null, meta);
     return 'consumed';
   },

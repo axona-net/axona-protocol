@@ -784,6 +784,10 @@ export const mergeMachineMethods = {
     const cut = this._cutCapture(role);
     const delsOk = await this._applyDels(role, topicBig, payload.dels, cut);
     const tally = delsOk ? await this._ingestStampedBatch(role, payload.msgs, cut) : { sent: (payload.msgs || []).length, held: 0, rejected: (payload.msgs || []).length, refused: true };
+    // 4.174.0 (Orion 34331633): every await above can outlive the round. A sweep
+    // may time the pull out meanwhile: it leaves openPulls and its pins are
+    // rebuilt away. An orphaned round must neither pin nor ack.
+    if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;
     p.framesIn++; p.held += tally.held; p.sent += tally.sent;
     for (const s of tally.superseded || []) (p.superseded ||= new Map()).set(s.msgId, s.publishTs);   // 4.174.0: latest-only bodies covered, not cached
     if (!delsOk || tally.refused) { this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8) }); }
@@ -792,6 +796,7 @@ export const mergeMachineMethods = {
     // TERMINAL: the retention check against the manifest, at ack time.
     const man = payload.manifest || { bodies: 0, dels: 0, hash: null };
     const hash = await this._mergeManifestHash(p.manifest.bodies, p.manifest.dels);
+    if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;   // the same check after the hash
     let retained = 0, delsActive = 0;
     const now = this._now();
     // 4.174.0 LATEST-ONLY COVER: on a metric topic _cachePush keeps only the

@@ -20,6 +20,7 @@ import {
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { isMetricTopicName } from './metrics.js';
+import { deriveTopicIdBig } from './post.js';
 import { verifyKill } from './kill.js';
 import { canonical } from './post.js';
 
@@ -138,6 +139,26 @@ export const topicStoreMethods = {
     role.latestOnly = isMetricTopicName(desc?.name);
   },
 
+  // 4.174.0 (Orion 34331633 1B): a LEAF reader holds no role, so the relay's
+  // latest-only gate never runs and an older snapshot reaching it (an
+  // out-of-order DELIVER, a stale root's replay) went to the app. Decided ONCE
+  // per subscribed topic, from a body whose descriptor DERIVES to this topic
+  // id: the id is a hash of the name, so the binding proves the name, as at a
+  // role. Returns true, false, or undefined while undecided.
+  async _leafLatestOnly(topicBig, json) {
+    const known = this._leafLO?.get(topicBig);
+    if (known !== undefined) return known;
+    try {
+      const d = JSON.parse(json)?.topic;
+      if (d && await deriveTopicIdBig({ region: d.region, owner: d.owner, name: d.name, write: d.write }) === topicBig) {
+        const lo = isMetricTopicName(d.name);
+        (this._leafLO ??= new Map()).set(topicBig, lo);
+        return lo;
+      }
+    } catch { /* undecided: delivered as an ordinary topic until a bound body arrives */ }
+    return undefined;
+  },
+
   _expireCache(role, now) {
     // PINS (dual-root 4(d)): pinned entries are exempt from expiry for the
     // round's life, whatever this node's clock says; the cache is ordered by
@@ -171,9 +192,22 @@ export const topicStoreMethods = {
     if (role.superseded) for (const [msgId, s] of role.superseded) if ((s?.exp ?? 0) <= now) role.superseded.delete(msgId);   // 4.131.0: swept with the tombstones (Orion e47eb97c)
   },
 
+  // The entry a reader is given as "the newest". The cache is in ARRIVAL order,
+  // so for an ordinary topic that is the last entry, as before. 4.174.0 (Orion
+  // 34331633): a latest-only cache may hold an OLDER snapshot that a merge round
+  // pins or custody keeps; it is kept for the round, and never served as
+  // current. There the newest is the highest stamp.
+  _newestEntry(role) {
+    if (!role || !role.cache.length) return null;
+    if (role.latestOnly !== true) return role.cache[role.cache.length - 1];
+    let n = role.cache[0];
+    for (const e of role.cache) if ((e.publishTs ?? 0) > (n.publishTs ?? 0)) n = e;
+    return n;
+  },
+
   // My cache high-water = the newest stamp I hold (or have emitted, as root).
   _highWater(role) {
-    return Math.max(role.lastTs || 0, role.cache.length ? role.cache[role.cache.length - 1].publishTs : 0);
+    return Math.max(role.lastTs || 0, this._newestEntry(role)?.publishTs ?? 0);
   },
 
   // My cache low-water = the OLDEST stamp I hold; 0 when empty. Advertised on
@@ -446,7 +480,7 @@ export const topicStoreMethods = {
   // delivery, and the seeded subscription floor.
   _sinceFor(topicBig) {
     const role = this.axonRoles.get(topicBig);
-    const relay = (role && role.cache.length) ? role.cache[role.cache.length - 1].publishTs : 0;
+    const relay = this._newestEntry(role)?.publishTs ?? 0;
     const seen  = this._lastSeenTsByTopic.get(topicBig);
     const sub   = this.mySubscriptions.get(topicBig)?.since;
     return Math.max(relay, Number.isFinite(seen) ? seen : 0, Number.isFinite(sub) ? sub : 0);
