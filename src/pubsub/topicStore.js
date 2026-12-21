@@ -142,21 +142,25 @@ export const topicStoreMethods = {
   // 4.174.0 (Orion 34331633 1B): a LEAF reader holds no role, so the relay's
   // latest-only gate never runs and an older snapshot reaching it (an
   // out-of-order DELIVER, a stale root's replay) went to the app. Decided ONCE
-  // per subscribed topic, from a body whose descriptor DERIVES to this topic
-  // id: the id is a hash of the name, so the binding proves the name, as at a
-  // role. Returns true, false, or undefined while undecided.
+  // per subscription, from a body whose descriptor DERIVES to this topic id:
+  // the id is a hash of the name, so the binding proves the name, as at a role.
+  // The answer lives ON THE SUBSCRIPTION RECORD (Aster 127b0715): it goes with
+  // unsubscribe and with any re-subscribe, and holds nothing for a topic this
+  // node no longer reads. Returns true, false, or undefined while undecided.
   async _leafLatestOnly(topicBig, json) {
-    const known = this._leafLO?.get(topicBig);
-    if (known !== undefined) return known;
+    const sub = this.mySubscriptions.get(topicBig);
+    if (!sub) return undefined;
+    if (sub.latestOnly !== undefined) return sub.latestOnly;
+    let lo;
     try {
       const d = JSON.parse(json)?.topic;
-      if (d && await deriveTopicIdBig({ region: d.region, owner: d.owner, name: d.name, write: d.write }) === topicBig) {
-        const lo = isMetricTopicName(d.name);
-        (this._leafLO ??= new Map()).set(topicBig, lo);
-        return lo;
-      }
+      if (d && await deriveTopicIdBig({ region: d.region, owner: d.owner, name: d.name, write: d.write }) === topicBig) lo = isMetricTopicName(d.name);
     } catch { /* undecided: delivered as an ordinary topic until a bound body arrives */ }
-    return undefined;
+    // The await above can outlive the subscription: record only on the SAME
+    // record that asked, and answer undecided if it is gone or replaced.
+    if (this.mySubscriptions.get(topicBig) !== sub) return undefined;
+    if (lo !== undefined) sub.latestOnly = lo;
+    return lo;
   },
 
   _expireCache(role, now) {

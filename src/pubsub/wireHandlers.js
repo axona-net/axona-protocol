@@ -1464,15 +1464,11 @@ export const wireHandlersMethods = {
         }
         const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq });
         // 4.174.0 (Orion 2febed42 B, Aster eefe84db): a latest-only body older
-        // than the newest held was not cached. Keep the edge receipt and the
-        // seq high-water (Aster 6c0f7582: an older snapshot from another root can
-        // carry the higher counter); send it on to no child and to no app.
-        // The same gate as the ordinary path below: a body whose tombstone stands
-        // moves no counter.
-        if (pushed === 'superseded') {
-          if (!tv && Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;
-          this._edgeRecv(m.msgId, lc(payload.from)); continue;
-        }
+        // than the newest held was not cached. Keep the edge receipt; send it on
+        // to no child and to no app. seq does NOT move here (Aster 127b0715,
+        // Orion 9f6c6eb6): this path is unverified and the body is discarded.
+        // The counter is recovered on VERIFIED stamped ingest (_ingestStamped).
+        if (pushed === 'superseded') { this._edgeRecv(m.msgId, lc(payload.from)); continue; }
         if (tv) {                                        // a tombstone stood: it falls only with a cached body (Orion D3)
           if (!role.cacheIds.has(m.msgId)) continue;     // not cached: no fan-out, no app delivery, the tombstone stands
           this._tombstoneCommit(role, m.msgId, tv);
@@ -1481,9 +1477,12 @@ export const wireHandlersMethods = {
         this._fanout(role, m, lc(payload.from));       // exclude the sender (m carries seq)
       }
       this._edgeRecv(m.msgId, lc(payload.from));   // edge-join receipt: from=upstream sender, to=self (Aster c755397a)
-      // 4.174.0 (Orion 34331633 1B): a leaf with no role. On a latest-only topic
-      // a snapshot no newer than the newest this app has seen goes no further.
-      if (!role && this.mySubscriptions.has(topicBig) && await this._leafLatestOnly(topicBig, m.json) === true) {
+      // 4.174.0 (Orion 34331633 1B): on a latest-only topic a snapshot no newer
+      // than the newest this app has seen goes no further. A leaf decides the
+      // class from a bound descriptor; a relay reads its role (Orion ab2c3712:
+      // a merge-pinned older snapshot already in cacheIds skips the cache block
+      // above, and must not reach this node's own app either).
+      if (this.mySubscriptions.has(topicBig) && (role ? role.latestOnly === true : await this._leafLatestOnly(topicBig, m.json) === true)) {
         const prev = this._lastSeenTsByTopic.get(topicBig);
         if (Number.isFinite(prev) && Number.isFinite(m.publishTs) && m.publishTs <= prev) continue;
       }

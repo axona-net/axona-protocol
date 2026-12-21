@@ -31,8 +31,8 @@
 //       newer is held; an older item that fails verification is not.
 //   [H] (Aster 6c0f7582) two roots stamp independent counters; the OLDER
 //       snapshot carries the higher seq. It goes nowhere, W's seq rises to it,
-//       and W's next publish stamps above it. [F] also checks a relay's seq
-//       follows a superseded body with a higher seq.
+//       and W's next publish stamps above it. [F] also checks a relay's
+//       unverified superseded branch moves no seq (Aster 127b0715).
 //   r3 (Orion 34331633):
 //   [I]  a merge pins an older snapshot: replay to a child (since 0 and
 //        since:latest) and to the local app sends the newer only.
@@ -48,7 +48,7 @@
 // Mutants (each red): drop covered(id) → A, E; do not pin the cover → E; let
 // _ingestStamped fan out a superseded body → A, E, G; let _onDeliver fan it out
 // → F; drop the verified-superseded set in _replicaRetained → G; move the seq
-// high-water below the early return in _ingestStamped → H; drop it in the
+// high-water below the early return in _ingestStamped → H; add it to the
 // relay's superseded branch → F; replay every entry in _replayTo → I, in
 // _replayLocal → I; early pull reads the last entry → I2; _newestEntry returns
 // the last entry → I2; no leaf guard → J; no check after the hash → K; no
@@ -217,8 +217,8 @@ const body = async (k, ts) => { const env = await buildEnvelope({ topic: mDesc, 
     JSON.stringify({ fanned: fanned.length, delivered: delivered.length, edges: edges.length, seq: role.seq }));
   const olderHi = await body(9, nowRef.t - 4_000);   // older than the held snapshot, from a root whose counter ran ahead
   await R._onDeliver({ topicId: idHex(MT), msgs: [olderHi] }, { targetId: R.nodeId });
-  check('F a relay\'s seq high-water follows a superseded body that carries a higher seq; still no fan-out, no app delivery',
-    role.seq === 9 && !fanned.includes(olderHi.msgId) && !delivered.includes(olderHi.msgId) && edges.includes(olderHi.msgId), JSON.stringify({ seq: role.seq }));
+  check('F a relay\'s seq does NOT move on an unverified superseded body, even one with a higher seq (Aster 127b0715); no fan-out, no app delivery, edge kept',
+    role.seq === 2 && !fanned.includes(olderHi.msgId) && !delivered.includes(olderHi.msgId) && edges.includes(olderHi.msgId), JSON.stringify({ seq: role.seq }));
 }
 
 { // G — a replicate push carrying a superseded snapshot (Orion 2febed42 C, Aster eefe84db)
@@ -289,6 +289,22 @@ const body = async (k, ts) => { const env = await buildEnvelope({ topic: mDesc, 
   check('I2 since:latest replays the newer snapshot', sentLatest.length === 1 && sentLatest[0] === newer.msgId, JSON.stringify(sentLatest.length));
 }
 
+{ // I3 — a RELAY role's own app, with a merge-pinned older snapshot already cached (Orion ab2c3712)
+  const R_ID = MT ^ (1n << 23n);
+  const R = new AxonaManager({ dht: sealTestDht(mkDht(R_ID)), now: () => nowRef.t, topicLifetime: false });
+  R.nodeId = R_ID; R.setLogSink(() => {});
+  const role = makeRole(MT, false, nowRef.t); role.latestOnly = true; R.axonRoles.set(MT, role);
+  const older = await body(15, nowRef.t - 6_500), newer = await body(16, nowRef.t - 2_500);
+  role.merge = { pins: new Set([older.msgId]) };
+  R._cachePush(role, older); R._cachePush(role, newer);
+  const app = []; R.mySubscriptions.set(MT, { since: 0 }); R._deliveryCallback = (t, j, id) => app.push(id);
+  R._fanout = () => {};
+  await R._onDeliver({ topicId: idHex(MT), msgs: [newer] }, { targetId: R.nodeId });
+  await R._onDeliver({ topicId: idHex(MT), msgs: [older] }, { targetId: R.nodeId });
+  check('I3 precondition: both snapshots are in the relay cache, the older pinned', role.cacheIds.has(older.msgId) && role.cacheIds.has(newer.msgId), '');
+  check('I3 the relay\'s own app sees the newer only; the pinned older re-delivered goes no further', app.length === 1 && app[0] === newer.msgId, JSON.stringify(app.length));
+}
+
 { // J — a leaf reader with no role (Orion 34331633 1B)
   const F_ID = MT ^ (1n << 18n);
   const F = new AxonaManager({ dht: sealTestDht(mkDht(F_ID)), now: () => nowRef.t, topicLifetime: false });
@@ -309,6 +325,20 @@ const body = async (k, ts) => { const env = await buildEnvelope({ topic: mDesc, 
   await F._onDeliver({ topicId: idHex(OT), msgs: [o2] }, { targetId: F.nodeId });
   await F._onDeliver({ topicId: idHex(OT), msgs: [o1] }, { targetId: F.nodeId });
   check('J an ordinary topic at a leaf still delivers an out-of-order older body (unchanged)', oApp.length === 2, JSON.stringify(oApp.length));
+  // Lifetime (Aster 127b0715): the classification lives on the subscription record.
+  const decided = F.mySubscriptions.get(MT)?.latestOnly === true && F.mySubscriptions.get(OT)?.latestOnly === false;
+  F.pubsubUnsubscribe(MT); F.pubsubUnsubscribe(OT);
+  const released = !F.mySubscriptions.has(MT) && !F.mySubscriptions.has(OT) && !Object.keys(F).some((k) => /leafLO/i.test(k));
+  check('J the classification is on each subscription record, and unsubscribe releases it (no side table)', decided && released, JSON.stringify({ decided, released }));
+  F.mySubscriptions.set(OT, { since: 0 }); const oApp2 = []; F._deliveryCallback = (t, j, id) => { if (t === OT) oApp2.push(id); };
+  const o3 = await ob(3, nowRef.t - 300);
+  await F._onDeliver({ topicId: idHex(OT), msgs: [o3] }, { targetId: F.nodeId });
+  check('J a re-opened ordinary subscription delivers, and decides its class afresh', oApp2.length === 1 && F.mySubscriptions.get(OT)?.latestOnly === false, JSON.stringify(oApp2.length));
+  // The descriptor check is async: a subscription closed while it runs records nothing.
+  F.mySubscriptions.set(MT, { since: 0 }); const rec = F.mySubscriptions.get(MT);
+  const pending = F._leafLatestOnly(MT, newer.json); F.mySubscriptions.delete(MT);
+  const got = await pending;
+  check('J a subscription closed during the descriptor check records nothing and answers undecided', got === undefined && rec.latestOnly === undefined, JSON.stringify({ got, lo: rec.latestOnly }));
 }
 
 { // L — a co-hosting ROOT answers a replicate push carrying a superseded snapshot (Orion 34331633 2)
