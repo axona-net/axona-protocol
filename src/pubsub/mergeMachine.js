@@ -488,6 +488,22 @@ export const mergeMachineMethods = {
     return true;
   },
 
+  // r6 (Aster d2fa56e7): turn the round's staged markers into what would be
+  // committed, WITHOUT committing. A marker reaches the stage because its
+  // signed kill is absent or failed here, so the kill is dropped. Claims it
+  // carries are verified now (the only await) and kept if they verify. The
+  // result is applied later by _applyKill alone, which is synchronous.
+  async _mergePlanStaged(role, topicBig, p) {
+    const out = [];
+    for (const d of (p.stagedDels || [])) {
+      if (!d || !d.msgId) continue;
+      const { kill: _k, claims: _c, ...bare } = d;
+      const claims = (this._killProofs && Array.isArray(d.claims) && d.claims.length) ? await this._verifyKillClaims(role, topicBig, d) : [];
+      out.push(claims.length ? { ...bare, claims } : bare);
+    }
+    return out;
+  },
+
   async _mergeManifestHash(bodies, dels) {
     return sha256Hex(`${bodies.join(',')}|${dels.join(',')}`);
   },
@@ -987,8 +1003,13 @@ export const mergeMachineMethods = {
     const man = payload.manifest || { bodies: 0, dels: 0, hash: null };
     const hash = await this._mergeManifestHash(p.manifest.bodies, p.manifest.dels);
     if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;   // the same check after the hash
+    // r6 (Aster d2fa56e7): PLAN the staged markers before anything is decided.
+    // Planning verifies what a marker carries and mutates nothing. It is the
+    // last await of the round.
+    const plan = await this._mergePlanStaged(role, topicBig, p);
+    if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;   // the round ended while the plan awaited: nothing was applied
     let retained = 0, delsActive = 0;
-    let now = this._now();
+    const now = this._now();
     // r5 (Aster cfff56e4 #2): THE BARE MARKERS WAIT FOR THE VERDICT. The last
     // frame passing its own checks does not make the round valid: the manifest
     // counts and hash are checked here, and a short ack can still follow. So
@@ -1021,20 +1042,27 @@ export const mergeMachineMethods = {
     // Orion 0b6f60b5: the manifest W assembled must also be the one the HEADER
     // promised at admission, where the header carries a hash.
     const headerHashOk = typeof p.header?.hash !== 'string' || hash === p.header.hash;
-    const stagedIds = new Set((p.stagedDels || []).map((d) => d.msgId));
+    const stagedIds = new Set(plan.map((d) => d.msgId));
     {
+      // r6 (Aster d2fa56e7): NO AWAIT FROM HERE TO THE ACK. The markers were
+      // planned above (their claims verified, nothing mutated) and the round
+      // was re-checked after that await. From this line the verdict, the
+      // commit of the markers, the final count and the ack are one synchronous
+      // run on the same live round, so a marker can never be applied to a
+      // round that is then abandoned or acked short. The cut is asked FIRST:
+      // _applyKill refuses on nothing else that changes the count (a marker it
+      // declines leaves the body held, which counts as retained).
+      const cutNow = this._cutCapture(role);
+      const cutOk = this._cutHolds(role, cutNow);
       let d0 = 0;
-      for (const id of p.manifest.dels) if ((role.tombstones.get(id)?.exp ?? 0) > now || role.cacheIds.has(id) || stagedIds.has(id)) d0++;
+      for (const id of p.manifest.dels) if ((role.tombstones.get(id)?.exp ?? 0) > now || role.cacheIds.has(id) || (cutOk && stagedIds.has(id))) d0++;
       const wouldFull = retained === man.bodies && d0 === man.dels && p.manifest.bodies.length === man.bodies && p.manifest.dels.length === man.dels && hash === man.hash && headerHashOk;
-      const staged = p.stagedDels; p.stagedDels = null;
-      if (staged?.length && wouldFull) {
-        const ok = await this._applyDels(role, topicBig, staged, this._cutCapture(role));
-        if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;
-        if (!ok) this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), at: 'staged-dels' });
-        now = this._now();
+      p.stagedDels = null;
+      if (plan.length && wouldFull) {
+        for (const dd of plan) this._applyKill(role, topicBig, dd, cutNow);
         retained = countRetained();                                      // a marker may have retracted a body; it then counts by its tombstone
-      } else if (staged?.length) {
-        this._log('warn', 'merge-staged-dels-dropped', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), n: staged.length });
+      } else if (plan.length) {
+        this._log('warn', 'merge-staged-dels-dropped', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), n: plan.length });
       }
     }
     // THE COVER IS THE ROUND'S (Aster 64a66daf, Orion 2febed42): an ack that

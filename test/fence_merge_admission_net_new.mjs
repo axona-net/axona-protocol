@@ -494,6 +494,41 @@ function delFrameScene(S, X, { strip = false, abort = true } = {}) {
   check('Z3 a terminal manifest that hashes differently from the one the header promised is acked SHORT, and L stays root',
     sawHeader && typeof headerHash === 'string' && !!ackB && ackB.full === false && B.S.lRole.isRoot === true, JSON.stringify({ sawHeader, hasHash: typeof headerHash, ackB, lRoot: B.S.lRole.isRoot }));
 }
+{ // Y2, Y3 (r6, Aster d2fa56e7) the round ends while the markers are being planned; and what a failed round shows the cache and the app
+  for (const [name, how] of [['netnew-Y2', 'timeout-during-plan'], ['netnew-Y3', 'bad-hash']]) {
+    let X = null;
+    const { S, shared } = await twoFrameScene(name, { before: async (S, sh) => { X = sh[1]; await S.kill(S.Ln, X, 5000); } });
+    let stripped = 0, kills = 0, planned = 0, fanned = 0;
+    const origF = S.W.am._mergeIngestFrame.bind(S.W.am);
+    S.W.am._mergeIngestFrame = (payload, meta) => {
+      if (payload?.slice && !payload.header) {
+        if ((payload.dels || []).some((d) => d.kill)) { stripped++; payload = { ...payload, dels: payload.dels.map(({ kill, claims, ...rest }) => rest) }; }
+        if (how === 'bad-hash' && !payload.more && payload.manifest) payload = { ...payload, manifest: { ...payload.manifest, hash: 'f'.repeat(64) } };
+      }
+      return origF(payload, meta);
+    };
+    const origK = S.W.am._applyKill.bind(S.W.am); S.W.am._applyKill = (role, t, m, ...x) => { if (m?.msgId === X) kills++; return origK(role, t, m, ...x); };
+    const origFan = S.W.am._fanout.bind(S.W.am); S.W.am._fanout = (role, m, ...x) => { if (m?.del && m.msgId === X) fanned++; return origFan(role, m, ...x); };
+    const origP = S.W.am._mergePlanStaged.bind(S.W.am);
+    S.W.am._mergePlanStaged = async (role, t, p) => {
+      planned++;
+      const out = await origP(role, t, p);
+      if (how === 'timeout-during-plan') role.sync.openPulls.clear();   // the sweep times the pull out while the plan awaits
+      return out;
+    };
+    await S.trigger();
+    check(`${name.slice(7)} precondition (${how}): the bare marker was staged and planned, and the round then failed`,
+      stripped === 1 && planned === 1 && (how === 'bad-hash' ? S.logs(S.W, 'merge-acked')[0]?.ctx?.full === false : S.logs(S.W, 'merge-acked').length === 0), JSON.stringify({ stripped, planned, acked: S.logs(S.W, 'merge-acked')[0]?.ctx }));
+    check(`${name.slice(7)} neither the cache nor the app saw a provisional deletion: _applyKill never ran for it, no delete was fanned out, the body is held, there is no tombstone`,
+      kills === 0 && fanned === 0 && S.wRole.cacheIds.has(X) && !S.wRole.tombstones.has(X) && shared.every((id) => S.wRole.cacheIds.has(id)), JSON.stringify({ kills, fanned, held: S.wRole.cacheIds.has(X), tomb: S.wRole.tombstones.has(X) }));
+  }
+}
+{ // Y4 (r6) nothing is awaited between the verdict and the ack
+  const src = (await import('node:fs')).readFileSync(new URL('../src/pubsub/mergeMachine.js', import.meta.url), 'utf8');
+  const from = src.indexOf('NO AWAIT FROM HERE TO THE ACK'), to = src.indexOf("p.state = 'acked'", from);
+  const between = from > 0 && to > from ? src.slice(from, to).split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n') : null;
+  check('Y4 the source between the terminal verdict and the ack contains no await', between !== null && !/\bawait\b/.test(between), between === null ? 'markers not found' : 'an await is present');
+}
 { // M the case that motivated the fix, at scale, on the default cap
   const S = await splitScene('netnew-M');
   for (let k = 0; k < 481; k++) await S.stamp(S.W, 1000 + k);
