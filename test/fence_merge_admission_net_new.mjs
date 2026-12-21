@@ -10,8 +10,10 @@
 // 64 reserve, two roots sharing more than about 480 cached messages were
 // refused-capacity on every retry and kept two roots.
 //
-// THE FIX (r2, Aster 8b4a564e): the loser's header carries `idx`, the
-// sealed export's body ids in FULL. W counts exactly the ids it holds as
+// THE FIX (r2 and r3, Aster 8b4a564e and 233d2c56, Orion 9a54f7b2 and
+// 8c5c486f): the loser's header carries `idx`, one admitKey per body of the
+// sealed export (128 bits of the id in base64url), inside the routed packing
+// budget or left out. W counts exactly the ids it holds as
 // shared and admits on baselineN + (bodies - shared) + reserve. The index is
 // BOUND to the round: a data frame naming an id outside it aborts the round,
 // W removes what the round added (its pre-round baseline is what it holds),
@@ -37,6 +39,12 @@
 //        body: that body is removed, and W again holds exactly its pre-round 4.
 //   [I] (Orion 9a54f7b2) a frame whose ids outgrow the header's body count is
 //       aborted before pinning, on an unindexed round too.
+//   [J] (r3) a frame carrying a body its slice did not declare is aborted
+//       before any mutation.
+//   [K] (r3) the ingest caps bind even after admission: over the admitted
+//       net-new budget, and over the cache cap.
+//   [M] (r3) the motivating case at scale: 481 shared + 1 on the default cap.
+//   [N] (r3) a full index of CACHE_MAX keys fits the routed packing budget.
 //   [H] the byte cap still binds.
 //
 // Mutants (each red): ignore the index (old count) → A; no length check → D;
@@ -44,7 +52,9 @@
 // index → G, G2; abort without removing what the round added → G2; no overrun check → I.
 // Run: node test/fence_merge_admission_net_new.mjs
 // =====================================================================
-import { MERGE_WRITE_RESERVE_ENTRIES } from '../src/pubsub/constants.js';
+import { MERGE_WRITE_RESERVE_ENTRIES, CACHE_MAX, admitKey } from '../src/pubsub/constants.js';
+import { utf8Bytes, WIRE_PACK_BODY } from '../src/transport/wire.js';
+import { randomBytes } from 'node:crypto';
 import { splitScene } from './lib/mergeFixture.mjs';
 
 let passed = 0, failed = 0;
@@ -102,8 +112,8 @@ async function scene(name, shared, own, { tapHeader = null, wOpts = {} } = {}) {
     !!refused && !admitted && refused.shared === 0, JSON.stringify({ refused }));
 }
 { // E
-  const { refused, admitted } = await scene('netnew-E', 5, 1, { tapHeader: (h) => { h.idx = [...h.idx]; const k = h.idx.length - 1; h.idx[k] = h.idx[0].toUpperCase(); return h; } });
-  check('E a malformed id (the net-new one replaced by a shared one in upper case) is ignored: refused on the whole-export count',
+  const { refused, admitted } = await scene('netnew-E', 5, 1, { tapHeader: (h) => { h.idx = [...h.idx]; h.idx[h.idx.length - 1] = 'not a key!'; return h; } });
+  check('E a malformed key (the net-new one replaced by a string that is not 22 base64url characters) is ignored: refused on the whole-export count',
     !!refused && !admitted && refused.shared === 0, JSON.stringify({ refused }));
 }
 { // F duplicated id
@@ -112,7 +122,7 @@ async function scene(name, shared, own, { tapHeader = null, wOpts = {} } = {}) {
     !!refused && !admitted && refused.shared === 0, JSON.stringify({ refused }));
 }
 { // G the frame names an id the index did not
-  const FAKE = 'a'.repeat(64);
+  const FAKE = admitKey('a'.repeat(64));
   const { S, ids, refused, admitted } = await scene('netnew-G', 5, 1, { tapHeader: (h) => { h.idx = [...h.idx]; h.idx[h.idx.length - 1] = FAKE; return h; } });
   const violated = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
   const own = ids[ids.length - 1];
@@ -162,6 +172,55 @@ async function scene(name, shared, own, { tapHeader = null, wOpts = {} } = {}) {
   check('I a frame whose ids outgrow the header\'s body count is aborted before pinning, even with no index; W keeps its baseline, L stays root',
     !!violated && violated.why === 'manifest-overrun' && S.lRole.isRoot === true && S.wRole.cache.length === base.length && base.every((id) => S.wRole.cacheIds.has(id)),
     JSON.stringify({ violated, w: S.wRole.cache.length, lRoot: S.lRole.isRoot }));
+}
+{ // J a frame carries a body its slice did not declare
+  const S = await splitScene('netnew-J', { wOpts: { replayCacheSize: CAP } });
+  for (let k = 0; k < 2; k++) await S.stamp(S.W, 100 + k);
+  for (let k = 0; k < 2; k++) await S.stamp(S.Ln, 200 + k);
+  const base = S.wRole.cache.map((c) => c.msgId);
+  const orig = S.W.am._mergeIngestFrame.bind(S.W.am); let tapped = false;
+  S.W.am._mergeIngestFrame = (payload, meta) => {
+    if (payload?.slice && !payload.header && !tapped && (payload.msgs || []).length) { tapped = true; const extra = { ...payload.msgs[0], msgId: 'd'.repeat(64) }; payload = { ...payload, msgs: [...payload.msgs, extra] }; }
+    return orig(payload, meta);
+  };
+  await S.trigger();
+  const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+  check('J a frame carrying a body its slice did not declare is aborted before any mutation; W keeps its baseline, L stays root',
+    v?.why === 'frame-body-undeclared' && S.lRole.isRoot === true && S.wRole.cache.length === base.length && !S.wRole.cacheIds.has('d'.repeat(64)), JSON.stringify({ v, w: S.wRole.cache.length }));
+}
+{ // K the ingest caps bind even when the counts were admitted (white box: the admitted budget and the cap are cut after admission)
+  for (const [name, cut, why] of [['netnew-K1', (S, p) => { p.netBodies = 0; }, 'over-admitted'], ['netnew-K2', (S) => { S.W.am._cacheMax = S.wRole.cache.length; }, 'ingest-over-cap']]) {
+    const S = await splitScene(name, { wOpts: { replayCacheSize: CAP } });
+    for (let k = 0; k < 3; k++) await S.stamp(S.W, 100 + k);
+    for (const c of S.wRole.cache) S.Ln.am._cachePush(S.lRole, { msgId: c.msgId, publishTs: c.publishTs, json: c.json, seq: c.seq });
+    await S.stamp(S.Ln, 200);
+    const orig = S.W.am._mergeIngestFrame.bind(S.W.am); let done = false;
+    S.W.am._mergeIngestFrame = (payload, meta) => {
+      if (payload?.slice && !payload.header && !done) { done = true; const p = [...S.wRole.sync.openPulls.values()][0]; if (p) cut(S, p); }
+      return orig(payload, meta);
+    };
+    await S.trigger();
+    const v = S.logs(S.W, 'merge-admission-violated')[0]?.ctx;
+    check(`K ${why}: the round aborts before the body is added; W holds its three, L stays root`,
+      v?.why === why && S.lRole.isRoot === true && S.wRole.cache.length === 3, JSON.stringify({ v, w: S.wRole.cache.length }));
+  }
+}
+{ // M the case that motivated the fix, at scale, on the default cap
+  const S = await splitScene('netnew-M');
+  for (let k = 0; k < 481; k++) await S.stamp(S.W, 1000 + k);
+  for (const c of S.wRole.cache) S.Ln.am._cachePush(S.lRole, { msgId: c.msgId, publishTs: c.publishTs, json: c.json, seq: c.seq });
+  const own = await S.stamp(S.Ln, 5000);
+  await S.trigger();
+  const admitted = S.logs(S.W, 'merge-admitted')[0]?.ctx, refused = S.logs(S.W, 'refused-capacity')[0]?.ctx;
+  check('M 481 shared + 1 on the default cap (4.174.0: 481 + 482 + 64 = 1027 > 1024, refused) is ADMITTED, the index carried and counted',
+    !!admitted && !refused && admitted.shared === 481 && admitted.netBodies === 1, JSON.stringify({ admitted, refused }));
+  check('M L demotes and W holds all 482', S.lRole.isRoot === false && S.wRole.cache.length === 482 && S.wRole.cacheIds.has(own), JSON.stringify({ lRoot: S.lRole.isRoot, w: S.wRole.cache.length }));
+}
+{ // N a full index of CACHE_MAX keys fits the routed packing budget
+  const keys = Array.from({ length: CACHE_MAX }, () => admitKey(randomBytes(32).toString('hex')));
+  const header = { bodies: CACHE_MAX, dels: 0, bytes: 16 * 1024 * 1024, hash: 'f'.repeat(64), idx: keys };
+  const size = utf8Bytes(JSON.stringify({ topicId: '89' + 'f'.repeat(64), corr: 'f'.repeat(32), header }));
+  check(`N a ${CACHE_MAX}-key header is ${size} bytes, inside WIRE_PACK_BODY (${WIRE_PACK_BODY})`, size <= WIRE_PACK_BODY, String(size));
 }
 { // H byte cap
   const { refused, admitted } = await scene('netnew-H', 5, 1, { wOpts: { replayCacheBytes: 512 * 1024 } });

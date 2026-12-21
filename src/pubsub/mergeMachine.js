@@ -76,12 +76,12 @@
 //   a lost completion keeps the export pinned as W's child until its own
 //   TTL — the custodian rule, unconditional.
 // =====================================================================
-import { wireEntryBytes } from '../transport/wire.js';
+import { wireEntryBytes, utf8Bytes, WIRE_PACK_BODY } from '../transport/wire.js';
 import {
   T, REPLAY_CHUNK_BYTES, MERGE_FRAME_BYTES, FUTURE_TOLERANCE_MS,
   MERGE_TIMEOUT_MS, MERGE_GATE_FWD_MAX, MERGE_GATE_REENTRY_MS,
   MERGE_TIMING_VERSION, EXPORT_BYTES_MAX, MERGE_A_MIN_MS, MERGE_A_MAX_MS, MERGE_E_MAX_MS,
-  MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, ADMIT_INDEX_MAX,
+  MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, ADMIT_INDEX_MAX, admitKey, ADMIT_KEY_RE,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { makeMergeState, RootClaim, makeRole } from './rootClaim.js';
@@ -406,12 +406,12 @@ export const mergeMachineMethods = {
     const none = { shared: 0, idxSet: null };
     if (!Array.isArray(idx) || idx.length !== n || n === 0 || n > ADMIT_INDEX_MAX) return none;
     const idxSet = new Set();
-    for (const id of idx) {
-      if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id) || idxSet.has(id)) return none;
-      idxSet.add(id);
+    for (const k of idx) {
+      if (typeof k !== 'string' || !ADMIT_KEY_RE.test(k) || idxSet.has(k)) return none;
+      idxSet.add(k);
     }
     let shared = 0;
-    for (const id of idxSet) if (role.cacheIds.has(id)) shared++;
+    for (const c of role.cache) if (idxSet.has(admitKey(c.msgId))) shared++;
     return { shared, idxSet };
   },
 
@@ -712,8 +712,17 @@ export const mergeMachineMethods = {
         // their FULL ids, so W counts exactly the ones it does not hold, and every
         // data frame is checked against this list. Omitted past ADMIT_INDEX_MAX ids,
         // where W keeps the whole-export count it always used.
-        const idx = manifest.bodies.length <= ADMIT_INDEX_MAX ? manifest.bodies.slice() : undefined;
-        this._emitReplayUp(idBig(requester), { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, header: { bodies: manifest.bodies.length, dels: manifest.dels.length, bytes, hash, ...(idx ? { idx } : {}) }, cursor: null, more: true, msgs: [], dels: [] });
+        // r3 (Aster 233d2c56): each id travels as its first 128 bits in base64url
+        // (admitKey), 22 characters, and the whole header must fit the routed
+        // packing budget, WIRE_PACK_BODY, with the route envelope inside the
+        // reserve. If it does not, the index is left out and W keeps the
+        // whole-export count.
+        let header = { bodies: manifest.bodies.length, dels: manifest.dels.length, bytes, hash };
+        if (manifest.bodies.length <= ADMIT_INDEX_MAX) {
+          const withIdx = { ...header, idx: manifest.bodies.map(admitKey) };
+          if (utf8Bytes(JSON.stringify({ topicId: payload.topicId, corr, header: withIdx })) <= WIRE_PACK_BODY) header = withIdx;
+        }
+        this._emitReplayUp(idBig(requester), { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, header, cursor: null, more: true, msgs: [], dels: [] });
         this._log('info', 'merge-bound', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), winner: requester.slice(0, 10), winnerEpoch, bodies: manifest.bodies.length, dels: manifest.dels.length, bytes });
       });
       return;
@@ -824,7 +833,8 @@ export const mergeMachineMethods = {
         return;
       }
       p.header = { ...h };
-      if (idxSet) { p.admitIdx = idxSet; p.added = new Set(); }   // the round is bound to its index
+      p.added = new Set();
+      if (idxSet) { p.admitIdx = idxSet; p.netBodies = netBodies; }   // the round is bound to its index
       if (!role.merge) role.merge = makeMergeState();
       p.baseline = role.cache.map((c) => c.msgId);                      // 4.159.0: this round's own pins, so ending another round cannot drop them
       for (const id of p.baseline) role.merge.pins.add(id);            // pin the baseline
@@ -846,8 +856,21 @@ export const mergeMachineMethods = {
     { const seen = new Set(p.manifest.bodies); for (const id of slice.bodies) { if (seen.has(id)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'manifest-duplicate', payload.topicId); return; } seen.add(id); } }
     // 4.175.0: a round admitted on its index takes only the ids it named.
     if (p.admitIdx) {
-      for (const id of slice.bodies) if (!p.admitIdx.has(id)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'id-outside-index', payload.topicId); return; }
-      for (const id of slice.bodies) if (!role.cacheIds.has(id)) p.added.add(id);
+      for (const id of slice.bodies) if (!p.admitIdx.has(admitKey(id))) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'id-outside-index', payload.topicId); return; }
+    }
+    // r3 (Aster 233d2c56, Orion 8c5c486f): the bodies and deletions the frame
+    // CARRIES must be the ones its slice declares, and the bodies it would add
+    // must fit what was admitted and both caps, all BEFORE any mutation.
+    {
+      const decl = new Set(slice.bodies), declDels = new Set(slice.dels);
+      const msgs = Array.isArray(payload.msgs) ? payload.msgs : [], dels = Array.isArray(payload.dels) ? payload.dels : [];
+      for (const m of msgs) if (!m || !decl.has(m.msgId)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'frame-body-undeclared', payload.topicId); return; }
+      for (const d of dels) if (!d || !declDels.has(d.msgId)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'frame-del-undeclared', payload.topicId); return; }
+      let newN = 0, newB = 0;
+      for (const m of msgs) if (!role.cacheIds.has(m.msgId) && !p.added.has(m.msgId)) { newN++; newB += (typeof m.json === 'string' ? m.json.length : 0) + 80; }
+      if (p.admitIdx && p.added.size + newN > p.netBodies) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'over-admitted', payload.topicId); return; }
+      if (role.cache.length + newN > this._cacheMax || role.cacheBytes + newB > this._cacheBytes) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'ingest-over-cap', payload.topicId); return; }
+      for (const m of msgs) if (!role.cacheIds.has(m.msgId)) p.added.add(m.msgId);
     }
     for (const id of slice.bodies) { role.merge.pins.add(id); p.manifest.bodies.push(id); }
     for (const id of slice.dels) { role.merge.pins.add(id); p.manifest.dels.push(id); }   // a manifest tombstone is pinned too: it must be active at the ack and until completion
