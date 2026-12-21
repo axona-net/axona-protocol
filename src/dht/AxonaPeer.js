@@ -1008,6 +1008,7 @@ export class AxonaPeer extends DHT {
     }
 
     this._started = true;
+    this._halted = false;
 
     // Presence announce-on-start (opt-in; v0.7 "gen increments at transport
     // start"). Fire-and-forget: neighbours bound later hear on the next
@@ -1706,6 +1707,16 @@ export class AxonaPeer extends DHT {
     this._walksPending.clear();
   }
 
+  // Environment-Gated Disconnect (Orion eb617ade 3a, 3b): the one-shot
+  // maintain timer and the debounced persistence timer do not outlive a stop.
+  // What the persistence timer was going to flush is flushed by the caller.
+  _haltLocalTimers() {
+    this._halted = true;
+    if (this._maintainOnce) { clearTimeout(this._maintainOnce); this._maintainOnce = null; }
+    this._maintainPending = false;
+    if (this._persistTimer) { clearTimeout(this._persistTimer); this._persistTimer = null; }
+  }
+
   async stop() {
     if (!this._started) return;
     this._clearGracePending();
@@ -1734,6 +1745,7 @@ export class AxonaPeer extends DHT {
       clearInterval(this._maintainTimer);
       this._maintainTimer = null;
     }
+    this._haltLocalTimers();
     this._brStopped = true;                                    // 4.163.0: no return after stop
     if (this._brTimer) { clearTimeout(this._brTimer); this._brTimer = null; }
     if (this._brEarlyTimer) { clearTimeout(this._brEarlyTimer); this._brEarlyTimer = null; }   // 4.171.0
@@ -1748,6 +1760,7 @@ export class AxonaPeer extends DHT {
       try { this._axonaManager._pendingKill?.clear?.(); } catch { /* */ }
       try { this._axonaManager._verifyInflight?.clear?.(); } catch { /* */ }
     }
+    try { await this._flushDirtyToPersist(); } catch { /* ending */ }   // what the cleared debounce timer would have written
     this._started = false;
   }
 
@@ -2010,7 +2023,7 @@ export class AxonaPeer extends DHT {
   async _maintainSynaptome() {
     const cfg = this._maintainCfg;
     const node = this._node;
-    if (!cfg || this._maintainInflight || !node?.alive) return 0;
+    if (!cfg || this._maintainInflight || !node?.alive || this._halted) return 0;
     if (typeof node.transport?.openConnection !== 'function') return 0;
     this._maintainInflight = true;
     try {
@@ -3211,7 +3224,9 @@ export class AxonaPeer extends DHT {
   _scheduleMaintain() {
     if (!this._maintainCfg || this._maintainPending) return;
     this._maintainPending = true;
-    const t = setTimeout(() => {
+    if (this._halted) { this._maintainPending = false; return; }
+    const t = this._maintainOnce = setTimeout(() => {
+      this._maintainOnce = null;
       this._maintainPending = false;
       this._maintainSynaptome().catch(() => { /* best-effort */ });
     }, 250);
@@ -3338,10 +3353,21 @@ export class AxonaPeer extends DHT {
       const roleCount = this._axonaManager?.axonRoles?.size ?? 0;
       const handoffMs = Math.min(Math.max(timeoutMs, Math.min(60_000, 2_000 + 100 * roleCount)), left());
       if (roleCount > 0 && handoffMs > 0) {
-        report.handoff = await Promise.race([
-          Promise.resolve(this._axonaManager?.pubsubLeaveHandoff?.()).then(() => 'completed', () => 'completed'),
-          sleep(handoffMs).then(() => 'partial-timeout'),
-        ]);
+        // Environment-Gated Disconnect (Aster fe176420): the losing timer is
+        // cancelled, a handoff that THROWS is reported 'failed' and never
+        // 'completed', and a handoff cut off by the bound is told to end.
+        let ht = null;
+        const bound = new Promise((fin) => { ht = setTimeout(() => fin('partial-timeout'), handoffMs); });
+        const hm = this._axonaManager;
+        try {
+          report.handoff = await Promise.race([
+            Promise.resolve().then(() => hm?.pubsubLeaveHandoff?.()).then(() => 'completed', (e) => { report.handoffError = String(e?.message || e); return 'failed'; }),
+            bound,
+          ]);
+        } finally { clearTimeout(ht); }
+        // Under a hard deadline the cut-off handoff is told to end now. Without
+        // one it runs on, as before, until the manager stops at (2c).
+        if (report.handoff === 'partial-timeout' && hm && hardEnd !== null) hm._leaveHandoffAbort = true;
       } else if (roleCount > 0) report.handoff = 'partial-timeout';
     } catch { /* best-effort */ }
 
@@ -3362,13 +3388,16 @@ export class AxonaPeer extends DHT {
       // transport's notify directly (not peer.notify) so we don't tunnel
       // through 'axona:direct'; this is a transport-level signal.
       const peers = this.peers();
-      await Promise.race([
-        Promise.allSettled(peers.map((peerHex) =>
-          Promise.resolve()
-            .then(() => announceVia.notify(fromHex(peerHex), 'peer-leaving', { from: selfId }))
-            .catch(() => { /* best-effort */ }))),
-        sleep(Math.min(timeoutMs, 2000, left())),
-      ]);
+      let nt = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(peers.map((peerHex) =>
+            Promise.resolve()
+              .then(() => announceVia.notify(fromHex(peerHex), 'peer-leaving', { from: selfId }))
+              .catch(() => { /* best-effort */ }))),
+          new Promise((fin) => { nt = setTimeout(fin, Math.min(timeoutMs, 2000, left())); }),
+        ]);
+      } finally { clearTimeout(nt); }                                   // the losing timer does not outlive the race
     }
 
     // (2c) retire the pub/sub machinery — tick, retries, verifies, beacons.
@@ -3422,6 +3451,7 @@ export class AxonaPeer extends DHT {
       catch { /* swallow — we're shutting down */ }
     }
 
+    this._haltLocalTimers();
     this._started = false;
     report.elapsedMs = Date.now() - startedAt;
     return report;
@@ -3449,6 +3479,10 @@ export class AxonaPeer extends DHT {
       }
       am._pending.clear();
     }
+    // stop() returns early on a peer that never finished start(). The manager
+    // and the local timers are retired here regardless (Orion eb617ade 3d).
+    try { am?.stop?.(); } catch { /* ending */ }
+    this._haltLocalTimers();
     try { await this.stop(); } catch { /* ending */ }
     const t = this._transport ?? this._node?.transport;
     try { await t?.stop?.(); } catch { /* ending */ }

@@ -26,6 +26,23 @@
 //   [H] the monitor's clock classification: a stall and a backward clock step
 //       are diagnostic only; a wall jump ahead of the monotonic clock is a
 //       suspend, and two good ticks clear it.
+// r2 (Aster fe176420, Orion eb617ade):
+//   [I][I2][I3] a loss, a monitor that cannot serve, or a suspend while
+//       connect() is pending: the result is closed and never adopted; a ready
+//       that arrived meanwhile gets one fresh generation.
+//   [J] an orderly leave still on the wire: onDisconnected(g) precedes
+//       connect(g + 1), and the old teardown does not write over the new state.
+//   [K] whenSeated across a suspend is 'aborted'; a check that never answers
+//       cannot defeat the timeout.
+//   [L] defaultSeatedCheck: the pre-send attachment record, a non-root role and
+//       a staging role are not evidence.
+//   [M] the adapters clear a suspend through their own clock, and read the
+//       state at attach.
+//   [N] nothing local runs after closeUrgent: maintain and persistence timers,
+//       cold-subscribe steer cycles, the empty-root probe, an unstarted peer.
+//   [O] leave(): a thrown handoff is 'failed'; the race's losing timer is
+//       cancelled; a cut-off handoff ends.
+// Seventeen mutants, each red.
 // Run: node test/fence_env_gated_disconnect.mjs
 // =====================================================================
 import {
@@ -41,7 +58,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const keepAlive = setInterval(() => {}, 1000);
 // A guard removed can make the fixture WAIT FOR EVER (a pull never settled, a
 // seat poll that never ends). That is a failure, not a hang: the watchdog exits 1.
-const watchdog = setTimeout(() => { console.log('  ✗ WATCHDOG: the fixture did not finish within 90 s'); process.exit(1); }, 90_000);
+const watchdog = setTimeout(() => { console.log('  ✗ WATCHDOG: the fixture did not finish within 120 s'); process.exit(1); }, 120_000);
 console.log('fence_env_gated_disconnect: a client that cannot serve leaves at once and returns as someone new');
 
 const LAT = 38, LNG = -77;
@@ -196,6 +213,232 @@ const session = createManagedSession({
   clock.wall += 250; clock.mono += 250; const t1 = m.tick();
   clock.wall += 250; clock.mono += 250; const t2 = m.tick();
   check('H a wall jump ahead of the monotonic clock is a suspend (urgent loss); two good ticks clear it', sus === 'suspend' && lost && t1 === 'stabilizing' && t2 === 'stabilized' && m.serving, JSON.stringify({ sus, t1, t2, losses }));
+}
+
+// ── r2 (Aster fe176420, Orion eb617ade) ─────────────────────────────────────
+// Lifecycle scenes on stub peers: the session's ordering is what is under test.
+const defer = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
+function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } = {}) {
+  const mon = new EnvironmentMonitor();
+  const ev = [], held = [], signals = [], peers = [];
+  const sess = createManagedSession({
+    monitor: mon, flapWindowMs, backoffMinMs: 5, backoffMaxMs: 10, seatPollMs: 10, leaveHardDeadlineMs: 1000, ...(seatedCheck ? { seatedCheck } : {}),
+    connect: ({ gen, signal }) => {
+      ev.push(['connect', gen]); signals.push(signal);
+      const p = { nodeId: `n${gen}`, closed: 0, closeUrgent: async () => { p.closed++; return { handoff: 'skipped-urgent' }; }, leave: async () => { await wait(leaveMs); return { handoff: 'none' }; } };
+      peers.push(p);
+      const d = defer(); held.push({ gen, release: () => d.resolve(p) });
+      return d.promise;
+    },
+    onStopSubscriptions: (e) => ev.push(['stop', e.sessionGen]),
+    onStartSubscriptions: async (e) => { ev.push(['start', e.sessionGen]); },
+    onDisconnected: (e) => ev.push(['disconnected', e.sessionGen]),
+  });
+  return { mon, sess, ev, held, signals, peers };
+}
+{ // I a hard loss while connect() is pending
+  const { mon, sess, ev, held, signals, peers } = stubSession();
+  const p1 = sess.start(); await wait(5);
+  mon.signal('network-offline');                             // no peer yet: r1 fenced nothing
+  const abortedAtLoss = signals[0].aborted;
+  held[0].release(); const g1 = await p1; await wait(10);
+  check('I a loss during a pending connect cancels that generation: connect\'s signal aborts at the loss',
+    abortedAtLoss === true && sess.state !== 'connecting' || abortedAtLoss === true, JSON.stringify({ abortedAtLoss }));
+  check('I the late connect result is CLOSED and never adopted: no onStartSubscriptions, not active, the session holds no peer',
+    g1 === null && peers[0].closed === 1 && !ev.some((e) => e[0] === 'start') && sess.state === 'disconnected' && sess.peer === null && sess.cancelledConnects === 1,
+    JSON.stringify({ g1, closed: peers[0].closed, ev, state: sess.state }));
+  mon.signal('network-online'); await wait(5); held[1].release(); await wait(20);
+  check('I serving again starts a NEW generation, which is adopted', sess.gen === 2 && sess.state === 'active' && ev.some((e) => e[0] === 'start' && e[1] === 2), JSON.stringify({ gen: sess.gen, state: sess.state, ev }));
+  await sess.close();
+}
+{ // I2 the monitor says "cannot serve" when connect returns, with no loss edge for this generation to see
+  const { mon, sess, ev, held, peers } = stubSession();
+  const p1 = sess.start(); await wait(5);
+  mon.blocking.add('offline');                               // serving is false; no callback ran
+  held[0].release(); const g1 = await p1; await wait(10);
+  check('I2 eligibility is asked again after connect: a result that arrives while the monitor cannot serve is closed, not adopted',
+    g1 === null && peers[0].closed === 1 && !ev.some((e) => e[0] === 'start') && sess.state === 'disconnected', JSON.stringify({ g1, ev, state: sess.state }));
+  await sess.close();
+}
+{ // I3 a manual suspend while connect() is pending, then ready again BEFORE the cancelled connect returns
+  const { mon, sess, ev, held, peers } = stubSession();
+  const p1 = sess.start(); await wait(5);
+  await sess.suspend('manual');
+  const r = sess.resume();                                   // coalesces onto the running owner, which is on a cancelled attempt
+  await wait(5);
+  const connectsWhilePending = ev.filter((e) => e[0] === 'connect').length;
+  held[0].release(); await wait(10);
+  held[1]?.release(); const g = await r; await wait(10);
+  void p1; void mon;
+  check('I3 a suspend during a pending connect cancels it; the result is closed; the resume that arrived meanwhile gets ONE fresh generation after it',
+    connectsWhilePending === 1 && peers[0].closed === 1 && g === 2 && sess.state === 'active' && ev.filter((e) => e[0] === 'start').length === 1 && ev.find((e) => e[0] === 'start')[1] === 2,
+    JSON.stringify({ connectsWhilePending, closed: peers[0].closed, g, state: sess.state, ev }));
+  await sess.close();
+}
+{ // J an orderly leave still on the wire when ready returns
+  const { mon, sess, ev, held } = stubSession({ leaveMs: 150 });
+  const p1 = sess.start(); await wait(5); held[0].release(); await p1; await wait(10);
+  mon.signal('visibility-hidden');                           // orderly: leave() takes 150 ms
+  mon.signal('visibility-visible');                          // ready again at once
+  await wait(40);
+  const connectedEarly = ev.some((e) => e[0] === 'connect' && e[1] === 2);
+  await wait(200); held[1]?.release(); await wait(30);
+  const iDis = ev.findIndex((e) => e[0] === 'disconnected' && e[1] === 1), iCon = ev.findIndex((e) => e[0] === 'connect' && e[1] === 2);
+  check('J the next generation does not connect while the old one is still leaving: onDisconnected(1) precedes connect(2)',
+    connectedEarly === false && iDis >= 0 && iCon > iDis, JSON.stringify({ connectedEarly, ev }));
+  check('J the finished teardown does not write over its successor: the session ends "active" on generation 2',
+    sess.gen === 2 && sess.state === 'active' && sess.peer !== null, JSON.stringify({ gen: sess.gen, state: sess.state }));
+  await sess.close();
+}
+{ // K whenSeated across a suspend, and against a check that never answers
+  const gate = defer(); let calls = 0;
+  const { sess, held } = stubSession({ seatedCheck: () => { calls++; return gate.promise; } });
+  const p1 = sess.start(); await wait(5); held[0].release(); const g = await p1; await wait(10);
+  const w = sess.whenSeated(g, { topics: ['t'], timeoutMs: 2000 });
+  await wait(10);
+  await sess.suspend('manual', { urgent: true });            // aborts the signal and clears the peer; the generation NUMBER is unchanged
+  gate.resolve(true);                                        // the check now answers "seated"
+  const out = await w;
+  check('K precondition: the check was in flight when the suspend landed, and the generation number did not change', calls === 1 && sess.gen === g, JSON.stringify({ calls, gen: sess.gen, g }));
+  check('K a positive check that resolves after the generation ended is "aborted" and releases nothing', out.status === 'aborted' && out.seated.length === 0, JSON.stringify(out));
+  await sess.close();
+  const never = stubSession({ seatedCheck: () => new Promise(() => {}) });
+  const q1 = never.sess.start(); await wait(5); never.held[0].release(); const g2 = await q1; await wait(10);
+  const t0 = Date.now();
+  const out2 = await never.sess.whenSeated(g2, { topics: ['t'], timeoutMs: 150 });
+  check('K a seatedCheck that never answers cannot defeat the timeout: partial-timeout at about 150 ms', out2.status === 'partial-timeout' && out2.seated.length === 0 && Date.now() - t0 < 600, JSON.stringify({ out2, ms: Date.now() - t0 }));
+  await never.sess.close();
+}
+{ // L defaultSeatedCheck: what counts as evidence
+  const { defaultSeatedCheck } = await import('../src/session.js');
+  const TB = 5n;
+  const mk = (am) => ({ _requireAxonaManager: () => ({ mySubscriptions: new Set([TB]), ...am }), _resolveReadTopic: async () => ({ topicIdBig: TB }) });
+  const placeholder = { gen: null, from: null, nonce: 'aa', seq: 1, attempts: new Map(), committed: 0 };
+  const r = {
+    placeholder: await defaultSeatedCheck(mk({ _topicLifetime: true, _attach: new Map([[TB, placeholder]]) }), 't'),
+    committed: await defaultSeatedCheck(mk({ _topicLifetime: true, _attach: new Map([[TB, { ...placeholder, gen: { root: 'r', epoch: 1 }, from: 'p', committed: 1 }]]) }), 't'),
+    backupRole: await defaultSeatedCheck(mk({ _topicLifetime: true, _attach: new Map(), axonRoles: new Map([[TB, { isRoot: false }]]) }), 't'),
+    stagingRole: await defaultSeatedCheck(mk({ _topicLifetime: true, _attach: new Map(), axonRoles: new Map([[TB, { isRoot: true, staging: { corr: 'c' } }]]) }), 't'),
+    rootRole: await defaultSeatedCheck(mk({ _topicLifetime: true, _attach: new Map(), axonRoles: new Map([[TB, { isRoot: true, staging: null }]]) }), 't'),
+    offUpstream: await defaultSeatedCheck(mk({ _topicLifetime: false, _upstream: new Map([[TB, ['p']]]), _attach: new Map() }), 't'),
+    offPlaceholderOnly: await defaultSeatedCheck(mk({ _topicLifetime: false, _upstream: new Map(), _attach: new Map([[TB, placeholder]]) }), 't'),
+  };
+  check('L the attachment record peer.sub() writes BEFORE it sends the SUB is not evidence; a committed attachment with a parent and a generation is',
+    r.placeholder === false && r.committed === true && r.offPlaceholderOnly === false && r.offUpstream === true, JSON.stringify(r));
+  check('L a non-root role and a staging role are not evidence; this node as the topic\'s root is', r.backupRole === false && r.stagingRole === false && r.rootRole === true, JSON.stringify(r));
+  // On real peers, with Topic Lifetime as the kernel ships it: the SUB never leaves, so nothing can commit.
+  const c = await makePeer(); await link(c, anchor);
+  const am = c.peer._requireAxonaManager('env-fence');
+  const absent = { region: 'useast', name: `env-fence-unreachable-${Math.floor(Math.random() * 1e9)}` };
+  const tb = (await c.peer._resolveReadTopic(absent, 'env-fence')).topicIdBig;
+  am._attach.set(tb, { gen: null, from: null, nonce: 'bb', seq: 1, attempts: new Map([['bb', 1]]), committed: 0 });   // exactly what _emitSubscribe leaves before the send
+  am.mySubscriptions.set ? am.mySubscriptions.set(tb, { cbs: new Set() }) : am.mySubscriptions.add(tb);
+  const real = await defaultSeatedCheck(c.peer, absent);
+  check(`L on a real peer (topicLifetime ${am._topicLifetime ? 'armed' : 'off'}): a subscription whose SUB has not been answered is not seated`, real === false && !!am._attach.get(tb), JSON.stringify({ real }));
+  await c.peer.closeUrgent();
+}
+{ // M the adapters: a suspend clears through the adapter's own clock, and the state at attach is read
+  const { attachNode, attachBrowser } = await import('../src/runtime/EnvironmentMonitor.js');
+  const m = new EnvironmentMonitor();
+  const ready = []; m._onReady = (e) => ready.push(e.reason);
+  const off = attachNode(m, { os: { networkInterfaces: () => ({ en0: [{ internal: false }] }) }, intervalMs: 600, fastMs: 20 });
+  await wait(30);
+  m.signal('os-suspend-sleep');
+  await wait(900);                                           // one base tick (600 ms), then two fast ticks
+  off();
+  check('M attachNode: after a suspend the adapter ticks fast and the monitor stabilizes (a fixed 600 ms tick never comes within 350 ms)',
+    m.serving === true && ready.includes('stabilized'), JSON.stringify({ blocking: [...m.blocking], ready }));
+  const m2 = new EnvironmentMonitor();
+  const off2 = attachNode(m2, { os: { networkInterfaces: () => ({ lo: [{ internal: true }] }) }, intervalMs: 5000 });
+  const nodeOffline = m2.blocking.has('offline'); off2();
+  const m3 = new EnvironmentMonitor();
+  const el = () => ({ addEventListener() {}, removeEventListener() {} });
+  const off3 = attachBrowser(m3, { ...el(), navigator: { onLine: false } }, { ...el(), visibilityState: 'hidden' }, { baseMs: 5000 });
+  const browserSeeded = m3.blocking.has('hidden') && m3.blocking.has('offline'); off3();
+  check('M the state at attach is read: no interface, a hidden page and navigator.onLine false each block serving from the start',
+    nodeOffline === true && browserSeeded === true && m3.serving === false, JSON.stringify({ nodeOffline, blocking3: [...m3.blocking] }));
+}
+{ // N nothing local keeps running after closeUrgent
+  const c = await makePeer(); await link(c, anchor);
+  const am = c.peer._requireAxonaManager('env-fence');
+  c.peer._maintainCfg = c.peer._maintainCfg || {};
+  c.peer._maintainPending = false; c.peer._scheduleMaintain();
+  let flushes = 0;
+  c.peer._persist = c.peer._persist || {}; c.peer._persistDirty = c.peer._persistDirty || new Set(); c.peer._persistFlushMs = 5000;
+  c.peer._flushDirtyToPersist = async () => { flushes++; };
+  c.peer._markPersistDirty('synaptome');
+  const absent = { region: 'useast', name: `env-fence-cold-${Math.floor(Math.random() * 1e9)}` };
+  await c.peer.sub(absent, () => {}, { since: 'latest' });
+  if (!am._coldSteerGen) am._coldSteerGen = new Map();
+  if (!am._coldSteerGen.size) am._coldSteerGen.set(1n << 202n, 1);
+  const armed = { maintain: !!c.peer._maintainOnce, persist: !!c.peer._persistTimer, steer: am._coldSteerGen.size };
+  let subsAfter = 0, lookupsAfter = 0;
+  await c.peer.closeUrgent();
+  const atClose = { maintain: c.peer._maintainOnce ?? null, persist: c.peer._persistTimer ?? null };   // read at once: both timers would clear themselves by firing
+  const emit = am._emitSubscribe.bind(am); am._emitSubscribe = (...x) => { subsAfter++; return emit(...x); };
+  if (am.dht?.lookup) { const lk = am.dht.lookup.bind(am.dht); am.dht.lookup = (...x) => { lookupsAfter++; if (process.env.FENCE_TRACE) console.log(new Error('lookup-after-close').stack); return lk(...x); }; }
+  await wait(1800);                                          // past SUB_RETRY_MS (1500)
+  // the empty-root probe, driven directly on an empty root this fence makes, so the check does not depend on which random id is closer to a topic
+  const tbE = (await c.peer._resolveReadTopic({ region: 'useast', name: `env-fence-empty-${Math.floor(Math.random() * 1e9)}` }, 'env-fence')).topicIdBig;
+  const roleE = am._rootClaim.become(tbE, 'sub-terminal');
+  let tableReads = 0; const fk = am.dht.findKClosest?.bind(am.dht); if (fk) am.dht.findKClosest = (...x) => { tableReads++; return fk(...x); };
+  const before = { lookups: lookupsAfter, tableReads, burst: am._burstTimers.size };
+  await am._emptyRootProbe(tbE); am._scheduleEmptyRootProbe(tbE);
+  check('N an empty-root probe asked of the stopped manager reads no table, runs no lookup and arms no timer',
+    roleE?.isRoot === true && roleE.cache.length === 0 && lookupsAfter === before.lookups && tableReads === before.tableReads && am._burstTimers.size === before.burst, JSON.stringify({ before, lookupsAfter, tableReads, burst: am._burstTimers.size }));
+  check('N precondition: a maintain timer, a persistence timer and a cold-subscribe steer cycle were all armed at the close', armed.maintain && armed.persist && armed.steer >= 1, JSON.stringify(armed));
+  check('N closeUrgent clears the maintain and persistence timers (what the persistence timer would have written is flushed once), ends the steer cycles and marks the manager stopped',
+    atClose.maintain === null && atClose.persist === null && flushes >= 1 && am._coldSteerGen.size === 0 && am._stopped === true, JSON.stringify({ m: !!atClose.maintain, p: !!atClose.persist, flushes, steer: am._coldSteerGen.size, stopped: am._stopped }));
+  check('N 1.8 s later (past the 1.5 s steer retry) the closed peer has run no lookup and sent no SUB', subsAfter === 0 && lookupsAfter === 0, JSON.stringify({ subsAfter, lookupsAfter }));
+  // a peer whose start() never finished: stop() returns early, the manager is retired all the same
+  const d = await makePeer(); const amD = d.peer._requireAxonaManager('env-fence');
+  d.peer._started = false; amD.start?.();
+  const tickArmed = !!amD._timer;
+  await d.peer.closeUrgent();
+  check('N closeUrgent on a peer that never finished start() still stops the manager\'s tick', tickArmed && amD._timer == null && amD._stopped === true, JSON.stringify({ tickArmed, timer: !!amD._timer, stopped: amD._stopped }));
+}
+{ // O leave(): a failed handoff says so; the race's losing timer is cancelled; a cut-off handoff ends
+  const mk = async (handoff) => { const x = await makePeer(); await link(x, anchor); const am = x.peer._requireAxonaManager('env-fence'); am.axonRoles.set(1n << 203n, { cache: [], isRoot: true }); if (handoff) am.pubsubLeaveHandoff = handoff; return { x, am }; };
+  const a = await mk(() => Promise.reject(new Error('boom')));
+  const ra = await a.x.peer.leave({ drain: false, notify: false, timeoutMs: 0 });
+  check('O a handoff that throws is reported "failed" with its error, never "completed"', ra.handoff === 'failed' && /boom/.test(ra.handoffError || ''), JSON.stringify(ra));
+  // the losing timer: the handoff finishes at once, and the 2.1 s bound must not stay armed
+  const b = await mk(() => Promise.resolve());
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout; const live = new Set();
+  globalThis.setTimeout = (fn, ms, ...r) => { const t = realSet(() => { live.delete(t); fn(...r); }, ms); if (ms >= 2000) live.add(t); return t; };
+  globalThis.clearTimeout = (t) => { live.delete(t); return realClear(t); };
+  let rb; try { rb = await b.x.peer.leave({ drain: false, notify: false, timeoutMs: 0 }); } finally { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; }
+  const left = live.size; for (const t of live) realClear(t);
+  check('O when the handoff wins the race, the 2.1 s bound it raced is cancelled: no long timer is left armed', rb.handoff === 'completed' && left === 0, JSON.stringify({ rb, left }));
+  // the real handoff, told to end. The role is made here, so the scene does
+  // not depend on which of two random ids is closer to the topic.
+  const c = await makePeer(); await link(c, anchor);
+  const amC = c.peer._requireAxonaManager('env-fence');
+  const Tc = { region: 'useast', name: `env-fence-handoff-${Math.floor(Math.random() * 1e9)}` };
+  const tbC = (await c.peer._resolveReadTopic(Tc, 'env-fence')).topicIdBig;
+  const roleC = amC._rootClaim.become(tbC, 'sub-terminal');
+  amC._cachePush(roleC, { msgId: 'e'.repeat(64), publishTs: Date.now(), json: '{"k":1}', seq: 1 });
+  const run = async (abortAfterMs) => {
+    let pushes = 0;
+    amC.dht.findKClosest = async () => { await wait(60); return [anchor.hex]; };   // an heir exists, found after 60 ms
+    amC.dht.lookup = async () => { await wait(60); return { path: [anchor.hex] }; };
+    amC._syncPush = () => { pushes++; return Promise.resolve(); };
+    const t0 = Date.now();
+    const hp = amC.pubsubLeaveHandoff();
+    if (abortAfterMs !== null) { await wait(abortAfterMs); amC._leaveHandoffAbort = true; }
+    await hp;
+    return { pushes, ms: Date.now() - t0 };
+  };
+  const control = await run(null), cutRun = await run(10);
+  check('O precondition: left alone, the real handoff resolves the heir and pushes to it', roleC.isRoot === true && roleC.cache.length === 1 && control.pushes >= 1, JSON.stringify({ control }));
+  check('O the same handoff, cut off while resolving its heir, ENDS: no push is sent and it returns well inside the retry rounds it would have run',
+    cutRun.pushes === 0 && cutRun.ms < control.ms, JSON.stringify({ control, cutRun }));
+  const hard = await mk(() => new Promise(() => {}));
+  let flagAtStop = null; const st = hard.am.stop.bind(hard.am); hard.am.stop = () => { if (flagAtStop === null) flagAtStop = hard.am._leaveHandoffAbort === true; return st(); };
+  hard.am._leaveHandoffAbort = false;
+  await hard.x.peer.leave({ drain: false, notify: false, hardDeadlineMs: 100 });
+  check('O leave({ hardDeadlineMs }) tells a handoff it cut off to end AT the cut-off, before the manager stops', flagAtStop === true, String(flagAtStop));
+  await c.peer.closeUrgent();
 }
 
 await session.close();

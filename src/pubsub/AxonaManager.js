@@ -1703,7 +1703,7 @@ export class AxonaManager {
     this._coldSteerGen.set(topicBig, gen);
     const mine = () => this._coldSteerGen.get(topicBig) === gen;        // false once superseded/released
     const release = () => { if (mine()) this._coldSteerGen.delete(topicBig); };
-    const wants = () => this.mySubscriptions.has(topicBig) || this._hostedTopics.has(topicBig) || this._backupTopics.has(topicBig);
+    const wants = () => !this._stopped && (this.mySubscriptions.has(topicBig) || this._hostedTopics.has(topicBig) || this._backupTopics.has(topicBig));
     const reschedule = (n) => {
       if (n + 1 < SUB_RETRY_TRIES && wants() && mine()) { const t = setTimeout(() => attempt(n + 1), SUB_RETRY_MS); if (t && typeof t.unref === 'function') t.unref(); }
       else release();                                                   // budget spent / unsubscribed / superseded → free the cycle
