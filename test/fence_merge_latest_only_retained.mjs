@@ -371,6 +371,18 @@ const body = async (k, ts) => { const env = await buildEnvelope({ topic: mDesc, 
       check('CV the deletion would remove A\'s only cover, so the round is acked SHORT and NO marker is applied: B intact, no tombstone, no delete fanned out, L keeps custody (r6: deletion applied, then short, neither snapshot held)',
         acked?.full === false && kills === 0 && delFans === 0 && S.wRole.cacheIds.has(B) && !S.wRole.tombstones.has(B) && S.lRole.isRoot === true && S.lRole.cacheIds.has(A),
         JSON.stringify({ acked, kills, delFans, hasB: S.wRole.cacheIds.has(B), tomb: S.wRole.tombstones.has(B), lRoot: S.lRole.isRoot }));
+      // RECOVERY (Aster 1ec45a69): the pair stays two-rooted only while B is A's
+      // only cover. A retry on unchanged inputs is short again; a NEW snapshot C
+      // at W covers A, the deletion of B no longer removes a cover, and the next
+      // merge completes with no signed proof for B.
+      S.fab.clock += 60_000; await S.trigger();
+      const again = S.logs(S.W, 'merge-acked');
+      check('CV retry on unchanged inputs: short again, B still intact, L still root', again.length >= 2 && again.at(-1).ctx.full === false && kills === 0 && S.wRole.cacheIds.has(B) && S.lRole.isRoot === true, JSON.stringify({ n: again.length, last: again.at(-1)?.ctx }));
+      const C = await S.stamp(S.W, 3);
+      S.fab.clock += 60_000; await S.trigger();
+      const third = S.logs(S.W, 'merge-acked').at(-1)?.ctx;
+      check('CV recovery: once W holds a newer snapshot C, the next merge is FULL, W holds C, and L demotes',
+        third?.full === true && S.wRole.cacheIds.has(C) && S.lRole.isRoot === false, JSON.stringify({ third, hasC: S.wRole.cacheIds.has(C), lRoot: S.lRole.isRoot, n: S.logs(S.W, 'merge-acked').length }));
     } else {
       check('CV control: with the deletion carried as a signed kill the same round is full, as before (the verified retraction path is separate)',
         acked?.full === true && S.lRole.isRoot === false, JSON.stringify({ acked, lRoot: S.lRole.isRoot, hasB: S.wRole.cacheIds.has(B), tomb: S.wRole.tombstones.has(B) }));
