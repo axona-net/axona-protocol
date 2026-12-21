@@ -1089,14 +1089,16 @@ export const wireHandlersMethods = {
     // impossible by design (a PUB carries no return address — publisher
     // location privacy), so echoes are the only confirmation signal.
     this._confirmPending(role.topicId, m.msgId);
-    // 4.174.0 (Orion 2febed42 A, Aster eefe84db): a latest-only body older than
-    // the newest held was NOT cached. It stops here: no fan-out and no app
-    // delivery of a stale value over the newer one already sent, and lastTs and
-    // seq do not move (both are already at or above it, since a newer body is
-    // held). The pending confirm above stays: the body did reach a holder.
-    if (pushed === 'superseded') return 'superseded';
     if (m.publishTs > role.lastTs) role.lastTs = m.publishTs;            // continue stamping above recovered history
     if (Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;   // recover dense counter → a new root continues it
+    // 4.174.0 (Orion 2febed42 A, Aster eefe84db): a latest-only body older than
+    // the newest held was NOT cached. It stops here: no fan-out and no app
+    // delivery of a stale value over the newer one already sent. The high-water
+    // marks above DO move first (Aster 6c0f7582): two roots stamp independent
+    // counters before a merge, so an older snapshot can carry the higher seq,
+    // and the next publish here must stamp above it. The pending confirm above
+    // stays: the body did reach a holder.
+    if (pushed === 'superseded') return 'superseded';
     this._fanout(role, { json: m.json, publishTs: m.publishTs, msgId: m.msgId, seq: m.seq }, null);
     this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq);
     return 'held';
@@ -1462,9 +1464,15 @@ export const wireHandlersMethods = {
         }
         const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq });
         // 4.174.0 (Orion 2febed42 B, Aster eefe84db): a latest-only body older
-        // than the newest held was not cached. Keep the edge receipt; send it on
-        // to no child and to no app, and leave seq where it is.
-        if (pushed === 'superseded') { this._edgeRecv(m.msgId, lc(payload.from)); continue; }
+        // than the newest held was not cached. Keep the edge receipt and the
+        // seq high-water (Aster 6c0f7582: an older snapshot from another root can
+        // carry the higher counter); send it on to no child and to no app.
+        // The same gate as the ordinary path below: a body whose tombstone stands
+        // moves no counter.
+        if (pushed === 'superseded') {
+          if (!tv && Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;
+          this._edgeRecv(m.msgId, lc(payload.from)); continue;
+        }
         if (tv) {                                        // a tombstone stood: it falls only with a cached body (Orion D3)
           if (!role.cacheIds.has(m.msgId)) continue;     // not cached: no fan-out, no app delivery, the tombstone stands
           this._tombstoneCommit(role, m.msgId, tv);

@@ -29,10 +29,16 @@
 //       delivery, the edge receipt kept, seq unchanged.
 //   [G] a replicate push: a VERIFIED superseded snapshot is retained while the
 //       newer is held; an older item that fails verification is not.
+//   [H] (Aster 6c0f7582) two roots stamp independent counters; the OLDER
+//       snapshot carries the higher seq. It goes nowhere, W's seq rises to it,
+//       and W's next publish stamps above it. [F] also checks a relay's seq
+//       follows a superseded body with a higher seq.
 //
 // Mutants (each red): drop covered(id) → A, E; do not pin the cover → E; let
 // _ingestStamped fan out a superseded body → A, E, G; let _onDeliver fan it out
-// → F; drop the verified-superseded set in _replicaRetained → G.
+// → F; drop the verified-superseded set in _replicaRetained → G; move the seq
+// high-water below the early return in _ingestStamped → H; drop it in the
+// relay's superseded branch → F.
 // Run: node test/fence_merge_latest_only_retained.mjs
 // =====================================================================
 import { splitScene } from './lib/mergeFixture.mjs';
@@ -59,8 +65,9 @@ const METRIC = (tag) => `${METRIC_NAMESPACE}${'0'.repeat(60)}${tag}`;   // isMet
  * beforeIngest(S) runs once, just before W ingests L's first data frame.
  * W's fan-out and app delivery are recorded by msgId from the trigger on.
  */
-async function scene(name, order, lose = () => {}, beforeIngest = null) {
+async function scene(name, order, lose = () => {}, beforeIngest = null, lSeqBase = 0) {
   const S = await splitScene(name);
+  if (lSeqBase) S.lRole.seq = lSeqBase;   // L's root has stamped more than W's: its counter runs ahead
   let lBody, wBody;
   if (order === 'l-older') { lBody = await S.stamp(S.Ln, 1); wBody = await S.stamp(S.W, 2); }
   else { wBody = await S.stamp(S.W, 1); lBody = await S.stamp(S.Ln, 2); }
@@ -144,6 +151,20 @@ async function scene(name, order, lose = () => {}, beforeIngest = null) {
     !!atAck && atAck.pinned === true && atAck.survived === true, JSON.stringify(atAck));
 }
 
+{ // H — the older snapshot carries the HIGHER seq (Aster 6c0f7582)
+  let lSeq = null;
+  const { S, lBody, wBody, acked, fanned, delivered } = await scene(METRIC('h1'), 'l-older', () => {}, (S) => { lSeq = S.lRole.cache.at(-1)?.seq ?? null; }, 40);
+  const wSeqAtW = S.wRole.cache.find((c) => c.msgId === wBody)?.seq;
+  check('H precondition: two roots stamped independent counters, the OLDER snapshot carries the higher seq',
+    Number.isFinite(lSeq) && Number.isFinite(wSeqAtW) && lSeq > wSeqAtW && !!acked && acked.full === true, JSON.stringify({ lSeq, wSeqAtW, acked }));
+  check('H the superseded snapshot goes to no child and no app, and W\'s seq high-water rises to it',
+    !fanned.includes(lBody) && !delivered.includes(lBody) && S.wRole.seq >= lSeq, JSON.stringify({ wSeq: S.wRole.seq, lSeq }));
+  const next = await S.stamp(S.W, 3);
+  const nSeq = S.wRole.cache.find((c) => c.msgId === next)?.seq;
+  check('H W\'s next publish stamps above every seq it admitted (no reused or backward cursor)',
+    Number.isFinite(nSeq) && nSeq > lSeq && nSeq > wSeqAtW, JSON.stringify({ nSeq, lSeq, wSeqAtW }));
+}
+
 const author = await createAuthorIdentity();
 const nowRef = { t: 1_700_000_000_000 };
 const mkDht = (self) => ({ verdictsSupported: true, getSelfId: () => self, onRoutedMessage: () => {}, routeMessage: async () => ({ consumed: true }), neighbors: () => [], bridgeId: () => null });
@@ -167,6 +188,10 @@ const body = async (k, ts) => { const env = await buildEnvelope({ topic: mDesc, 
   check('F a relay sends an older DELIVER to no child and no app, keeps the edge receipt, and leaves seq',
     !fanned.includes(older.msgId) && !delivered.includes(older.msgId) && edges.includes(older.msgId) && role.seq === 2 && role.cacheIds.has(newer.msgId) && !role.cacheIds.has(older.msgId),
     JSON.stringify({ fanned: fanned.length, delivered: delivered.length, edges: edges.length, seq: role.seq }));
+  const olderHi = await body(9, nowRef.t - 4_000);   // older than the held snapshot, from a root whose counter ran ahead
+  await R._onDeliver({ topicId: idHex(MT), msgs: [olderHi] }, { targetId: R.nodeId });
+  check('F a relay\'s seq high-water follows a superseded body that carries a higher seq; still no fan-out, no app delivery',
+    role.seq === 9 && !fanned.includes(olderHi.msgId) && !delivered.includes(olderHi.msgId) && edges.includes(olderHi.msgId), JSON.stringify({ seq: role.seq }));
 }
 
 { // G — a replicate push carrying a superseded snapshot (Orion 2febed42 C, Aster eefe84db)
