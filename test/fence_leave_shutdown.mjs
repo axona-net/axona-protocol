@@ -277,12 +277,14 @@ for (const urgent of [false, true]) {
 }
 
 console.log('\n[H] a connect cancelled before adoption still owns what it built');
-const makeWire = async ({ failStop = false, stopDelayMs = 0 } = {}) => {
+const makeWire = async ({ failStop = false, stopDelayMs = 0, hold = false, startThrows = false } = {}) => {
   const identity = await createNodeIdentity({ lat: 40.7, lng: -74.0, extractable: false });
   const transport = simTransport({ network: net, identity, heartbeatMs: 0 });
-  const ctl = { failStop, stopCalls: 0 };
+  const ctl = { failStop, stopCalls: 0, hold: null, release: null };
+  if (hold) ctl.hold = new Promise((res) => { ctl.release = res; });     // the stop waits here until the test releases it, with an error or without
+  if (startThrows) { const realStart = transport.start.bind(transport); transport.start = async (...a) => { await realStart(...a); throw new Error('start failed after it registered'); }; }
   const realStop = transport.stop.bind(transport);
-  transport.stop = async () => { ctl.stopCalls++; if (ctl.failStop) { if (ctl.failStop === 'once') ctl.failStop = false; throw new Error('transport would not stop'); } if (stopDelayMs) await wait(stopDelayMs); await realStop(); };
+  transport.stop = async () => { ctl.stopCalls++; if (ctl.hold) { const h = ctl.hold; ctl.hold = null; const err = await h; if (err) throw err; } if (ctl.failStop) { if (ctl.failStop === 'once') ctl.failStop = false; throw new Error('transport would not stop'); } if (stopDelayMs) await wait(stopDelayMs); await realStop(); };
   return { identity, transport, ctl };
 };
 const SLOW = { minPeers: 5, timeoutMs: 20_000, pollMs: 37 };   // generation 1 sits in peer.ready(): nobody to meet
@@ -311,12 +313,12 @@ const QUICK = { minPeers: 0, timeoutMs: 50 };
       && e3?.code === 'MESH_UNREACHABLE' && e3.closed === false && typeof e3.cleanup === 'function' && e3again?.closed === true && reg() - before === 0,
     JSON.stringify({ e1: { name: e1?.name, closed: e1?.closed, closeError: e1?.closeError, cleanup: typeof e1?.cleanup }, stillThere, again, e2: { name: e2?.name, closed: e2?.closed, keys: Object.keys(e2 || {}) }, e3: { code: e3?.code, closed: e3?.closed }, e3again, reg: reg() - before }));
 }
-const rigDial = async (first) => {
+const rigDial = async (first, { cancelSettleMs = 5_000 } = {}) => {
   const wires = [], ev = [], disc = [], closeErr = [], started = [];
   const base = reg(); let maxReg = 0;
   const sampler = setInterval(() => { maxReg = Math.max(maxReg, reg() - base); }, 5);
   const session = createManagedSession({
-    monitor: new EnvironmentMonitor(), backoffMinMs: 5, backoffMaxMs: 10, flapWindowMs: 0, cancelSettleMs: 5_000,
+    monitor: new EnvironmentMonitor(), backoffMinMs: 5, backoffMaxMs: 10, flapWindowMs: 0, cancelSettleMs,
     connect: async ({ gen, signal }) => {
       const w = await makeWire(wires.length === 0 ? first : {}); wires.push(w); ev.push(`connect:${gen}`);
       const res = await connect({ nodeIdentity: w.identity, transport: w.transport, author: false, signal, ...(wires.length === 1 ? { ready: SLOW } : { allowBridgeOnly: true, ready: QUICK }) });
@@ -384,6 +386,93 @@ const rigDial = async (first) => {
     refused.g1 === null && refused.closeErr.length === 1 && refused.closeErr[0].join() === 'connect-not-adopted,false' && refused.state === 'close-failed' && refused.registered === 1 && refused.unclosed === true
       && g2 === 2 && n === 2 && reg() - base === 1 && s2.state === 'active' && s2.unclosed === null, JSON.stringify({ refused, g2, n, registered: reg() - base, state: s2.state }));
   await s2.close();
+}
+
+console.log('\n[H, r7] closure UNKNOWN holds the slot; every failure after allocation is closed (Aster 647542e2)');
+for (const late of ['success', 'failure']) {
+  const r = await rigDial({ hold: true }, { cancelSettleMs: 150 });     // the stop outlasts the 150 ms the slot waits
+  await r.session.suspend('manual');
+  const g1 = await r.first$;
+  const t0 = Date.now(); const blocked1 = await r.session.resume(); const waited = Date.now() - t0;
+  const blocked2 = await r.session.resume(); await wait(20);
+  const held = { g1, blocked1, blocked2, waited, connects: r.wires.length, registered: r.regNow(), max: r.maxReg(), state: r.session.state, unclosed: r.session.unclosed,
+    errs: r.closeErr.map((e) => [e.sessionGen, e.report?.unsettled === true, e.attempts]), started: r.started.length, disc: r.disc.length };
+  check(`H7 (${late}) the real connect cancelled in peer.ready(), its transport stop still pending past cancelSettleMs (150 ms): the slot waits that long, then says closure is UNKNOWN (onCloseError unsettled, close-failed) and is HELD. Two resumes dial nothing; one transport registered, never two; nothing adopted, no onDisconnected`,
+    held.g1 === null && held.blocked1 === null && held.blocked2 === null && held.waited >= 130 && held.connects === 1 && held.registered === 1 && held.max === 1 && held.state === 'close-failed' && held.unclosed?.gen === 1
+      && held.errs.length >= 2 && held.errs.every((e) => e[0] === 1 && e[1] === true) && held.started === 0 && held.disc === 0, JSON.stringify(held));
+  if (late === 'success') {
+    r.wires[0].ctl.release(null);                                 // the stop completes at last
+    await wait(40);
+    const [a, b] = await Promise.all([r.session.resume(), r.session.resume()]); await wait(30);
+    const ok = { a, b, connects: r.wires.length, registered: r.regNow(), max: r.maxReg(), state: r.session.state, gen: r.session.gen, unclosed: r.session.unclosed, disc: r.disc.length, started: r.started };
+    check('H8 LATE SUCCESS: once the held stop completes, the next resume reads the close as confirmed and exactly ONE replacement connects (two concurrent resumes): generation 2 active, one transport registered, never two at any sample, no onDisconnected for the unadopted generation',
+      ok.a === 2 && ok.b === 2 && ok.connects === 2 && ok.registered === 1 && ok.max === 1 && ok.state === 'active' && ok.gen === 2 && ok.unclosed === null && ok.disc === 0 && ok.started.join() === '2', JSON.stringify(ok));
+    r.end(); await r.session.close();
+  } else {
+    r.wires[0].ctl.failStop = true;
+    r.wires[0].ctl.release(new Error('stop failed late'));        // the held stop ENDS, with an error, before it unregisters
+    await wait(40);
+    const still = await r.session.resume(); await wait(20);
+    const lateFail = { still, connects: r.wires.length, registered: r.regNow(), max: r.maxReg(), state: r.session.state, last: r.closeErr.at(-1)?.report, unsettledNow: r.closeErr.at(-1)?.report?.unsettled === true };
+    await r.session.close();
+    const closedWhileHeld = { state: r.session.state, registered: r.regNow() };
+    check('H9 LATE FAILURE: the held stop ends with an error. The next resume reads a close that FAILED (no longer "unsettled", the real error), still dials nothing, still one registered. close() on that session ends close-failed with the transport still registered: it does not say closed',
+      lateFail.still === null && lateFail.connects === 1 && lateFail.registered === 1 && lateFail.max === 1 && lateFail.state === 'close-failed' && lateFail.unsettledNow === false && lateFail.last?.closed === false && /stop/.test(String(lateFail.last?.closeError))
+        && closedWhileHeld.state === 'close-failed' && closedWhileHeld.registered === 1, JSON.stringify({ lateFail, closedWhileHeld }));
+    r.wires[0].ctl.failStop = false;
+    await r.session.close();
+    check('H10 and the retry after it can stop: close() asks the retained cleanup again, it closes, the session ends closed with nothing registered, and still no onDisconnected was ever fired for the unadopted generation',
+      r.session.state === 'closed' && r.regNow() === 0 && r.session.unclosed === null && r.disc.length === 0, JSON.stringify({ state: r.session.state, registered: r.regNow(), disc: r.disc.length }));
+    r.end();
+  }
+}
+{ // an exception AFTER allocation that is not an abort, and one BEFORE anything is allocated
+  const before = reg();
+  const bad = await makeWire({ startThrows: true, failStop: true });
+  let e1 = null; try { await connect({ nodeIdentity: bad.identity, transport: bad.transport, author: false, ready: QUICK }); } catch (e) { e1 = e; }
+  const left = reg() - before;
+  bad.ctl.failStop = false;
+  const again = await e1.cleanup(); const again2 = await e1.cleanup();
+  const good = await makeWire({ startThrows: true });
+  let e2 = null; try { await connect({ nodeIdentity: good.identity, transport: good.transport, author: false, ready: QUICK }); } catch (e) { e2 = e; }
+  let e3 = null; try { await connect({ author: false }); } catch (e) { e3 = e; }                       // no location, no identity: nothing is ever built
+  const pre = new AbortController(); pre.abort();
+  const w4 = await makeWire();
+  let e4 = null; try { await connect({ nodeIdentity: w4.identity, transport: w4.transport, author: false, signal: pre.signal }); } catch (e) { e4 = e; }
+  check('H11 transport.start() registers and then throws, with NO abort: connect() rethrows the ORIGINAL error carrying allocated true, closed false, the close error and a cleanup, and the transport is still registered; cleanup() once it can stop closes it (and asked twice, stops it once). The same failure with a transport that stops carries closed true and leaves nothing registered. A failure BEFORE anything is allocated (no identity; a signal already aborted) carries allocated false, closed true and no cleanup',
+    e1?.message === 'start failed after it registered' && e1.allocated === true && e1.closed === false && e1.closeError === 'transport would not stop' && typeof e1.cleanup === 'function' && left === 1 && again.closed === true && again2.closed === true && bad.ctl.stopCalls === 2
+      && e2?.message === 'start failed after it registered' && e2.allocated === true && e2.closed === true && !('cleanup' in e2)
+      && e3 instanceof TypeError && e3.allocated === false && e3.closed === true && !('cleanup' in e3)
+      && e4?.name === 'AbortError' && e4.allocated === false && e4.closed === true && reg() - before === 0,
+    JSON.stringify({ e1: { m: e1?.message, allocated: e1?.allocated, closed: e1?.closed, closeError: e1?.closeError }, left, again, stopCalls: bad.ctl.stopCalls, e2: { allocated: e2?.allocated, closed: e2?.closed }, e3: { n: e3?.name, allocated: e3?.allocated, closed: e3?.closed }, e4: { n: e4?.name, allocated: e4?.allocated }, reg: reg() - before }));
+}
+{ // the session, with a connect that throws after allocation and no abort
+  const wires = [], closeErr = [], disc = []; const base = reg(); let maxReg = 0;
+  const sampler = setInterval(() => { maxReg = Math.max(maxReg, reg() - base); }, 5);
+  const session = createManagedSession({
+    monitor: new EnvironmentMonitor(), backoffMinMs: 5, flapWindowMs: 0,
+    connect: async ({ signal }) => {
+      const w = await makeWire(wires.length === 0 ? { startThrows: true, failStop: true } : {}); wires.push(w);
+      return (await connect({ nodeIdentity: w.identity, transport: w.transport, author: false, signal, allowBridgeOnly: true, ready: QUICK })).peer;
+    },
+    onStopSubscriptions: () => {}, onStartSubscriptions: async () => {}, onDisconnected: (e) => disc.push(e), onCloseError: (e) => closeErr.push(e),
+  });
+  let thrown = null; try { await session.start(); } catch (e) { thrown = e; }
+  const failed = { msg: thrown?.message, state: session.state, unclosed: session.unclosed, registered: reg() - base, closeErr: closeErr.map((e) => [e.reason, e.report?.closed]) };
+  const blocked = await session.start();
+  wires[0].ctl.failStop = false;
+  const g = await session.start(); await wait(30);
+  maxReg = Math.max(maxReg, reg() - base); clearInterval(sampler);
+  check('H12 in a session: start() REJECTS to its caller with the original error, and the session does not read disconnected: close-failed, cleanup retained, one transport registered. The next start dials nothing. Once it can stop, the next start closes it and connects ONE generation; never two registered',
+    failed.msg === 'start failed after it registered' && failed.state === 'close-failed' && failed.unclosed?.gen === 1 && failed.registered === 1 && failed.closeErr[0]?.join() === 'connect-failed,false'
+      && blocked === null && wires.length === 2 && g === 2 && session.state === 'active' && reg() - base === 1 && maxReg === 1 && disc.length === 0,
+    JSON.stringify({ failed, blocked, wires: wires.length, g, state: session.state, registered: reg() - base, maxReg }));
+  await session.close();
+  const s3 = createManagedSession({ monitor: new EnvironmentMonitor(), backoffMinMs: 5, flapWindowMs: 0, connect: async () => (await connect({ author: false })).peer, onStopSubscriptions: () => {}, onStartSubscriptions: async () => {}, onCloseError: (e) => closeErr.push(['s3', e]) });
+  let t3 = null; try { await s3.start(); } catch (e) { t3 = e; }
+  check('H13 a connect that fails BEFORE allocation leaves the slot free: start() rejects with it, nothing is retained, the state is disconnected, no close failure is surfaced',
+    t3 instanceof TypeError && t3.allocated === false && s3.unclosed === null && s3.state === 'disconnected' && !closeErr.some((e) => Array.isArray(e) && e[0] === 's3'), JSON.stringify({ n: t3?.name, allocated: t3?.allocated, state: s3.state }));
+  await s3.close();
 }
 
 clearInterval(keepAlive); clearTimeout(watchdog);

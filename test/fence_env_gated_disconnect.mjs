@@ -290,10 +290,12 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   });
   const t0 = Date.now(); const g1 = await sess.start(); const ms = Date.now() - t0;
   const t1 = Date.now(); const g2 = await sess.start(); const ms2 = Date.now() - t1; await wait(10);
-  check('I4 a connect that never returns and ignores its signal is given up at connectTimeoutMs; the slot then waits cancelSettleMs (120 ms) for it to settle, SAYS it did not (onCloseError unsettled, history), and the next start connects: re-entry is not stranded',
-    g1 === null && ms >= 70 && ms < 600 && ms2 >= 100 && ms2 < 900 && g2 === 2 && sess.state === 'active' && sess.cancelledConnects === 1 && sess.history.some((h) => h.reason === 'connect-timeout')
-      && sess.history.some((h) => h.reason === 'cancelled-connect-unsettled') && ev.some((e) => e[0] === 'close-error' && e[1] === 1 && e[2] === true) && sess.unclosed === null,
-    JSON.stringify({ g1, ms, ms2, g2, state: sess.state, ev, hist: sess.history.map((h) => h.reason) }));
+  const g3 = await sess.start(); await wait(10);
+  // r7 (Aster 647542e2, superseding 9b9ca81a b for an unaccounted transport): a deadline cannot prove it is gone.
+  check('I4 a connect that never returns and ignores its signal is given up at connectTimeoutMs for its caller; the slot waits cancelSettleMs (120 ms), then SAYS closure is unknown (onCloseError unsettled, state close-failed) and is HELD: the next start and the one after dial NOTHING',
+    g1 === null && ms >= 70 && ms < 600 && ms2 >= 100 && ms2 < 900 && g2 === null && g3 === null && calls === 1 && sess.state === 'close-failed' && sess.unclosed?.gen === 1 && sess.cancelledConnects === 1
+      && sess.history.some((h) => h.reason === 'connect-timeout') && ev.filter((e) => e[0] === 'close-error' && e[1] === 1 && e[2] === true).length >= 2 && !ev.some((e) => e[0] === 'start'),
+    JSON.stringify({ g1, ms, ms2, g2, g3, calls, state: sess.state, unclosed: sess.unclosed, ev, hist: sess.history.map((h) => h.reason) }));
   await sess.close();
 }
 { // P (r3, Aster 9b9ca81a) start() and resume() on an ACTIVE session make no second peer

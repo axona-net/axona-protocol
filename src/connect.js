@@ -156,7 +156,7 @@ async function waitForLiveBind(transport, deadline, pollMs = 250, signal = undef
  *   disconnect: () => Promise<void>,
  * }>}
  */
-export async function connect({
+async function connectBuilt({
   bridge,
   location,
   author = true,
@@ -168,7 +168,7 @@ export async function connect({
   web = {},
   frameRegistry = false,
   signal,
-} = {}) {
+} = {}, built = { allocated: false }) {
   // Cancellation (Environment-Gated Disconnect: a session whose environment
   // changes mid-connect must not be left holding a half-built node). An
   // aborted `signal` rejects connect() with an AbortError AT ONCE, and what
@@ -248,6 +248,7 @@ export async function connect({
   //    early (e.g. minPeers satisfied instantly by bridge announcements) leaves
   //    the remainder for channels to bind; ready() exhausting it leaves none.
   //    No grace period, no silent extension of caller timeouts.
+  built.allocated = true;                                   // from here a failure has something to close
   let onAbort = null;
   const aborting = signal ? new Promise((_, reject) => { onAbort = () => reject(abortError()); signal.addEventListener('abort', onAbort, { once: true }); }) : null;
   aborting?.catch(() => {});
@@ -263,7 +264,9 @@ export async function connect({
   // Before r6 both failures were swallowed here: a cancelled connect whose
   // transport would not stop rejected with a bare AbortError, and its caller
   // dialled a replacement beside it.
+  let builtClosed = false;                                  // once the close is confirmed it is never asked again
   const closeBuilt = async () => {
+    if (builtClosed) return { closed: true };
     let closed = true, closeError = null;
     try {
       if (typeof peer.closeUrgent === 'function') {
@@ -271,6 +274,7 @@ export async function connect({
         if (report && report.closed === false) { closed = false; closeError = report.closeError ?? 'the transport did not confirm its stop'; }
       } else { await peer.stop?.(); await transport.stop?.(); }
     } catch (err) { closed = false; closeError = String(err?.message || err); }
+    if (closed) builtClosed = true;
     return closed ? { closed: true } : { closed: false, closeError };
   };
   const withClosure = (err, report) => {
@@ -324,16 +328,15 @@ export async function connect({
   if (status && liveMesh === 0) {
     if (!allowBridgeOnly) {
       const waitedMs = Date.now() - meshWaitStart;
-      // Tear down what we built so a thrown connect() never leaks a live socket,
-      // and say on the error whether it closed.
-      const closure = await closeBuilt();
-      throw withClosure(new MeshUnreachableError(
+      // What was built is torn down by the ONE catch below, like every other
+      // failure after allocation, and the error says whether it closed.
+      throw (new MeshUnreachableError(
         ErrorCodes.MESH_UNREACHABLE,
         `connect: no live WebRTC peers after ${waitedMs}ms — reached the bridge ` +
         `but formed no peer mesh (your network may block WebRTC). Pass ` +
         `{ allowBridgeOnly: true } to run bridge-only with reduced resilience.`,
         { context: { peers: liveMesh, synapses: status.peers, ms: waitedMs, reason: status.reason, bridge: bridge ?? null } },
-      ), closure);
+      ));
     }
     // Opted in: mark the status so the app can see the node came up bridge-only,
     // and log it so it is never silent (GH #46: "nothing is logged"). The peer is
@@ -376,10 +379,34 @@ export async function connect({
   return { peer, author: authorIdentity, nodeIdentity, transport, status, disconnect };
   } catch (e) {
     releaseAbort();
-    if (signal?.aborted) {
-      const closure = await closeBuilt();
-      throw withClosure(e?.name === 'AbortError' ? e : abortError(), closure);
-    }
+    // EVERY exception after allocation comes through here: an abort, no mesh,
+    // a transport.start() that registered and then threw, a peer.start() that
+    // threw. Until r7 only an abort (and the no-mesh throw, by its own call)
+    // closed what was built; any other exception was rethrown bare and left a
+    // registered transport behind (Aster 647542e2). The ORIGINAL error is
+    // rethrown, carrying the closure report and, on failure, the retry handle.
+    let original = signal?.aborted ? (e?.name === 'AbortError' ? e : abortError()) : e;
+    if (original === null || (typeof original !== 'object' && typeof original !== 'function')) original = new Error(String(original));
+    const closure = await closeBuilt();
+    try { original.allocated = true; } catch { /* frozen */ }
+    throw withClosure(original, closure);
+  }
+}
+
+/**
+ * connect(): see connectBuilt above for the options and the result. This
+ * wrapper adds one thing. An error thrown BEFORE anything was allocated (a bad
+ * option, an identity that could not be minted, a signal already aborted)
+ * carries `allocated: false` and `closed: true`: explicit word that there is
+ * nothing to close. An error thrown after allocation carries `allocated: true`
+ * and the closure report (`closed`, and on failure `closeError` and `cleanup`).
+ */
+export async function connect(options = {}) {
+  const built = { allocated: false };
+  try { return await connectBuilt(options, built); }
+  catch (e) {
+    if (!built.allocated && e !== null && typeof e === 'object') { try { e.allocated = false; e.closed = true; } catch { /* frozen */ } }
     throw e;
   }
 }
+

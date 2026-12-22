@@ -176,11 +176,16 @@ export function createManagedSession({
   //   - it rejected saying `closed: false` with a `cleanup` (connect() does):
   //     the cleanup is kept as the retry handle;
   //   - it rejected with nothing built, or already closed: the slot is free;
-  //   - it has NOT settled within cancelSettleMs: nothing is known to be built
-  //     and nothing can be asked to close. That is recorded and surfaced, and
-  //     the slot is released (a connector that ignores its signal for ever must
-  //     not strand re-entry: Aster 9b9ca81a b). Its late result is still closed
-  //     when it arrives, and a failed late close is retained then.
+  //   - it has NOT settled within cancelSettleMs: its closure is UNKNOWN. That
+  //     is surfaced (close-failed, `unsettled`) and the slot is HELD: the dial
+  //     stays this generation's to account for, and nothing is dialled beside a
+  //     transport nobody can vouch for. A deadline cannot prove it is gone
+  //     (Aster 647542e2, superseding the r3 re-entry rule for this case). When
+  //     the dial does settle, its close is read like any other; a late close
+  //     that fails keeps its retry handle.
+  // A connector that REJECTS has returned control, and its rejection is its
+  // word: `closed: false` with a `cleanup` is retained; anything else is taken
+  // as "nothing is left". connect() says which on every error it throws.
   function ownUnadopted(gen, why, settlement) {
     const closeOutcome = async (o) => {
       if (o && o.peer) return { report: await closeAgain(o.peer), close: () => closeAgain(o.peer) };
@@ -202,11 +207,22 @@ export function createManagedSession({
       const o = await Promise.race([Promise.resolve(settlement), unsettled]);
       clearTimeout(timer);
       if (o === null) {
-        s.history.push({ gen, reason: 'cancelled-connect-unsettled', urgent: true, report: { closed: false, closeError: `the cancelled connect had not settled after ${cfg.cancelSettleMs} ms`, during: why } });
-        try { onCloseError({ sessionGen: gen, reason: why, urgent: true, report: { closed: false, closeError: 'the cancelled connect has not settled', unsettled: true }, attempts: 0 }); } catch { /* */ }
-        // Late: close it when it arrives; a late close that fails is retained if the slot is still this generation's to hold.
-        Promise.resolve(settlement).then(closeOutcome).then(({ report, close }) => { if (report.closed !== true && close && !s.unclosed && !s.peer) retain(close, report); }).catch(() => {});
-        setState(gen, s.closed ? 'closed' : 'disconnected');
+        // UNKNOWN CLOSURE. The handle below is asked at every later start,
+        // resume, ready and close. Until the dial settles it can only answer
+        // "not settled". Once it has, the first ask reads the close that was
+        // begun on arrival, and later asks retry a close that failed.
+        const unsettledReport = { closed: false, closeError: `the cancelled connect has not settled (waited ${cfg.cancelSettleMs} ms)`, unsettled: true };
+        let arrived = null, retry = null;
+        Promise.resolve(settlement).then((late) => { arrived = closeOutcome(late); arrived.catch(() => {}); });
+        const close = async () => {
+          if (retry) return retry();
+          if (!arrived) return unsettledReport;
+          const { report, close: again } = await arrived;
+          if (report.closed === true || !again) return { closed: true };
+          retry = again;
+          return report;
+        };
+        retain(close, unsettledReport);
         return;
       }
       const { report, close } = await closeOutcome(o);
