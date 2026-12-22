@@ -44,6 +44,7 @@
 // =====================================================================
 
 export const SESSION_DEFAULTS = Object.freeze({
+  cancelSettleMs: 30_000,    // how long the slot waits for a CANCELLED connect to settle and close what it built
   leaveHardDeadlineMs: 1500,
   connectTimeoutMs: 30_000,     // a connector that ignores its signal cannot hold re-entry past this
   flapWindowMs: 30_000,
@@ -76,7 +77,7 @@ export function createManagedSession({
     gen: 0, state: 'idle', peer: null, nodeId: null, closed: false, suspendedBy: null,
     controller: null, registered: new Map(), lastStartAt: null, backoffMs: 0, reconnect: null, again: false, reconnects: 0,
     cancelledConnects: 0, teardown: null,
-    unclosed: null,            // { peer, gen, reason, urgent, attempts }: a generation whose transport did not confirm its stop
+    unclosed: null,            // { close, gen, reason, urgent, attempts, adopted }: a generation whose transport did not confirm its stop; close() asks again
     history: [],
   };
 
@@ -120,7 +121,7 @@ export function createManagedSession({
       // generation may still be registered and listening. It is NOT reported
       // disconnected, and nothing is dialled beside it: the peer is kept as the
       // cleanup handle, and the next start tries the close again first.
-      s.unclosed = { peer, gen, reason, urgent: !!urgent, attempts: 1 };
+      s.unclosed = { close: () => closeAgain(peer), gen, reason, urgent: !!urgent, attempts: 1, adopted: true };
       setState(gen, 'close-failed');
       s.history.push({ gen, reason: 'close-failed', urgent: !!urgent, report, during: reason });
       try { onCloseError({ sessionGen: gen, reason, urgent: !!urgent, report, attempts: 1 }); } catch { /* the app's handler never throws into the session */ }
@@ -146,17 +147,75 @@ export function createManagedSession({
   async function settleUnclosed() {
     const u = s.unclosed;
     if (!u) return true;
-    const report = await closeAgain(u.peer);
+    let report;
+    try { report = (await u.close()) ?? { closed: false }; }
+    catch (e) { report = { handoff: 'error', closed: false, closeError: String(e?.message || e) }; }
     if (s.unclosed !== u) return !s.unclosed;                          // another caller settled it meanwhile
     if (report.closed === true) {
       s.unclosed = null;
-      disconnected(u.gen, u.reason, u.urgent, { ...report, closeAttempts: u.attempts + 1 });
+      // A generation that was adopted reports disconnected now. One that was
+      // cancelled BEFORE adoption never started subscriptions and never fired
+      // onStopSubscriptions, so it has nothing to report: its slot is free.
+      if (u.adopted) disconnected(u.gen, u.reason, u.urgent, { ...report, closeAttempts: u.attempts + 1 });
+      else { setState(u.gen, s.closed ? 'closed' : 'disconnected'); s.history.push({ gen: u.gen, reason: 'cancelled-connect-closed', urgent: true, report: { ...report, closeAttempts: u.attempts + 1 } }); }
       return true;
     }
     u.attempts++;
     s.history.push({ gen: u.gen, reason: 'close-failed', urgent: u.urgent, report, during: u.reason });
     try { onCloseError({ sessionGen: u.gen, reason: u.reason, urgent: u.urgent, report, attempts: u.attempts }); } catch { /* */ }
     return false;
+  }
+
+  // A CONNECT THAT WAS NOT ADOPTED STILL OWNS WHAT IT BUILT (r6; Aster 6405114c).
+  // Cancelled, timed out, or returned to a session that may no longer serve:
+  // the generation ends AT ONCE for its caller, and the slot is held apart from
+  // that, until whatever the dial built has confirmed its close. `outcome` is
+  // the dial's settlement, or a promise of it. The teardown promise this
+  // installs is what the next generation waits on.
+  //   - it returned a peer: closeUrgent(), and the report is read;
+  //   - it rejected saying `closed: false` with a `cleanup` (connect() does):
+  //     the cleanup is kept as the retry handle;
+  //   - it rejected with nothing built, or already closed: the slot is free;
+  //   - it has NOT settled within cancelSettleMs: nothing is known to be built
+  //     and nothing can be asked to close. That is recorded and surfaced, and
+  //     the slot is released (a connector that ignores its signal for ever must
+  //     not strand re-entry: Aster 9b9ca81a b). Its late result is still closed
+  //     when it arrives, and a failed late close is retained then.
+  function ownUnadopted(gen, why, settlement) {
+    const closeOutcome = async (o) => {
+      if (o && o.peer) return { report: await closeAgain(o.peer), close: () => closeAgain(o.peer) };
+      const err = o?.err;
+      if (err && err.closed === false && typeof err.cleanup === 'function') {
+        return { report: { closed: false, closeError: err.closeError ?? 'the transport did not confirm its stop' }, close: async () => (await err.cleanup()) ?? { closed: false } };
+      }
+      return { report: { closed: true }, close: null };
+    };
+    const retain = (close, report) => {
+      s.unclosed = { close, gen, reason: why, urgent: true, attempts: 1, adopted: false };
+      setState(gen, 'close-failed');
+      s.history.push({ gen, reason: 'close-failed', urgent: true, report, during: why });
+      try { onCloseError({ sessionGen: gen, reason: why, urgent: true, report, attempts: 1 }); } catch { /* */ }
+    };
+    const td = (async () => {
+      let timer = null;
+      const unsettled = new Promise((res) => { timer = setTimeout(() => res(null), Math.max(0, cfg.cancelSettleMs)); });
+      const o = await Promise.race([Promise.resolve(settlement), unsettled]);
+      clearTimeout(timer);
+      if (o === null) {
+        s.history.push({ gen, reason: 'cancelled-connect-unsettled', urgent: true, report: { closed: false, closeError: `the cancelled connect had not settled after ${cfg.cancelSettleMs} ms`, during: why } });
+        try { onCloseError({ sessionGen: gen, reason: why, urgent: true, report: { closed: false, closeError: 'the cancelled connect has not settled', unsettled: true }, attempts: 0 }); } catch { /* */ }
+        // Late: close it when it arrives; a late close that fails is retained if the slot is still this generation's to hold.
+        Promise.resolve(settlement).then(closeOutcome).then(({ report, close }) => { if (report.closed !== true && close && !s.unclosed && !s.peer) retain(close, report); }).catch(() => {});
+        setState(gen, s.closed ? 'closed' : 'disconnected');
+        return;
+      }
+      const { report, close } = await closeOutcome(o);
+      if (report.closed === true || !close) { setState(gen, s.closed ? 'closed' : 'disconnected'); return; }
+      retain(close, report);
+    })();
+    const tracked = td.finally(() => { if (s.teardown === tracked) s.teardown = null; });
+    s.teardown = tracked;
+    return tracked;
   }
 
   async function startGeneration(reason) {
@@ -192,15 +251,25 @@ export function createManagedSession({
       signal.addEventListener('abort', onAbort, { once: true });
     });
     let outcome;
+    const settlement = dial.then((p) => ({ peer: p }), (err) => ({ err }));   // never rejects: the dial's end, whichever it was
     try { outcome = await Promise.race([dial.then((p) => ({ peer: p })), gaveUp]); }
-    catch (e) { clearTimeout(ct); signal.removeEventListener('abort', onAbort); setState(gen, s.closed ? 'closed' : 'disconnected'); if (signal.aborted) { s.cancelledConnects++; return null; } throw e; }
+    catch (e) {
+      clearTimeout(ct); signal.removeEventListener('abort', onAbort);
+      // The connect threw. What it built is its to close, and it says whether it did.
+      const cancelled = signal.aborted;
+      await ownUnadopted(gen, cancelled ? 'connect-cancelled' : 'connect-failed', { err: e });
+      if (cancelled) { s.cancelledConnects++; return null; }
+      throw e;
+    }
     clearTimeout(ct); signal.removeEventListener('abort', onAbort);
     if (typeof outcome === 'string') {
       s.cancelledConnects++;
       try { controller.abort(); } catch { /* */ }
-      dial.then((late) => late?.closeUrgent?.(), () => {}).catch(() => {});   // the late peer is closed when it arrives, never adopted
-      setState(gen, s.closed ? 'closed' : 'disconnected');
       if (outcome === 'timeout') { s.history.push({ gen, reason: 'connect-timeout', urgent: true, report: { handoff: 'none', connectTimeoutMs: cfg.connectTimeoutMs } }); }
+      // The generation is over for its caller NOW. The slot is not: it waits,
+      // through s.teardown, for the dial to settle and close what it built.
+      s.state = 'stopping';
+      ownUnadopted(gen, outcome === 'timeout' ? 'connect-timeout' : 'connect-cancelled', settlement);
       return null;
     }
     peer = outcome.peer;
@@ -209,8 +278,7 @@ export function createManagedSession({
     if (gen !== s.gen || signal.aborted || !eligible()) {
       s.cancelledConnects++;
       try { controller.abort(); } catch { /* */ }
-      try { await peer?.closeUrgent?.(); } catch { /* */ }
-      setState(gen, s.closed ? 'closed' : 'disconnected');
+      await ownUnadopted(gen, 'connect-not-adopted', { peer });
       return null;
     }
     const nodeId = typeof peer.nodeId === 'string' ? peer.nodeId : null;

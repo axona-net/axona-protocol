@@ -22,6 +22,11 @@
 //       onDisconnected and dials no replacement; it retries the close on the
 //       retained handle at the next start; when the stop succeeds,
 //       onDisconnected fires once and exactly one replacement connects.
+//   [H] THE SAME BEFORE ADOPTION (r6; Aster 6405114c). The real connect(),
+//       cancelled inside peer.ready(): it reports on its error whether what it
+//       built closed; the session ends the generation at once and holds the
+//       SLOT until that closure is confirmed. Throwing stop, delayed stop,
+//       retry, one replacement, never two transports registered.
 // =====================================================================
 import { AxonaPeer }                from '../src/dht/AxonaPeer.js';
 import { AxonaDomain }              from '../src/dht/AxonaDomain.js';
@@ -29,6 +34,7 @@ import { NeuronNode }               from '../src/dht/NeuronNode.js';
 import { SimNetwork, simTransport } from '../src/transport/sim/index.js';
 import { createNodeIdentity }       from '../src/identity/index.js';
 import { createManagedSession }     from '../std/session.js';
+import { connect }                  from '../src/connect.js';
 import { EnvironmentMonitor }       from '../std/environment.js';
 
 let passed = 0, failed = 0;
@@ -268,6 +274,116 @@ for (const urgent of [false, true]) {
   check('G8 a resume and a close that retry the same slow stop at the same time: onDisconnected(1) fires ONCE, not once per caller; nothing is left registered; the closed session dials nothing',
     before.disc === 0 && before.unclosed === true && r.disc.length === 1 && r.disc[0].sessionGen === 1 && r.session.unclosed === null && r.regNow() === 0 && r.made.length === 1 && r.session.state === 'closed',
     JSON.stringify({ before, disc: r.disc.length, registered: r.regNow(), made: r.made.length, state: r.session.state }));
+}
+
+console.log('\n[H] a connect cancelled before adoption still owns what it built');
+const makeWire = async ({ failStop = false, stopDelayMs = 0 } = {}) => {
+  const identity = await createNodeIdentity({ lat: 40.7, lng: -74.0, extractable: false });
+  const transport = simTransport({ network: net, identity, heartbeatMs: 0 });
+  const ctl = { failStop, stopCalls: 0 };
+  const realStop = transport.stop.bind(transport);
+  transport.stop = async () => { ctl.stopCalls++; if (ctl.failStop) { if (ctl.failStop === 'once') ctl.failStop = false; throw new Error('transport would not stop'); } if (stopDelayMs) await wait(stopDelayMs); await realStop(); };
+  return { identity, transport, ctl };
+};
+const SLOW = { minPeers: 5, timeoutMs: 20_000, pollMs: 37 };   // generation 1 sits in peer.ready(): nobody to meet
+const QUICK = { minPeers: 0, timeoutMs: 50 };
+{ // the error connect() throws says whether what it built closed
+  const bad = await makeWire({ failStop: true });
+  const before = reg();
+  const ac = new AbortController();
+  const dial = connect({ nodeIdentity: bad.identity, transport: bad.transport, author: false, signal: ac.signal, ready: SLOW });
+  await wait(120); ac.abort();
+  let e1 = null; try { await dial; } catch (e) { e1 = e; }
+  const stillThere = reg() - before;
+  bad.ctl.failStop = false;
+  const again = await e1.cleanup();
+  const good = await makeWire();
+  const ac2 = new AbortController();
+  const dial2 = connect({ nodeIdentity: good.identity, transport: good.transport, author: false, signal: ac2.signal, ready: SLOW });
+  await wait(120); ac2.abort();
+  let e2 = null; try { await dial2; } catch (e) { e2 = e; }
+  const lone = await makeWire({ failStop: true });
+  let e3 = null; try { await connect({ nodeIdentity: lone.identity, transport: lone.transport, author: false, ready: { minPeers: 1, timeoutMs: 200, pollMs: 20 } }); } catch (e) { e3 = e; }
+  lone.ctl.failStop = false; const e3again = e3?.cleanup ? await e3.cleanup() : null;
+  check('H0 connect() aborted in peer.ready() with a transport that will not stop: AbortError carrying closed false, the error text and a cleanup function, the transport still registered; cleanup() once it can stop returns closed true and it is unregistered. A normal abort carries closed true and NO cleanup. A connect that fails for no mesh carries the same closure report',
+    e1?.name === 'AbortError' && e1.closed === false && e1.closeError === 'transport would not stop' && typeof e1.cleanup === 'function' && stillThere === 1 && again.closed === true && reg() - before === 0
+      && e2?.name === 'AbortError' && e2.closed === true && !('cleanup' in e2) && !('closeError' in e2)
+      && e3?.code === 'MESH_UNREACHABLE' && e3.closed === false && typeof e3.cleanup === 'function' && e3again?.closed === true && reg() - before === 0,
+    JSON.stringify({ e1: { name: e1?.name, closed: e1?.closed, closeError: e1?.closeError, cleanup: typeof e1?.cleanup }, stillThere, again, e2: { name: e2?.name, closed: e2?.closed, keys: Object.keys(e2 || {}) }, e3: { code: e3?.code, closed: e3?.closed }, e3again, reg: reg() - before }));
+}
+const rigDial = async (first) => {
+  const wires = [], ev = [], disc = [], closeErr = [], started = [];
+  const base = reg(); let maxReg = 0;
+  const sampler = setInterval(() => { maxReg = Math.max(maxReg, reg() - base); }, 5);
+  const session = createManagedSession({
+    monitor: new EnvironmentMonitor(), backoffMinMs: 5, backoffMaxMs: 10, flapWindowMs: 0, cancelSettleMs: 5_000,
+    connect: async ({ gen, signal }) => {
+      const w = await makeWire(wires.length === 0 ? first : {}); wires.push(w); ev.push(`connect:${gen}`);
+      const res = await connect({ nodeIdentity: w.identity, transport: w.transport, author: false, signal, ...(wires.length === 1 ? { ready: SLOW } : { allowBridgeOnly: true, ready: QUICK }) });
+      return res.peer;
+    },
+    onStopSubscriptions: () => {}, onStartSubscriptions: async (e) => { started.push(e.sessionGen); },
+    onDisconnected: (e) => { ev.push(`disconnected:${e.sessionGen}`); disc.push(e); },
+    onCloseError: (e) => { ev.push(`close-failed:${e.sessionGen}:${e.reason}:${e.attempts}`); closeErr.push(e); },
+  });
+  const first$ = session.start(); first$.catch(() => {});
+  await wait(120);                                              // generation 1 is polling in peer.ready()
+  return { session, wires, ev, disc, closeErr, started, first$, regNow: () => reg() - base, maxReg: () => { maxReg = Math.max(maxReg, reg() - base); return maxReg; }, end: () => clearInterval(sampler) };
+};
+{ // a stop that THROWS during ready
+  const r = await rigDial({ failStop: true });
+  const t0 = Date.now(); await r.session.suspend('manual'); const suspendMs = Date.now() - t0;
+  const g1 = await r.first$; await wait(40);
+  const failed = { g1, suspendMs, disc: r.disc.length, closeErr: r.closeErr.map((e) => [e.sessionGen, e.reason, e.report?.closed, e.report?.closeError]), state: r.session.state, unclosed: r.session.unclosed, registered: r.regNow(), started: r.started.length };
+  check('H1 real session + real connect, generation 1 cancelled inside peer.ready(), its transport will not stop: the suspend returns at once; the session does NOT read disconnected; onCloseError fires for generation 1 (connect-cancelled, closed false); state close-failed with the cleanup retained; ONE transport still registered; nothing was adopted',
+    failed.g1 === null && failed.suspendMs < 100 && failed.disc === 0 && failed.closeErr.length === 1 && failed.closeErr[0].join() === '1,connect-cancelled,false,transport would not stop' && failed.state === 'close-failed'
+      && failed.unclosed?.gen === 1 && failed.registered === 1 && failed.started === 0, JSON.stringify(failed));
+  const again = await r.session.resume(); await wait(20);
+  const blocked = { again, connects: r.wires.length, registered: r.regNow(), max: r.maxReg(), closeErr: r.closeErr.length, attempts: r.closeErr[1]?.attempts, state: r.session.state };
+  check('H2 resume while it still will not stop dials NOTHING: null, one connect in all, never two registered, the close was asked again (attempts 2)',
+    blocked.again === null && blocked.connects === 1 && blocked.registered === 1 && blocked.max === 1 && blocked.closeErr === 2 && blocked.attempts === 2 && blocked.state === 'close-failed', JSON.stringify(blocked));
+  r.wires[0].ctl.failStop = false;
+  const [a, b] = await Promise.all([r.session.resume(), r.session.resume()]); await wait(30);
+  const ok = { a, b, connects: r.wires.length, registered: r.regNow(), max: r.maxReg(), state: r.session.state, gen: r.session.gen, unclosed: r.session.unclosed, disc: r.disc.length, started: r.started, hist: r.session.history.map((h) => h.reason) };
+  check('H3 once it can stop, the retry closes it and exactly ONE replacement connects under two concurrent resumes: generation 2 active, one transport registered, never two at any sample, no onDisconnected for a generation that was never adopted, history records cancelled-connect-closed',
+    ok.a === 2 && ok.b === 2 && ok.connects === 2 && ok.registered === 1 && ok.max === 1 && ok.state === 'active' && ok.gen === 2 && ok.unclosed === null && ok.disc === 0 && ok.started.join() === '2' && ok.hist.includes('cancelled-connect-closed'), JSON.stringify(ok));
+  r.end(); await r.session.close();
+}
+{ // a stop that is SLOW during ready
+  const r = await rigDial({ stopDelayMs: 300 });
+  const t0 = Date.now(); await r.session.suspend('manual'); const suspendMs = Date.now() - t0;
+  const resumed = r.session.resume();
+  await wait(150);
+  const during = { suspendMs, connects: r.wires.length, registered: r.regNow(), max: r.maxReg(), state: r.session.state };
+  const g = await resumed; const waitedMs = Date.now() - t0; await wait(30);
+  const after = { g, waitedMs, connects: r.wires.length, registered: r.regNow(), max: r.maxReg(), closeErr: r.closeErr.length, state: r.session.state, started: r.started };
+  check('H4 the same with a transport that takes 300 ms to stop: the suspend still returns at once (cancellation is prompt); a resume issued immediately has dialled NOTHING at 150 ms, with the old transport still registered; it connects generation 2 only after the stop completes (290 ms or more), and two transports are never registered together; no failure is surfaced',
+    during.suspendMs < 100 && during.connects === 1 && during.registered === 1 && after.g === 2 && after.waitedMs >= 290 && after.connects === 2 && after.registered === 1 && after.max === 1 && after.closeErr === 0 && after.state === 'active' && after.started.join() === '2',
+    JSON.stringify({ during, after }));
+  r.end(); await r.session.close();
+}
+{ // control, and a peer that returns to a session which may no longer serve
+  const r = await rigDial({});
+  await r.session.suspend('manual'); const g = await r.session.resume(); await wait(30);
+  check('H5 control, a transport that stops: cancel in ready, resume, generation 2 active, never two registered, nothing surfaced',
+    g === 2 && r.wires.length === 2 && r.maxReg() === 1 && r.closeErr.length === 0 && r.session.state === 'active', JSON.stringify({ g, connects: r.wires.length, max: r.maxReg(), closeErr: r.closeErr.length, state: r.session.state }));
+  r.end(); await r.session.close();
+  const mon = new EnvironmentMonitor(); const closeErr = []; let rec = null, n = 0;
+  const base = reg();
+  const s2 = createManagedSession({
+    monitor: mon, backoffMinMs: 5, flapWindowMs: 0,
+    connect: async () => { n++; rec = await makePeer({ failStop: n === 1, armed: false }); if (n === 1) mon.blocking.add('offline'); return rec.peer; },   // it returns to a monitor that cannot serve
+    onStopSubscriptions: () => {}, onStartSubscriptions: async () => {}, onCloseError: (e) => closeErr.push(e),
+  });
+  const g1 = await s2.start(); await wait(20);
+  const refused = { g1, closeErr: closeErr.map((e) => [e.reason, e.report?.closed]), state: s2.state, registered: reg() - base, unclosed: !!s2.unclosed };
+  const first = rec;
+  mon.blocking.delete('offline'); first.ctl.failStop = false;
+  const g2 = await s2.start(); await wait(20);
+  check('H6 a connect that RETURNS a peer to a session whose monitor can no longer serve, and that peer will not close: not adopted, onCloseError (connect-not-adopted, closed false), close-failed, retained, still registered; once it can close, the next start closes it and connects one generation',
+    refused.g1 === null && refused.closeErr.length === 1 && refused.closeErr[0].join() === 'connect-not-adopted,false' && refused.state === 'close-failed' && refused.registered === 1 && refused.unclosed === true
+      && g2 === 2 && n === 2 && reg() - base === 1 && s2.state === 'active' && s2.unclosed === null, JSON.stringify({ refused, g2, n, registered: reg() - base, state: s2.state }));
+  await s2.close();
 }
 
 clearInterval(keepAlive); clearTimeout(watchdog);

@@ -265,29 +265,35 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   const p1 = sess.start(); await wait(5);
   await sess.suspend('manual');
   const g1 = await p1;                                       // the cancelled attempt has ended; its dial has not returned
-  const r = sess.resume(); await wait(5);
+  const r = sess.resume(); await wait(40);
   const connectsWhileOldDialPending = ev.filter((e) => e[0] === 'connect').length;
+  const closedBeforeArrival = peers[0]?.closed ?? 0;
+  held[0].release(); await wait(20);                         // the cancelled dial returns, late
+  const closedOnArrival = peers[0].closed;
   held[1].release(); const g = await r; await wait(10);
-  const closedBeforeArrival = peers[0].closed;
-  held[0].release(); await wait(10);                         // the cancelled dial returns, late
   void mon;
-  check('I3 a suspend during a pending connect cancels the attempt at once: it does not wait for the dial, and a resume gets a fresh generation',
-    g1 === null && connectsWhileOldDialPending === 2 && g === 2 && sess.state === 'active' && ev.filter((e) => e[0] === 'start').length === 1 && ev.find((e) => e[0] === 'start')[1] === 2,
-    JSON.stringify({ g1, connectsWhileOldDialPending, g, state: sess.state, ev }));
-  check('I3 the cancelled dial\'s peer is closed when it finally arrives, and is never adopted', closedBeforeArrival === 0 && peers[0].closed === 1 && sess.gen === 2 && sess.peer === peers[1], JSON.stringify({ closedBeforeArrival, closed: peers[0].closed, gen: sess.gen }));
+  // r6 (Aster 6405114c): the cancellation is prompt, the SLOT is not released by it.
+  check('I3 a suspend during a pending connect cancels the attempt at once (it does not wait for the dial); a resume BEFORE the cancelled dial has returned dials NOTHING beside it',
+    g1 === null && connectsWhileOldDialPending === 1 && closedBeforeArrival === 0, JSON.stringify({ g1, connectsWhileOldDialPending, closedBeforeArrival, ev }));
+  check('I3 when the cancelled dial returns its peer is closed and never adopted, and only then does the resume connect ONE fresh generation',
+    closedOnArrival === 1 && g === 2 && sess.state === 'active' && sess.gen === 2 && sess.peer === peers[1] && ev.filter((e) => e[0] === 'connect').length === 2 && ev.filter((e) => e[0] === 'start').length === 1 && ev.find((e) => e[0] === 'start')[1] === 2,
+    JSON.stringify({ closedOnArrival, g, state: sess.state, gen: sess.gen, ev }));
   await sess.close();
 }
 { // I4 (r3, Aster 9b9ca81a b) a connector that ignores cancellation for ever cannot strand re-entry
   const mon = new EnvironmentMonitor(); const ev = []; let calls = 0; const made = [];
   const sess = createManagedSession({
-    monitor: mon, flapWindowMs: 0, connectTimeoutMs: 80,
+    monitor: mon, flapWindowMs: 0, connectTimeoutMs: 80, cancelSettleMs: 120,
+    onCloseError: (e) => ev.push(['close-error', e.sessionGen, e.report?.unsettled === true]),
     connect: ({ gen }) => { calls++; ev.push(['connect', gen]); if (calls === 1) return new Promise(() => {}); const p = { nodeId: `n${gen}`, closeUrgent: async () => ({ handoff: 'skipped-urgent', closed: true }), leave: async () => ({ handoff: 'none', closed: true }) }; made.push(p); return Promise.resolve(p); },
     onStopSubscriptions: () => {}, onStartSubscriptions: async (e) => { ev.push(['start', e.sessionGen]); },
   });
   const t0 = Date.now(); const g1 = await sess.start(); const ms = Date.now() - t0;
-  const g2 = await sess.start(); await wait(10);
-  check('I4 a connect that never returns and ignores its signal is given up at connectTimeoutMs, and the next start connects',
-    g1 === null && ms >= 70 && ms < 600 && g2 === 2 && sess.state === 'active' && sess.cancelledConnects === 1 && sess.history.some((h) => h.reason === 'connect-timeout'), JSON.stringify({ g1, ms, g2, state: sess.state, ev }));
+  const t1 = Date.now(); const g2 = await sess.start(); const ms2 = Date.now() - t1; await wait(10);
+  check('I4 a connect that never returns and ignores its signal is given up at connectTimeoutMs; the slot then waits cancelSettleMs (120 ms) for it to settle, SAYS it did not (onCloseError unsettled, history), and the next start connects: re-entry is not stranded',
+    g1 === null && ms >= 70 && ms < 600 && ms2 >= 100 && ms2 < 900 && g2 === 2 && sess.state === 'active' && sess.cancelledConnects === 1 && sess.history.some((h) => h.reason === 'connect-timeout')
+      && sess.history.some((h) => h.reason === 'cancelled-connect-unsettled') && ev.some((e) => e[0] === 'close-error' && e[1] === 1 && e[2] === true) && sess.unclosed === null,
+    JSON.stringify({ g1, ms, ms2, g2, state: sess.state, ev, hist: sess.history.map((h) => h.reason) }));
   await sess.close();
 }
 { // P (r3, Aster 9b9ca81a) start() and resume() on an ACTIVE session make no second peer

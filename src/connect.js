@@ -255,6 +255,28 @@ export async function connect({
   // unhandled: the teardown is what ends it.
   const live = (step) => { if (!aborting) return step; const run = Promise.resolve(step); run.catch(() => {}); return Promise.race([run, aborting]); };
   const releaseAbort = () => { if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch { /* */ } onAbort = null; } };
+  // CLEANUP OWNERSHIP (r6; Aster 6405114c). connect() built the transport and
+  // the peer, so until it returns them it owns closing them, and it TELLS its
+  // caller whether they closed. A connect() that throws after building carries
+  // `closed` on the error. When the transport did not confirm its stop the
+  // error also carries `closeError` and `cleanup`, a function that asks again.
+  // Before r6 both failures were swallowed here: a cancelled connect whose
+  // transport would not stop rejected with a bare AbortError, and its caller
+  // dialled a replacement beside it.
+  const closeBuilt = async () => {
+    let closed = true, closeError = null;
+    try {
+      if (typeof peer.closeUrgent === 'function') {
+        const report = await peer.closeUrgent();
+        if (report && report.closed === false) { closed = false; closeError = report.closeError ?? 'the transport did not confirm its stop'; }
+      } else { await peer.stop?.(); await transport.stop?.(); }
+    } catch (err) { closed = false; closeError = String(err?.message || err); }
+    return closed ? { closed: true } : { closed: false, closeError };
+  };
+  const withClosure = (err, report) => {
+    try { err.closed = report.closed; if (!report.closed) { err.closeError = report.closeError; err.cleanup = closeBuilt; } } catch { /* a frozen error still throws */ }
+    return err;
+  };
   try {
   if (signal?.aborted) throw abortError();                 // aborted while the identities and the transport were being built
   await live(transport.start(nodeIdentity.id));
@@ -302,16 +324,16 @@ export async function connect({
   if (status && liveMesh === 0) {
     if (!allowBridgeOnly) {
       const waitedMs = Date.now() - meshWaitStart;
-      // Tear down what we built so a thrown connect() never leaks a live socket.
-      try { await peer.stop?.(); } catch { /* best-effort */ }
-      try { await transport.stop?.(); } catch { /* best-effort */ }
-      throw new MeshUnreachableError(
+      // Tear down what we built so a thrown connect() never leaks a live socket,
+      // and say on the error whether it closed.
+      const closure = await closeBuilt();
+      throw withClosure(new MeshUnreachableError(
         ErrorCodes.MESH_UNREACHABLE,
         `connect: no live WebRTC peers after ${waitedMs}ms — reached the bridge ` +
         `but formed no peer mesh (your network may block WebRTC). Pass ` +
         `{ allowBridgeOnly: true } to run bridge-only with reduced resilience.`,
         { context: { peers: liveMesh, synapses: status.peers, ms: waitedMs, reason: status.reason, bridge: bridge ?? null } },
-      );
+      ), closure);
     }
     // Opted in: mark the status so the app can see the node came up bridge-only,
     // and log it so it is never silent (GH #46: "nothing is logged"). The peer is
@@ -355,9 +377,8 @@ export async function connect({
   } catch (e) {
     releaseAbort();
     if (signal?.aborted) {
-      try { if (typeof peer.closeUrgent === 'function') await peer.closeUrgent(); else await peer.stop?.(); } catch { /* best-effort */ }
-      try { await transport.stop?.(); } catch { /* best-effort */ }
-      throw (e?.name === 'AbortError' ? e : abortError());
+      const closure = await closeBuilt();
+      throw withClosure(e?.name === 'AbortError' ? e : abortError(), closure);
     }
     throw e;
   }
