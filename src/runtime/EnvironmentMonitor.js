@@ -25,6 +25,13 @@ export const MONITOR_DEFAULTS = Object.freeze({
   stabilizeTicks: 2,         // good ticks needed after a suspend before serving again
   stableTickMaxMs: 350,      // a good tick arrives within this of the previous one (ticks every 250 ms while stabilizing)
   lagDiagMs: 350,            // a tick this late, with both clocks agreeing: a scheduling stall, diagnostic only
+  // Runtime stress (David 2026-12-22): a node that cannot keep time, or whose
+  // heap is nearly full, leaves in an orderly way and returns when it can.
+  stressLeave: null,         // null: the adapter decides (browser on, Node seat off); true/false: explicit
+  stressLagMs: 1000,         // a tick more than this late counts toward stress
+  stressSustainMs: 10_000,   // stress stands once late ticks (or a full heap) have run this long without a good tick
+  stressRecoverMs: 10_000,   // and clears after this long of good ticks
+  memStressRatio: 0.9,       // heap used / heap limit at or above this is stress (Chromium only: no other browser reports it)
 });
 
 /** kind → { action, blocks?, clears?, hardDeadlineMs? } */
@@ -35,6 +42,8 @@ export const SIGNALS = Object.freeze({
   'network-offline':     { action: 'urgent',  blocks: 'offline' },
   'interfaces-none':     { action: 'urgent',  blocks: 'offline' },
   'os-suspend-sleep':    { action: 'urgent',  blocks: 'suspended' },
+  'runtime-stress':      { action: 'orderly', blocks: 'stressed', hardDeadlineMs: 1500 },
+  'runtime-stress-cleared': { action: 'restore', clears: 'stressed' },
   'origin-lock-yield':   { action: 'orderly', blocks: 'follower', hardDeadlineMs: 1500 },
   'origin-lock-lost':    { action: 'urgent',  blocks: 'follower' },
   'visibility-visible':  { action: 'restore', clears: 'hidden' },
@@ -64,6 +73,9 @@ export class EnvironmentMonitor {
     this.blocking = new Set();
     this._goodTicks = 0;
     this._last = null;                    // { wall, mono } at the previous tick
+    this._badRunMs = 0;                   // how long late ticks or a full heap have run
+    this._okRunMs = 0;                    // how long good ticks have run since stress stood
+    this._memRatio = null;                // last heap used / limit the adapter reported
     this.diagnostics = [];
   }
 
@@ -93,15 +105,19 @@ export class EnvironmentMonitor {
    *   wall jumped ahead of mono by > sleepDriftMs   → os-suspend-sleep (urgent)
    *   wall jumped BACK                              → clock-step (diagnostic)
    *   both clocks late by > lagDiagMs, agreeing     → event-loop-lag (diagnostic)
+   *   late by > stressLagMs, or the heap full, for stressSustainMs → runtime-stress (orderly)
    * After a suspend, `stabilizeTicks` consecutive ticks within
    * `stableTickMaxMs` clear it.
+   *
+   * `expectedMs` is the delay this tick was armed with (the adapters pass it).
+   * Lateness is measured against it.
    */
-  tick() {
+  tick(expectedMs = 1000) {
     const wall = this._now(), mono = this._mono();
     const last = this._last; this._last = { wall, mono };
     if (!last) return 'first';
     const dWall = wall - last.wall, dMono = mono - last.mono;
-    if (dWall - dMono > this.cfg.sleepDriftMs) { this.signal('os-suspend-sleep', { dWall, dMono }); return 'suspend'; }
+    if (dWall - dMono > this.cfg.sleepDriftMs) { this._badRunMs = 0; this._okRunMs = 0; this.signal('os-suspend-sleep', { dWall, dMono }); return 'suspend'; }
     if (dWall < 0) { this._diag('clock-step', { dWall, dMono }); return 'clock-step'; }
     if (this.blocking.has('suspended')) {
       if (dMono <= this.cfg.stableTickMaxMs) this._goodTicks++; else this._goodTicks = 0;
@@ -113,8 +129,42 @@ export class EnvironmentMonitor {
       }
       return 'stabilizing';
     }
-    if (dMono > this.cfg.lagDiagMs + 1000) { this._diag('event-loop-lag', { dWall, dMono }); return 'lag'; }
+    const lateMs = dMono - (Number.isFinite(expectedMs) && expectedMs >= 0 ? expectedMs : 1000);
+    const stress = this._stress(lateMs, dMono);
+    if (stress) return stress;
+    if (lateMs > this.cfg.lagDiagMs) { this._diag('event-loop-lag', { dWall, dMono, lateMs }); return 'lag'; }
     return 'ok';
+  }
+
+  /** The adapter reports heap used / heap limit, or null where the browser does not say. */
+  noteMemory(ratio) { this._memRatio = Number.isFinite(ratio) && ratio >= 0 ? ratio : null; }
+
+  /**
+   * Runtime stress. A hidden or frozen page is not judged on lateness: the
+   * browser slows its timers on purpose, and that is not this node failing. A
+   * late tick there is ignored outright; an on-time one still counts toward
+   * recovery. Returns 'stress' / 'stress-cleared' when the state changed.
+   */
+  _stress(lateMs, dMono) {
+    if (this.cfg.stressLeave !== true) return null;
+    const late = lateMs > this.cfg.stressLagMs;
+    const unjudged = this.blocking.has('hidden') || this.blocking.has('frozen');
+    const memFull = this._memRatio !== null && this._memRatio >= this.cfg.memStressRatio;
+    if ((late && !unjudged) || memFull) {
+      this._okRunMs = 0; this._badRunMs += dMono;
+      if (!this.blocking.has('stressed') && this._badRunMs >= this.cfg.stressSustainMs) {
+        this.signal('runtime-stress', { lateMs, ...(memFull ? { memRatio: this._memRatio } : {}), ranMs: this._badRunMs });
+        return 'stress';
+      }
+      return null;
+    }
+    if (late) return null;                                           // late while hidden: says nothing either way
+    this._badRunMs = 0;
+    if (this.blocking.has('stressed')) {
+      this._okRunMs += dMono;
+      if (this._okRunMs >= this.cfg.stressRecoverMs) { this._okRunMs = 0; this.signal('runtime-stress-cleared'); return 'stress-cleared'; }
+    }
+    return null;
   }
 
   _diag(kind, detail) {
@@ -138,10 +188,12 @@ export function tickLoop(monitor, { baseMs = 1000, fastMs = 250, each = null, un
   let timer = null, stopped = false;
   const arm = () => {
     if (stopped) return;
+    const delay = monitor.blocking.has('suspended') ? fastMs : baseMs;
     timer = setTimeout(() => {
-      try { monitor.tick(); if (each) each(); } catch { /* a tick never throws into the timer */ }
+      try { if (each) each(); } catch { /* */ }
+      try { monitor.tick(delay); } catch { /* a tick never throws into the timer */ }
       arm();
-    }, monitor.blocking.has('suspended') ? fastMs : baseMs);
+    }, delay);
     if (unref && typeof timer?.unref === 'function') timer.unref();
   };
   arm();
@@ -178,6 +230,9 @@ export function isDesktopBrowser(win = globalThis.window) {
  * and each ends a pending grace: the browser gives no second chance there. A
  * page that is ALREADY hidden at attach gets no grace: how long it has been
  * hidden is unknown.
+ *
+ * It also turns runtime-stress leaving ON (unless the monitor was built with
+ * stressLeave: false) and feeds the monitor the heap ratio before each tick.
  */
 export function attachBrowser(monitor, win = globalThis.window, doc = globalThis.document, { baseMs = 1000, fastMs = 250, hiddenGraceMs = undefined, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   if (!win || !doc) return () => {};
@@ -205,7 +260,10 @@ export function attachBrowser(monitor, win = globalThis.window, doc = globalThis
   listen(off, win, 'offline', () => { endGrace(); monitor.signal('network-offline'); });
   listen(off, win, 'online', () => monitor.signal('network-online'));
   off.push(endGrace);
-  off.push(tickLoop(monitor, { baseMs, fastMs }));
+  if (monitor.cfg.stressLeave === null) monitor.cfg.stressLeave = true;          // a browser node leaves under stress
+  // Heap use, where the browser reports it (Chromium's performance.memory). Read before each tick.
+  const heap = () => { const pm = win.performance?.memory; monitor.noteMemory(pm && pm.jsHeapSizeLimit > 0 ? pm.usedJSHeapSize / pm.jsHeapSizeLimit : null); };
+  off.push(tickLoop(monitor, { baseMs, fastMs, each: heap }));
   return () => { for (const f of off) try { f(); } catch { /* */ } };
 }
 
@@ -215,6 +273,7 @@ export function attachNode(monitor, { os, intervalMs = 1000, fastMs = 250 } = {}
     if (!os?.networkInterfaces) return true;
     return Object.values(os.networkInterfaces()).flat().some((i) => i && !i.internal);
   };
+  if (monitor.cfg.stressLeave === null) monitor.cfg.stressLeave = false;         // a Node seat does not leave on lag unless asked to
   let wasLive = live();
   if (!wasLive) monitor.signal('interfaces-none');                     // already offline at attach
   return tickLoop(monitor, { baseMs: intervalMs, fastMs, unref: true, each: () => {

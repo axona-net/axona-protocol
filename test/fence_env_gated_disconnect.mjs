@@ -471,6 +471,83 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
     zero.off(); five.off(); born.off();
   }
 }
+{ // M3 runtime stress: late ticks or a full heap for 10 s is an orderly leave; 10 s of good ticks brings it back (David 2026-12-22)
+  const { attachBrowser, attachNode, MONITOR_DEFAULTS: D } = await import('../src/runtime/EnvironmentMonitor.js');
+  // A monitor on clocks the test owns. step(ms) advances both clocks and ticks as a 1000 ms timer would.
+  const rig = (opts = {}) => {
+    let wall = 1_000_000, mono = 5000; const loss = [], ready = [], diag = [];
+    const m = new EnvironmentMonitor({ now: () => wall, mono: () => mono, onLoss: (e) => loss.push(e), onReady: (e) => ready.push(e.reason), onDiagnostic: (e) => diag.push(e.kind), stressLeave: true, ...opts });
+    m.tick();
+    return { m, loss, ready, diag, step: (ms, expected = 1000) => { wall += ms; mono += ms; return m.tick(expected); } };
+  };
+  check('M3 the thresholds are the ones David approved: a tick over 1000 ms late, sustained 10000 ms, recovery 10000 ms; heap at 0.9; off until an adapter or the app turns it on',
+    D.stressLagMs === 1000 && D.stressSustainMs === 10000 && D.stressRecoverMs === 10000 && D.memStressRatio === 0.9 && D.stressLeave === null);
+  { // sustained lag
+    const r = rig();
+    const seq = []; for (let i = 0; i < 4; i++) seq.push(r.step(2500));            // 1500 late each, 10000 ms in all
+    const before = seq.slice(0, 3), at = seq[3];
+    check('M3 ticks 1500 ms late: nothing for the first 7.5 s (each is logged as lag), and at 10 s ONE orderly loss, reason runtime-stress, deadline 1500',
+      before.every((v) => v === 'lag') && at === 'stress' && r.loss.length === 1 && r.loss[0].reason === 'runtime-stress' && r.loss[0].urgent === false && r.loss[0].hardDeadlineMs === 1500 && r.m.serving === false && r.m.blocking.has('stressed'),
+      JSON.stringify({ seq, loss: r.loss }));
+    r.step(2500); r.step(2500);
+    const still = r.loss.length;
+    const rec = []; for (let i = 0; i < 10; i++) rec.push(r.step(1000));
+    check('M3 more late ticks signal nothing more; then ten on-time ticks (10 s) clear it: ready once, reason runtime-stress-cleared, on the tenth tick and not before',
+      still === 1 && rec.slice(0, 9).every((v) => v === 'ok') && rec[9] === 'stress-cleared' && r.ready.length === 1 && r.ready[0] === 'runtime-stress-cleared' && r.m.serving === true,
+      JSON.stringify({ still, rec, ready: r.ready }));
+  }
+  { // not sustained, and exactly at the line
+    const r = rig();
+    r.step(2500); r.step(2500); r.step(2500); r.step(1000); r.step(2500); r.step(2500); r.step(2500);   // 7.5 s late, one good tick, 7.5 s late
+    const edge = rig(); for (let i = 0; i < 12; i++) edge.step(2000);               // exactly 1000 late is not over the line
+    const rec = rig(); for (let i = 0; i < 4; i++) rec.step(2500);                  // stressed
+    for (let i = 0; i < 9; i++) rec.step(1000); rec.step(2500);                     // 9 s good, then late again
+    for (let i = 0; i < 9; i++) rec.step(1000);
+    check('M3 one on-time tick resets the count (7.5 s late, a good tick, 7.5 s late: no loss); a tick exactly 1000 ms late does not count; recovery interrupted by a late tick starts over',
+      r.loss.length === 0 && r.m.serving === true && edge.loss.length === 0 && rec.ready.length === 0 && rec.m.blocking.has('stressed'),
+      JSON.stringify({ a: r.loss.length, edge: edge.loss.length, recReady: rec.ready }));
+  }
+  { // a hidden page is not judged on lateness
+    const r = rig(); r.m.signal('visibility-hidden'); const lossAtHide = r.loss.length;
+    for (let i = 0; i < 8; i++) r.step(60_000 - 1);                                  // throttled to about one tick a minute; within the suspend drift
+    const hiddenOnly = r.loss.length === lossAtHide && !r.m.blocking.has('stressed');
+    r.m.signal('visibility-visible');
+    check('M3 a hidden page whose timers the browser slows to one a minute is NOT stressed, and it serves the moment it is visible again (no 10 s wait)',
+      hiddenOnly && r.m.serving === true && r.ready.includes('visibility-visible'), JSON.stringify({ loss: r.loss.map((e) => e.reason), blocking: [...r.m.blocking], ready: r.ready }));
+    const s = rig(); for (let i = 0; i < 4; i++) s.step(2500); s.m.signal('visibility-hidden');
+    for (let i = 0; i < 3; i++) s.step(30_000);                                     // late while hidden: says nothing
+    const held = s.m.blocking.has('stressed');
+    for (let i = 0; i < 10; i++) s.step(1000);                                      // on time while hidden: counts toward recovery
+    check('M3 a node already stressed that then goes hidden: late ticks while hidden neither clear nor extend it; ten on-time ticks while hidden do clear it',
+      held === true && !s.m.blocking.has('stressed') && s.m.blocking.has('hidden'), JSON.stringify({ held, blocking: [...s.m.blocking] }));
+  }
+  { // memory
+    const r = rig(); r.m.noteMemory(0.95);
+    const seq = []; for (let i = 0; i < 10; i++) seq.push(r.step(1000));
+    const lossAt = r.loss.length; const detail = r.m.blocking.has('stressed');
+    r.m.noteMemory(0.5); for (let i = 0; i < 10; i++) r.step(1000);
+    const low = rig(); low.m.noteMemory(0.89); for (let i = 0; i < 20; i++) low.step(1000);
+    const none = rig(); none.m.noteMemory(null); none.m.noteMemory(NaN); for (let i = 0; i < 20; i++) none.step(1000);
+    check('M3 a heap at 0.95 of its limit with every tick ON TIME is stress after 10 s (orderly, once) and clears 10 s after the heap falls; 0.89 never is; no reading (null, NaN) never is',
+      seq[9] === 'stress' && seq.slice(0, 9).every((v) => v === 'ok') && lossAt === 1 && detail && r.m.serving === true && r.ready[0] === 'runtime-stress-cleared' && low.loss.length === 0 && none.loss.length === 0,
+      JSON.stringify({ seq, lossAt, ready: r.ready, low: low.loss.length, none: none.loss.length }));
+  }
+  { // who is on, and the suspend path is untouched
+    const off = rig({ stressLeave: false }); for (let i = 0; i < 8; i++) off.step(2500);
+    const el = () => ({ addEventListener() {}, removeEventListener() {} });
+    const mb = new EnvironmentMonitor(); const ob = attachBrowser(mb, { ...el(), navigator: { onLine: true }, performance: { memory: { usedJSHeapSize: 95, jsHeapSizeLimit: 100 } } }, { ...el(), visibilityState: 'visible' }, { baseMs: 20 });
+    await wait(90); ob();
+    const mn = new EnvironmentMonitor(); const on = attachNode(mn, { os: { networkInterfaces: () => ({ en0: [{ internal: false }] }) }, intervalMs: 5000 }); on();
+    const keep = new EnvironmentMonitor({ stressLeave: false }); const ok2 = attachBrowser(keep, { ...el(), navigator: { onLine: true } }, { ...el(), visibilityState: 'visible' }, { baseMs: 5000 }); ok2();
+    const sus = rig(); sus.step(2500); sus.step(2500);
+    const before = sus.m._badRunMs;
+    let wall2; { const m = sus.m; m._now = ((f) => () => f() + 60_000)(m._now); }   // the wall clock jumps a minute ahead of the monotonic one
+    const kind = sus.m.tick(1000);
+    check('M3 stressLeave false: late ticks are only logged. attachBrowser turns it on and feeds the heap ratio (0.95 read from performance.memory); attachNode leaves a seat off; an explicit false survives attachBrowser. A suspend is still a suspend and resets the stress count',
+      off.loss.length === 0 && off.diag.includes('event-loop-lag') && mb.cfg.stressLeave === true && mb._memRatio === 0.95 && mn.cfg.stressLeave === false && keep.cfg.stressLeave === false && before === 5000 && kind === 'suspend' && sus.m._badRunMs === 0 && sus.loss[0].reason === 'os-suspend-sleep' && sus.loss[0].urgent === true,
+      JSON.stringify({ off: off.loss.length, mb: [mb.cfg.stressLeave, mb._memRatio], mn: mn.cfg.stressLeave, keep: keep.cfg.stressLeave, before, kind, loss: sus.loss }));
+  }
+}
 { // N nothing local keeps running after closeUrgent
   const c = await makePeer(); await link(c, anchor);
   const am = c.peer._requireAxonaManager('env-fence');
