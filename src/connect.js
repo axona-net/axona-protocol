@@ -37,19 +37,24 @@ import { MeshUnreachableError, ErrorCodes } from './errors.js';
 // fallback poll; meshBoundCount() is re-read on every wake, never cached.
 // All listeners and timers are released on exit regardless of outcome — a
 // bind that fires after the deadline finds no listener and does nothing.
-async function waitForLiveBind(transport, deadline, pollMs = 250) {
-  let unsub = null, poller = null, timer = null;
+async function waitForLiveBind(transport, deadline, pollMs = 250, signal = undefined) {
+  let unsub = null, poller = null, timer = null, onAbort = null;
   try {
     return await new Promise((resolve) => {
       let done = false;
       const check = () => {
         if (done) return;
+        if (signal?.aborted)        { done = true; resolve(0); return; }
         const n = transport.meshBoundCount() ?? 0;
         if (n > 0)                  { done = true; resolve(n); }
         else if (Date.now() >= deadline) { done = true; resolve(0); }
       };
       check();
       if (done) return;
+      // A cancelled connect ends this wait AT ONCE. Resolving runs the finally
+      // below in the same turn: the interval, the timer and the bind listener
+      // are gone before the caller's rejection is observed (Orion 3dbd1d7a).
+      if (signal) { onAbort = () => check(); signal.addEventListener('abort', onAbort, { once: true }); }
       if (typeof transport.onPeerBound === 'function') {
         unsub = transport.onPeerBound(() => check());
       }
@@ -57,6 +62,7 @@ async function waitForLiveBind(transport, deadline, pollMs = 250) {
       timer  = setTimeout(check, Math.max(0, deadline - Date.now()) + 5);
     });
   } finally {
+    if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch { /* best-effort */ } }
     try { unsub?.(); } catch { /* best-effort */ }
     if (poller) clearInterval(poller);
     if (timer)  clearTimeout(timer);
@@ -167,8 +173,11 @@ export async function connect({
   // changes mid-connect must not be left holding a half-built node). An
   // aborted `signal` rejects connect() with an AbortError AT ONCE, and what
   // was built is closed: the peer by closeUrgent() (it was never adopted, so
-  // there is nothing to hand off), then the transport. No socket, channel or
-  // timer of this attempt outlives the rejection.
+  // there is nothing to hand off), then the transport. The two waits below
+  // take the signal and release their timers and listeners in the same turn
+  // as the abort; the peer's own machinery is stopped by closeUrgent(), which
+  // this function awaits before it rejects. integrate() is fenced by the
+  // closed peer: it starts no lookup and opens no connection after the close.
   const abortError = () => { const e = new Error('connect: aborted'); e.name = 'AbortError'; e.code = 'ABORT_ERR'; return e; };
   if (signal?.aborted) throw abortError();
   // 1. Identities — connection (place-anchored) + authorship (place-free).
@@ -252,7 +261,7 @@ export async function connect({
   await live(peer.start());
   const meshWaitStart = Date.now();
   const deadline = meshWaitStart + ((ready === false) ? 0 : (ready.timeoutMs ?? 10_000));
-  const status = (ready === false) ? null : await live(peer.ready(ready));
+  const status = (ready === false) ? null : await live(peer.ready({ ...ready, signal }));
 
   // 4a. Mesh-reachability gate (GH #46). If we waited for the mesh and formed
   //     ZERO WebRTC peers, the node reached the bridge and nothing else — it can
@@ -288,7 +297,7 @@ export async function connect({
     ? (transport.meshBoundCount() ?? 0)
     : (status ? status.peers : 0);
   if (status && liveMesh === 0 && canCountLive && !allowBridgeOnly) {
-    liveMesh = await live(waitForLiveBind(transport, deadline));
+    liveMesh = await live(waitForLiveBind(transport, deadline, 250, signal));
   }
   if (status && liveMesh === 0) {
     if (!allowBridgeOnly) {

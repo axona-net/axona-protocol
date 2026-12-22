@@ -563,16 +563,16 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   const order = [];
   am.axonRoles.set(1n << 201n, { isRoot: false, cache: [], subscribers: new Map(), backupOf: null });   // one role, so leave() runs the handoff step
   am.pubsubLeaveHandoff = async () => { order.push('handoff'); };
-  am._leaveStepDown = () => { order.push('step-down'); return { stepped: 3, rehomed: 5 }; };
+  am._leaveStepDown = () => { order.push('step-down'); return { stepped: 3, rehomeSent: 5 }; };
   const tr = c.peer._transport ?? c.peer._node?.transport;
   const realNotify = tr.notify.bind(tr);
   tr.notify = (to, kind, body) => { if (kind === 'peer-leaving' && !order.includes('announce')) order.push('announce'); return realNotify(to, kind, body); };
   const report = await c.peer.leave({ drain: false, notify: true, hardDeadlineMs: 1500 });
   check('M4 a real peer\'s leave(): handoff, THEN the step-down, THEN peer-leaving; the report carries what the step-down sent',
-    order.join('>') === 'handoff>step-down>announce' && report.steppedDown?.stepped === 3 && report.steppedDown?.rehomed === 5, JSON.stringify({ order, steppedDown: report.steppedDown }));
+    order.join('>') === 'handoff>step-down>announce' && report.steppedDown?.stepped === 3 && report.steppedDown?.rehomeSent === 5, JSON.stringify({ order, steppedDown: report.steppedDown }));
   const u = await makePeer(); await link(u, anchor);
   const um = u.peer._requireAxonaManager('env-fence'); let calls = 0;
-  um._leaveStepDown = () => { calls++; return { stepped: 0, rehomed: 0 }; };
+  um._leaveStepDown = () => { calls++; return { stepped: 0, rehomeSent: 0 }; };
   await u.peer.closeUrgent();
   const thrower = await makePeer(); await link(thrower, anchor);
   thrower.peer._requireAxonaManager('env-fence')._leaveStepDown = () => { throw new Error('boom'); };

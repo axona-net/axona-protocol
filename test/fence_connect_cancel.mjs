@@ -121,6 +121,93 @@ const simNode = async () => { const identity = await createNodeIdentity({ ...LOC
   await r.v?.disconnect?.();
 }
 
+console.log('\n[T] nothing is SCHEDULED after the rejection (Orion 3dbd1d7a, Aster 8190912f)');
+// A census of timers created after connect() has rejected. The test's own waits use the saved originals.
+const realSetTimeout = globalThis.setTimeout, realSetInterval = globalThis.setInterval;
+const quiet = (ms) => new Promise((res) => realSetTimeout(res, ms));
+const census = async (ms) => {
+  let made = 0;
+  globalThis.setTimeout = (...a) => { made++; return realSetTimeout(...a); };
+  globalThis.setInterval = (...a) => { made++; return realSetInterval(...a); };
+  try { await quiet(ms); } finally { globalThis.setTimeout = realSetTimeout; globalThis.setInterval = realSetInterval; }
+  return made;
+};
+{ // abort during peer.ready(): the poll loop ends, it does not run out its timeout
+  const { identity, transport } = await simNode();
+  const ac = new AbortController();
+  const built = []; const realPeerStart = AxonaPeer.prototype.start;
+  AxonaPeer.prototype.start = function (...a) { built.push(this); return realPeerStart.apply(this, a); };
+  const p = connect({ nodeIdentity: identity, transport, author: false, signal: ac.signal, ready: { minPeers: 5, timeoutMs: 20_000, pollMs: 37 } });
+  await quiet(200);
+  AxonaPeer.prototype.start = realPeerStart;
+  const peer = built[0];
+  let polls = 0;                                                       // every read of the synaptome size is one poll of ready()
+  const syn = peer._node.synaptome; const sizeOf = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+  Object.defineProperty(syn, 'size', { configurable: true, get() { polls++; return sizeOf.call(syn); } });
+  await quiet(150);
+  const pollsBefore = polls;
+  ac.abort();
+  const r = await within(p, 2000);
+  polls = 0;
+  const made = await census(700);                                     // nineteen poll periods
+  check('T1 abort during peer.ready() (timeout 20 s, poll 37 ms): it WAS polling; after the AbortError not one more poll runs and not one timer or interval is created in 700 ms',
+    pollsBefore >= 2 && r.ok === false && r.e?.name === 'AbortError' && polls === 0 && made === 0, JSON.stringify({ pollsBefore, name: r.e?.name, pollsAfter: polls, timersMadeAfter: made }));
+}
+{ // ready() itself: a signal ends the wait at once, and a peer closed under it ends it too
+  const { identity, transport } = await simNode();
+  const c = await connect({ nodeIdentity: identity, transport, author: false, ready: false });
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const waiting = c.peer.ready({ minPeers: 9, timeoutMs: 20_000, pollMs: 5_000, signal: ac.signal });   // one long sleep
+  await quiet(60); ac.abort();
+  const a = await within(waiting, 500);
+  const tookMs = Date.now() - t0;
+  const pre = new AbortController(); pre.abort();
+  const b = await within(c.peer.ready({ minPeers: 9, timeoutMs: 20_000, signal: pre.signal }), 500);
+  const closing = c.peer.ready({ minPeers: 9, timeoutMs: 20_000, pollMs: 40 });   // no signal: the caller forgot one
+  await quiet(60); await c.peer.closeUrgent();
+  const d = await within(closing, 500);
+  check('T2 peer.ready({ signal }): aborted inside a 5 s sleep it returns in under 300 ms with reason aborted (the sleep is cancelled, not waited out); an already-aborted signal returns at once; with NO signal, a peer closed under the wait ends it with reason stopped',
+    a.ok === true && a.v.reason === 'aborted' && a.v.ready === false && tookMs < 300 && b.ok === true && b.v.reason === 'aborted' && d.ok === true && d.v.reason === 'stopped' && d.v.ready === false,
+    JSON.stringify({ a: a.v, tookMs, b: b.v, d: d.v, late: [a.late, b.late, d.late] }));
+}
+{ // abort during the live-bind wait: its interval, its timer and its listener go at once
+  const { identity, transport } = await simNode();
+  let reads = 0, listeners = 0;
+  transport.meshBoundCount = () => { reads++; return 0; };
+  transport.onPeerBound = () => { listeners++; return () => { listeners--; }; };
+  const ac = new AbortController();
+  const p = connect({ nodeIdentity: identity, transport, author: false, signal: ac.signal, ready: { minPeers: 0, timeoutMs: 20_000 } });
+  await quiet(700);                                                    // ready() returns at once (minPeers 0); the bind wait is polling every 250 ms
+  const before = { reads, listeners };
+  ac.abort();
+  const r = await within(p, 2000);
+  reads = 0;
+  const made = await census(900);
+  check('T3 abort during the live-bind wait (deadline 20 s): it WAS polling with its bind listener attached (the peer holds one of its own too); after the AbortError no read of the bind count, no listener left, and no timer or interval created in 900 ms',
+    before.reads >= 2 && before.listeners >= 1 && r.ok === false && r.e?.name === 'AbortError' && reads === 0 && listeners === 0 && made === 0, JSON.stringify({ before, name: r.e?.name, readsAfter: reads, listeners, timersMadeAfter: made }));
+}
+{ // abort during integrate(): the lookup may finish, the closed peer dials nobody
+  const { identity, transport } = await simNode();
+  const other = await simNode(); await other.transport.start(other.identity.id);
+  let opens = 0; const realOpen = transport.openConnection.bind(transport);
+  transport.openConnection = async (...a) => { opens++; return realOpen(...a); };
+  const realFind = AxonaPeer.prototype.findKClosest; let finds = 0, release;
+  AxonaPeer.prototype.findKClosest = function () { finds++; return new Promise((res) => { release = () => res([BigInt('0x' + other.identity.id)]); }); };
+  const ac = new AbortController();
+  const p = connect({ nodeIdentity: identity, transport, author: false, signal: ac.signal, allowBridgeOnly: true, ready: { minPeers: 0, timeoutMs: 50 } });
+  await quiet(300);
+  const inLookup = finds;
+  ac.abort();
+  const r = await within(p, 2000);
+  release();                                                           // the lookup answers AFTER the connect was cancelled and the peer closed
+  await quiet(300);
+  AxonaPeer.prototype.findKClosest = realFind;
+  check('T4 abort while integrate() awaits its lookup: connect() rejects; when the lookup then answers with a neighbour, the closed peer opens NO connection to it',
+    inLookup === 1 && r.ok === false && r.e?.name === 'AbortError' && opens === 0, JSON.stringify({ inLookup, name: r.e?.name, opens }));
+  try { await other.transport.stop(); } catch { /* */ }
+}
+
 console.log('\n[S] the managed session hands its generation signal to connect()');
 {
   const n0 = sockets.length;

@@ -440,7 +440,7 @@ export const topicLifetimeMethods = {
   // with no reader seat, and a role whose upstream is gone or unknown.
   // Synchronous and best-effort; never called by closeUrgent().
   _leaveStepDown() {
-    const out = { stepped: 0, rehomed: 0 };
+    const out = { stepped: 0, rehomeSent: 0 };   // REHOME messages SENT: attempts, never confirmed reattachments (Aster c6d6338c)
     if (!this._topicLifetime) return out;
     const me = lc(idHex(this.nodeId));
     for (const [t, role] of [...this.axonRoles]) {
@@ -454,7 +454,7 @@ export const topicLifetimeMethods = {
         try { const ag = this._attachedGenOf(t); this._route(idBig(h), T.REHOME, { topicId: idHex(t), from: idHex(this.nodeId), upstream: up, ...(ag ? { gen: { ...ag } } : {}) }); n++; } catch { /* best-effort */ }
       }
       try { this._send(T.UNSUB, { topicId: idHex(t), via: [up], subscriberId: idHex(this.nodeId), steppedDown: true }); } catch { /* best-effort */ }
-      out.stepped++; out.rehomed += n;
+      out.stepped++; out.rehomeSent += n;
       this._rolesSteppedDown++;
       this._log('info', 'child-stepped-down', { topic: idHex(t).slice(0, 12), why: 'leave', rehomed: n, upstream: up.slice(0, 10) });
     }

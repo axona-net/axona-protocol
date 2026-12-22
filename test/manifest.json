@@ -1642,6 +1642,11 @@
       "note": "Environment-Gated Disconnect r4 (David 2026-12-22 'complete the current implementation'): connect({ signal }) rejects with AbortError at once and closes what it built. [W] the real web transport on a silent socket, abort during the bridge handshake: socket closed, no redial in 6 s. [R] a real peer on the sim transport, abort during peer.ready: under 1 s, transport stopped, peer and its manager stopped; success releases the listener. [S] createManagedSession hands its generation signal to connect(). Eight mutants red. No live RTCPeerConnection is exercised here."
     },
     {
+      "file": "fence_leave_shutdown.mjs",
+      "class": "default",
+      "note": "Environment-Gated Disconnect r5 (Aster c6d6338c finding 2): what leave() leaves behind and what its hard deadline bounds. Real AxonaPeers on SimNetwork armed with the maintenance interval and a bridge return. [A] after leave() then stop() no timer of the peer is left and neither fires in 800 ms. [B] the shared shutdown runs before leave()'s first await and ends a running trial. [C] a 30 ms deadline with a 300 ms transport stop: the peer is fenced at 120 ms, leave() resolves only when the stop does, wireMs and elapsedMs reported apart. [D] a throwing stop is reported closed:false, never thrown. [E] the report's fields. [F] the managed session fires onDisconnected only after the stop resolved. Nine mutants red."
+    },
+    {
       "file": "fence_merge_reserve_exhaustion.mjs",
       "class": "default",
       "note": "dual-root 4(d) d3: W's own writes during a round draw on MERGE_WRITE_RESERVE_ENTRIES and the next is refused with refused-merge-reserve; nothing pinned is evicted; after completion the refused write re-sent is stamped; the reserve and pins clear at completion. Mutant: admit past the reserve -> 1 fails."

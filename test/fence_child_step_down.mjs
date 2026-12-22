@@ -245,7 +245,7 @@ console.log('\n[LV] a child that LEAVES tells its readers and its parent (Enviro
   check('precondition: a healthy two-reader child, nothing sent yet', before.rehome === 0 && before.unsub === 0 && ctx.held(TP(20)));
   check('at leave: REHOME to EACH reader from this node naming the upstream, ONE UNSUB marked steppedDown via the parent, and the result counts them',
     rh.length === 2 && new Set(rh.map((r) => r.target)).size === 2 && rh.every((r) => (r.target === A || r.target === B) && lc(r.payload.from) === lc(idHex(SELF)) && lc(r.payload.upstream) === lc(idHex(ROOT)))
-    && un.length === 1 && lc(un[0].payload.via[0]) === lc(idHex(ROOT)) && lc(un[0].payload.subscriberId) === lc(idHex(SELF)) && out.stepped === 1 && out.rehomed === 2,
+    && un.length === 1 && lc(un[0].payload.via[0]) === lc(idHex(ROOT)) && lc(un[0].payload.subscriberId) === lc(idHex(SELF)) && out.stepped === 1 && out.rehomeSent === 2,
     JSON.stringify({ rh: rh.length, un: un.length, out }));
   check('nothing is retired and no LEFT record is written (the node is leaving; custody was the handoff\'s): the role still stands, the count moved by one',
     ctx.held(TP(20)) && ctx.am._leftRecords.size === before.left && ctx.am.inspectAdmission().lifetime.steppedDown === before.counted + 1 && ctx.log('child-stepped-down').some((r) => r.ctx.why === 'leave'));
@@ -261,13 +261,13 @@ console.log('\n[LV] a child that LEAVES tells its readers and its parent (Enviro
   await child(ctx, TP(27), [A]); ctx.am._upstream.set(TP(27), [lc(idHex(SELF))]);                              // upstream is this node
   const out = ctx.am._leaveStepDown();
   check('exempt at leave, as in the sweep: a root, a backup, a read holder, a child with no reader, and a child whose upstream is unknown, unreachable or itself: nothing sent for any of the seven',
-    out.stepped === 0 && out.rehomed === 0 && ctx.sent(T.REHOME).length === 0 && ctx.sent(T.UNSUB, (r) => r.payload.steppedDown === true).length === 0, JSON.stringify(out));
+    out.stepped === 0 && out.rehomeSent === 0 && ctx.sent(T.REHOME).length === 0 && ctx.sent(T.UNSUB, (r) => r.payload.steppedDown === true).length === 0, JSON.stringify(out));
   await child(ctx, TP(28), [A]);
   const st = await child(ctx, TP(29), [A]); st.subscribers.set(lc(idHex(C)), { kind: 'standby' });
   const out2 = ctx.am._leaveStepDown();
   const rh = ctx.sent(T.REHOME);
   check('beside those, the two real children are stepped down and a standby seat gets no REHOME: 2 UNSUBs, 2 REHOMEs, both to the reader',
-    out2.stepped === 2 && out2.rehomed === 2 && rh.length === 2 && rh.every((r) => r.target === A) && ctx.sent(T.UNSUB, (r) => r.payload.steppedDown === true).length === 2, JSON.stringify(out2));
+    out2.stepped === 2 && out2.rehomeSent === 2 && rh.length === 2 && rh.every((r) => r.target === A) && ctx.sent(T.UNSUB, (r) => r.payload.steppedDown === true).length === 2, JSON.stringify(out2));
   const off = manager({ armed: false, neighbors: [ROOT] });
   await child(off, TP(30), [A]);
   const o3 = off.am._leaveStepDown();
