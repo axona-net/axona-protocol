@@ -20,7 +20,7 @@
 // Run: node test/fence_connect_cancel.mjs
 // =====================================================================
 import { connect } from '../src/connect.js';
-import { createManagedSession } from '../src/session.js';
+import { createManagedSession } from '../std/session.js';
 import { createNodeIdentity } from '../src/identity/index.js';
 import { SimNetwork, simTransport } from '../src/transport/sim/index.js';
 import { AxonaPeer } from '../src/dht/AxonaPeer.js';

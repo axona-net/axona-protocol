@@ -1,7 +1,14 @@
 // =====================================================================
-// createManagedSession — Environment-Gated Disconnect v0.2 (axona-docs
-// fd0f9f0; Orion c2748669, 58f9e6f4, 8c5c486f; Aster aceddf45, 75bc4b84,
-// 233d2c56). CLIENT ONLY.
+// @axona/protocol/std/session — createManagedSession. Environment-Gated
+// Disconnect (axona-docs architecture/Environment-Gated-Disconnect-v0.3.md;
+// Orion c2748669, 58f9e6f4, 8c5c486f; Aster aceddf45, 75bc4b84, 233d2c56).
+// CLIENT ONLY.
+//
+// Part of `std` (David 2026-12-22: "Yes, move them into the std library"):
+// an app-layer helper built ONLY on the public AxonaPeer API. It calls
+// peer.leave(), peer.closeUrgent(), peer.nodeId and peer.isSeated(), and
+// nothing with an underscore. Relays vendor src/ only, so this file is never
+// on a relay.
 //
 // A session runs GENERATIONS. Each generation is one peer under one fresh
 // transport identity. The application owns its subscriptions: the session
@@ -91,7 +98,6 @@ export function createManagedSession({
       try {
         report = urgent ? await peer.closeUrgent() : await peer.leave({ drain: true, notify: true, hardDeadlineMs: hardDeadlineMs ?? cfg.leaveHardDeadlineMs });
       } catch (e) { report = { handoff: 'error', error: String(e?.message || e) }; }
-      if (!urgent) { const t = peer._transport ?? peer._node?.transport; try { await t?.stop?.(); } catch { /* */ } }
       setState(gen, s.closed ? 'closed' : 'disconnected');
       s.history.push({ gen, reason, urgent: !!urgent, report });
       try { onDisconnected({ sessionGen: gen, reason, urgent: !!urgent, report }); } catch { /* */ }
@@ -152,7 +158,7 @@ export function createManagedSession({
       setState(gen, s.closed ? 'closed' : 'disconnected');
       return null;
     }
-    const nodeId = typeof peer.nodeId === 'string' ? peer.nodeId : (peer._nodeIdHex?.() ?? null);
+    const nodeId = typeof peer.nodeId === 'string' ? peer.nodeId : null;
     const nodeIdChanged = s.nodeId === null ? true : nodeId !== s.nodeId;   // the old id is compared, never reported
     s.nodeId = nodeId; s.peer = peer; s.lastStartAt = now();
     s.state = 'starting-subscriptions';
@@ -250,23 +256,10 @@ export function createManagedSession({
 }
 
 /**
- * Evidence that a topic is SERVED in this peer, now:
- *   - this node is the topic's ROOT, and not a role staged for a merge; or
- *   - Topic Lifetime armed: the attachment names a parent and a generation and
- *     a reply to this node's own request COMMITTED it. peer.sub() writes the
- *     attachment record before it sends the SUB, so the record alone proves
- *     nothing (Orion eb617ade); or
- *   - Topic Lifetime off: an upstream is pinned.
- * A backup, read-holder or staging role with no attachment is not evidence.
+ * Evidence that a topic is SERVED in this peer, now: the peer's own public
+ * answer, peer.isSeated(topic). A peer that cannot answer is not seated.
  */
 export async function defaultSeatedCheck(peer, topic) {
-  const am = peer?._requireAxonaManager?.('session') ?? peer?._axonaManager;
-  if (!am) return false;
-  let tb;
-  try { tb = (await peer._resolveReadTopic(topic, 'session')).topicIdBig; } catch { return false; }
-  if (!am.mySubscriptions?.has(tb)) return false;
-  const role = am.axonRoles?.get(tb);
-  if (role?.isRoot && !role.staging) return true;
-  if (am._topicLifetime) { const a = am._attach?.get(tb); return !!(a && a.from && a.gen && a.committed > 0); }
-  return !!(am._upstream?.get(tb)?.length);
+  if (typeof peer?.isSeated !== 'function') return false;
+  try { return !!(await peer.isSeated(topic)); } catch { return false; }
 }

@@ -3451,10 +3451,16 @@ export class AxonaPeer extends DHT {
       this._onNegotiationFailedUnsub = null;
     }
 
-    // (5) close transport
-    if (this._transport && typeof this._transport.stop === 'function') {
-      try { await this._transport.stop(); }
-      catch { /* swallow — we're shutting down */ }
+    // (5) close transport. The same resolution the announcement and
+    // closeUrgent() use: a host that wires its transport onto node.transport
+    // (not the constructor option) is stopped too. Before 4.176.0 only the
+    // constructor's transport was, and a caller had to reach for the other.
+    {
+      const leaving = this._transport ?? this._node?.transport;
+      if (leaving && typeof leaving.stop === 'function') {
+        try { await leaving.stop(); }
+        catch { /* swallow — we're shutting down */ }
+      }
     }
 
     this._haltLocalTimers();
@@ -6379,6 +6385,39 @@ export class AxonaPeer extends DHT {
     throw new SubscribeError(ErrorCodes.SUBSCRIBE_INVALID_TOPIC,
       `peer.sub: invalid since value: ${String(since)}`,
       { context: { since } });
+  }
+
+  /**
+   * This node's id, 66-char hex. PUBLIC (4.176.0). It names this peer for as
+   * long as this peer lives and no longer: a new peer has a new id. Never
+   * persist it, and never chain one to the next. null if the node has no id.
+   */
+  get nodeId() { try { return this._nodeIdHex(); } catch { return null; } }
+
+  /**
+   * Is this peer SERVED on `topic`, now? PUBLIC (4.176.0); the managed session
+   * in std asks it before an application flushes an outbox. True when:
+   *   - this node is the topic's ROOT, and not a role staged for a merge; or
+   *   - Topic Lifetime armed: the attachment names a parent and a generation
+   *     and a reply to this node's own request COMMITTED it. sub() writes the
+   *     attachment record before it sends the SUB, so the record alone proves
+   *     nothing (Orion eb617ade); or
+   *   - Topic Lifetime off: an upstream is pinned.
+   * A backup, read-holder or staging role with no attachment is not evidence.
+   * It proves a subscription seat. It does NOT prove the application has
+   * processed replay through its checkpoint.
+   */
+  async isSeated(topic) {
+    let am;
+    try { am = this._requireAxonaManager('isSeated'); } catch { am = this._axonaManager; }
+    if (!am) return false;
+    let tb;
+    try { tb = (await this._resolveReadTopic(topic, 'isSeated')).topicIdBig; } catch { return false; }
+    if (!am.mySubscriptions?.has(tb)) return false;
+    const role = am.axonRoles?.get(tb);
+    if (role?.isRoot && !role.staging) return true;
+    if (am._topicLifetime) { const at = am._attach?.get(tb); return !!(at && at.from && at.gen && at.committed > 0); }
+    return !!(am._upstream?.get(tb)?.length);
   }
 
   _nodeIdHex() {

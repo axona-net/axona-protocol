@@ -49,8 +49,8 @@ import {
   AxonaPeer, AxonaDomain, NeuronNode, Synapse, SimNetwork, simTransport,
   createNodeIdentity, createAuthorIdentity, clz264,
 } from '../src/index.js';
-import { createManagedSession } from '../src/session.js';
-import { EnvironmentMonitor } from '../src/runtime/EnvironmentMonitor.js';
+import { createManagedSession } from '../std/session.js';
+import { EnvironmentMonitor } from '../std/environment.js';
 
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
@@ -334,9 +334,10 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   await never.sess.close();
 }
 { // L defaultSeatedCheck: what counts as evidence
-  const { defaultSeatedCheck } = await import('../src/session.js');
+  const { defaultSeatedCheck } = await import('../std/session.js');
   const TB = 5n;
-  const mk = (am) => ({ _requireAxonaManager: () => ({ mySubscriptions: new Set([TB]), ...am }), _resolveReadTopic: async () => ({ topicIdBig: TB }) });
+  // peer.isSeated is the KERNEL's answer (src/dht/AxonaPeer.js); std only asks it. The double borrows the real method.
+  const mk = (am) => ({ _requireAxonaManager: () => ({ mySubscriptions: new Set([TB]), ...am }), _resolveReadTopic: async () => ({ topicIdBig: TB }), isSeated: AxonaPeer.prototype.isSeated });
   const placeholder = { gen: null, from: null, nonce: 'aa', seq: 1, attempts: new Map(), committed: 0 };
   const r = {
     placeholder: await defaultSeatedCheck(mk({ _topicLifetime: true, _attach: new Map([[TB, placeholder]]) }), 't'),
@@ -362,7 +363,7 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   await c.peer.closeUrgent();
 }
 { // M the adapters: a suspend clears through the adapter's own clock, and the state at attach is read
-  const { attachNode, attachBrowser } = await import('../src/runtime/EnvironmentMonitor.js');
+  const { attachNode, attachBrowser } = await import('../std/environment.js');
   const m = new EnvironmentMonitor();
   const ready = []; m._onReady = (e) => ready.push(e.reason);
   const off = attachNode(m, { os: { networkInterfaces: () => ({ en0: [{ internal: false }] }) }, intervalMs: 600, fastMs: 20 });
@@ -383,11 +384,11 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
     nodeOffline === true && browserSeeded === true && m3.serving === false, JSON.stringify({ nodeOffline, blocking3: [...m3.blocking] }));
 }
 { // M2 a hidden tab: leave at once by default; the APPLICATION may set a grace (David 2026-12-22: 30 s on desktop, option B)
-  const EM = await import('../src/runtime/EnvironmentMonitor.js');
+  const EM = await import('../std/environment.js');
   const { attachBrowser } = EM;
   const fs = await import('node:fs');
-  const monitorSrc = fs.readFileSync(new URL('../src/runtime/EnvironmentMonitor.js', import.meta.url), 'utf8');
-  const sessionSrc = fs.readFileSync(new URL('../src/session.js', import.meta.url), 'utf8');
+  const monitorSrc = fs.readFileSync(new URL('../std/environment.js', import.meta.url), 'utf8');
+  const sessionSrc = fs.readFileSync(new URL('../std/session.js', import.meta.url), 'utf8');
   const code = (src) => src.split('\n').filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*') && !l.trim().startsWith('/*')).join('\n');
   check('M2 the invariant holds: the kernel reads NO user-agent. EnvironmentMonitor.js and session.js contain no navigator.userAgent, userAgentData or maxTouchPoints in code, and export no device judgement',
     !/userAgent|maxTouchPoints/.test(code(monitorSrc)) && !/userAgent|maxTouchPoints/.test(code(sessionSrc)) && EM.isDesktopBrowser === undefined && EM.DESKTOP_HIDDEN_GRACE_MS === undefined,
@@ -480,7 +481,7 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   }
 }
 { // M3 runtime stress: late ticks or a full heap for 10 s is an orderly leave; 10 s of good ticks brings it back (David 2026-12-22)
-  const { attachBrowser, attachNode, MONITOR_DEFAULTS: D } = await import('../src/runtime/EnvironmentMonitor.js');
+  const { attachBrowser, attachNode, MONITOR_DEFAULTS: D } = await import('../std/environment.js');
   // A monitor on clocks the test owns. step(ms) advances both clocks and ticks as a 1000 ms timer would.
   const rig = (opts = {}) => {
     let wall = 1_000_000, mono = 5000; const loss = [], ready = [], diag = [];
@@ -603,6 +604,58 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   check('M5 start() called by the app still REJECTS to its caller with the same error (the app awaited it; onConnectError is not called for it)',
     direct === 'MESH_UNREACHABLE' && errs.length === 1, JSON.stringify({ direct, errs: errs.length }));
   await sess.close();
+}
+{ // M6 the std rule: the monitor, the session and the desktop check use ONLY the public peer API
+  const fs = await import('node:fs');
+  const read = (f) => fs.readFileSync(new URL(`../std/${f}`, import.meta.url), 'utf8');
+  const code = (src) => src.split('\n').filter((l) => { const s = l.trim(); return !(s.startsWith('//') || s.startsWith('*') || s.startsWith('/*')); }).join('\n');
+  const files = ['environment.js', 'session.js', 'desktop.js'];
+  const found = {};
+  for (const f of files) {
+    const c = code(read(f));
+    found[f] = {
+      importsKernel: /from\s+['"]\.\.\/src\//.test(c) || /import\(['"]\.\.\/src\//.test(c),
+      imports: (c.match(/^\s*import\s/mg) || []).length,
+      peerInternals: (c.match(/\b(?:peer|late|p)\??\._[A-Za-z]/g) || []),
+      managerReach: /_axonaManager|_requireAxonaManager|_resolveReadTopic|_nodeIdHex|_transport\b|_node\b/.test(c),
+    };
+  }
+  check('M6 std/environment.js, std/session.js and std/desktop.js import nothing from the kernel, and no line of code reads an underscore member of a peer or names a manager internal',
+    files.every((f) => !found[f].importsKernel && found[f].imports === 0 && found[f].peerInternals.length === 0 && !found[f].managerReach), JSON.stringify(found));
+  const std = await import('../std/index.js');
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  check('M6 one import path: everything is exported from @axona/protocol/std, and the two paths that never shipped (./session.js, ./runtime/*.js) are gone from the package',
+    ['EnvironmentMonitor', 'attachBrowser', 'attachNode', 'tickLoop', 'createManagedSession', 'defaultSeatedCheck', 'isDesktopBrowser', 'hiddenGraceMs', 'DESKTOP_HIDDEN_GRACE_MS', 'chunkBytes'].every((k) => k in std)
+    && !('./session.js' in pkg.exports) && !('./runtime/*.js' in pkg.exports) && pkg.exports['./std'] === './std/index.js' && !fs.existsSync(new URL('../src/session.js', import.meta.url)) && !fs.existsSync(new URL('../src/runtime', import.meta.url)),
+    JSON.stringify({ missing: ['EnvironmentMonitor', 'attachBrowser', 'createManagedSession', 'isDesktopBrowser', 'hiddenGraceMs'].filter((k) => !(k in std)), exports: Object.keys(pkg.exports).filter((k) => /session|runtime|std/.test(k)) }));
+  // The desktop judgement: the application's, in std.
+  const UA = {
+    macChrome: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36', maxTouchPoints: 0, userAgentData: { mobile: false, platform: 'macOS' } },
+    winFirefox: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0', maxTouchPoints: 0 },
+    linuxChrome: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36', maxTouchPoints: 0 },
+    iphone: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1', maxTouchPoints: 5 },
+    ipadDesktopUA: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15', maxTouchPoints: 5 },
+    androidPhone: { userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36', maxTouchPoints: 5, userAgentData: { mobile: true, platform: 'Android' } },
+    androidTablet: { userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36', maxTouchPoints: 5, userAgentData: { mobile: false, platform: 'Android' } },
+    unknown: { userAgent: '' },
+  };
+  const g = Object.fromEntries(Object.entries(UA).map(([k, nav]) => [k, std.hiddenGraceMs({ navigator: nav })]));
+  check('M6 std.hiddenGraceMs: 30000 for Mac Chrome, Windows Firefox and Linux Chrome; 0 for an iPhone, an iPad sending a Mac user-agent, an Android phone, an Android tablet, an empty user-agent and no navigator at all',
+    std.DESKTOP_HIDDEN_GRACE_MS === 30000 && g.macChrome === 30000 && g.winFirefox === 30000 && g.linuxChrome === 30000 && g.iphone === 0 && g.ipadDesktopUA === 0 && g.androidPhone === 0 && g.androidTablet === 0 && g.unknown === 0 && std.hiddenGraceMs({}) === 0 && std.hiddenGraceMs(undefined) === 0, JSON.stringify(g));
+  // The three public members the session now uses in place of internals.
+  const c = await makePeer(); await link(c, anchor);
+  const absent = { region: 'useast', name: `env-fence-public-${Math.floor(Math.random() * 1e9)}` };
+  const idOk = typeof c.peer.nodeId === 'string' && c.peer.nodeId.toLowerCase() === c.hex.toLowerCase();
+  const notSeated = await c.peer.isSeated(absent);
+  await c.peer.pub(absent, { v: 1 }, { signWith: author });
+  await c.peer.sub(absent, () => {}, { since: 'latest' });
+  const seatedRoot = await c.peer.isSeated(absent);                     // alone on the topic: this node is its root
+  let nodeStops = 0; const realStop = c.node.transport.stop.bind(c.node.transport);
+  c.node.transport.stop = async (...a) => { nodeStops++; return realStop(...a); };
+  c.peer._transport = null;                                             // a host that wired its transport onto node.transport only
+  await c.peer.leave({ drain: false, notify: false, hardDeadlineMs: 500 });
+  check('M6 the public members the session uses: peer.nodeId is this node\'s hex id; peer.isSeated() is false for a topic never subscribed and true once this node roots and subscribes it; leave() stops a transport that was wired onto node.transport only',
+    idOk && notSeated === false && seatedRoot === true && nodeStops === 1 && c.peer._started === false, JSON.stringify({ idOk, notSeated, seatedRoot, nodeStops, started: c.peer._started }));
 }
 { // N nothing local keeps running after closeUrgent
   const c = await makePeer(); await link(c, anchor);

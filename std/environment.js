@@ -1,8 +1,10 @@
 // =====================================================================
-// EnvironmentMonitor — Environment-Gated Disconnect v0.2 (axona-docs
-// fd0f9f0; Orion c2748669, 58f9e6f4, 8c5c486f; Aster aceddf45, 75bc4b84,
-// 233d2c56). CLIENT ONLY: browser/PWA apps and interactive Node seats. It is
-// never attached to a relay process.
+// @axona/protocol/std/environment — EnvironmentMonitor. Environment-Gated
+// Disconnect (axona-docs architecture/Environment-Gated-Disconnect-v0.3.md;
+// Orion c2748669, 58f9e6f4, 8c5c486f; Aster aceddf45, 75bc4b84, 233d2c56).
+// CLIENT ONLY: browser/PWA apps and interactive Node seats. It is never
+// attached to a relay process, and it cannot be: it lives in `std`, and
+// relays vendor src/ only. It imports nothing and touches no kernel object.
 //
 // One state machine for every runtime. Signals are INJECTED (signal(kind) and
 // tick()), so the whole monitor runs in Node tests; the adapters at the bottom
