@@ -20,6 +20,16 @@
 // Serving is possible only when no blocking condition stands and, after a
 // suspend, `stabilizeTicks` consecutive ticks have each arrived within
 // `stableTickMaxMs` of the last.
+//
+// THE DOCUMENT'S VISIBILITY IS ITS OWN FACT (r5; Aster c6d6338c). It is not
+// the grace an application allows a hidden tab, and it is not pagehide. The
+// adapter reports it with noteVisibility() at every event, read from the
+// document then. The monitor holds one rule on it: A NODE THAT IS NOT SERVING
+// AND WHOSE DOCUMENT IS HIDDEN IS BLOCKED BY 'hidden'. So a hidden tab still
+// inside its grace that is cut off (offline, freeze, pagehide, a suspend,
+// stress) does not come back when that condition clears. It comes back when
+// the document is visible, once. And an interval that touched hidden time is
+// never judged on lateness: a browser slows a hidden page's timers on purpose.
 // =====================================================================
 
 export const MONITOR_DEFAULTS = Object.freeze({
@@ -39,7 +49,7 @@ export const MONITOR_DEFAULTS = Object.freeze({
 /** kind → { action, blocks?, clears?, hardDeadlineMs? } */
 export const SIGNALS = Object.freeze({
   'visibility-hidden':   { action: 'orderly', blocks: 'hidden', hardDeadlineMs: 1500 },
-  'pagehide':            { action: 'orderly', blocks: 'hidden', hardDeadlineMs: 1000 },
+  'pagehide':            { action: 'orderly', blocks: 'pagehidden', hardDeadlineMs: 1000 },
   'page-freeze':         { action: 'urgent',  blocks: 'frozen' },
   'network-offline':     { action: 'urgent',  blocks: 'offline' },
   'interfaces-none':     { action: 'urgent',  blocks: 'offline' },
@@ -49,7 +59,7 @@ export const SIGNALS = Object.freeze({
   'origin-lock-yield':   { action: 'orderly', blocks: 'follower', hardDeadlineMs: 1500 },
   'origin-lock-lost':    { action: 'urgent',  blocks: 'follower' },
   'visibility-visible':  { action: 'restore', clears: 'hidden' },
-  'pageshow':            { action: 'restore', clears: 'hidden' },
+  'pageshow':            { action: 'restore', clears: 'pagehidden' },
   'page-resume':         { action: 'restore', clears: 'frozen' },
   'network-online':      { action: 'restore', clears: 'offline' },
   'interfaces-live':     { action: 'restore', clears: 'offline' },
@@ -78,24 +88,51 @@ export class EnvironmentMonitor {
     this._badRunMs = 0;                   // how long late ticks or a full heap have run
     this._okRunMs = 0;                    // how long good ticks have run since stress stood
     this._memRatio = null;                // last heap used / limit the adapter reported
+    this._docHidden = null;               // is the document hidden: true / false, or null where nobody has said (a Node seat)
+    this._taint = false;                  // the interval since the last tick touched hidden or frozen time
     this.diagnostics = [];
   }
 
   get serving() { return this.blocking.size === 0; }
+
+  /**
+   * What the document's visibility IS, read by the adapter at every event.
+   * Not a signal: it causes no loss and no return by itself. A hidden tab
+   * inside an application's grace is hidden here and still serving.
+   */
+  noteVisibility(hidden) {
+    const h = hidden === true ? true : hidden === false ? false : null;
+    if (h === true || this._docHidden === true) this._taint = true;
+    this._docHidden = h;
+  }
+
+  // The rule above, applied whenever a blocking condition is added and before
+  // any restore decides. Hidden and not serving: latch 'hidden'. Known visible:
+  // a 'hidden' latch is stale and goes.
+  _reconcileHidden() {
+    if (this._docHidden === true && this.blocking.size > 0) this.blocking.add('hidden');
+    else if (this._docHidden === false) this.blocking.delete('hidden');
+  }
 
   /** Feed one named signal. Returns the action taken. */
   signal(kind, detail = undefined) {
     const def = SIGNALS[kind];
     if (!def) return 'unknown';
     if (def.action === 'diagnostic') { this._diag(kind, detail); return 'diagnostic'; }
+    if (def.blocks === 'hidden' || def.blocks === 'frozen' || def.blocks === 'pagehidden'
+      || def.clears === 'hidden' || def.clears === 'frozen' || def.clears === 'pagehidden') this._taint = true;
+    if (kind === 'visibility-hidden') this._docHidden = true;         // the signal says what the document is
+    if (kind === 'visibility-visible') this._docHidden = false;
     if (def.action === 'restore') {
       const was = this.serving;
+      this._reconcileHidden();                                         // visibility is read BEFORE eligibility can return
       this.blocking.delete(def.clears);
       if (!was && this.serving) this._onReady({ reason: kind });
       return 'restore';
     }
     const was = this.serving;
     this.blocking.add(def.blocks);
+    this._reconcileHidden();                                           // cut off while hidden: latched now
     if (def.blocks === 'suspended') this._goodTicks = 0;
     if (was) this._onLoss({ reason: kind, urgent: def.action === 'urgent', ...(def.hardDeadlineMs ? { hardDeadlineMs: def.hardDeadlineMs } : {}) });
     return def.action;
@@ -125,6 +162,7 @@ export class EnvironmentMonitor {
       if (dMono <= this.cfg.stableTickMaxMs) this._goodTicks++; else this._goodTicks = 0;
       if (this._goodTicks >= this.cfg.stabilizeTicks) {
         const was = this.serving;
+        this._reconcileHidden();                                       // a wake while hidden does not return
         this.blocking.delete('suspended'); this._goodTicks = 0;
         if (!was && this.serving) this._onReady({ reason: 'stabilized' });
         return 'stabilized';
@@ -132,7 +170,13 @@ export class EnvironmentMonitor {
       return 'stabilizing';
     }
     const lateMs = dMono - (Number.isFinite(expectedMs) && expectedMs >= 0 ? expectedMs : 1000);
-    const stress = this._stress(lateMs, dMono);
+    // Lateness is judged only on an interval that was visible from end to end.
+    // Hidden NOW, or hidden or frozen at any moment since the last tick (the
+    // tick that follows a return to visible was armed while hidden): unjudged.
+    const hiddenNow = this._docHidden === true || this.blocking.has('hidden') || this.blocking.has('frozen') || this.blocking.has('pagehidden');
+    const unjudged = hiddenNow || this._taint;
+    this._taint = hiddenNow;
+    const stress = this._stress(lateMs, dMono, unjudged);
     if (stress) return stress;
     if (lateMs > this.cfg.lagDiagMs) { this._diag('event-loop-lag', { dWall, dMono, lateMs }); return 'lag'; }
     return 'ok';
@@ -147,10 +191,9 @@ export class EnvironmentMonitor {
    * late tick there is ignored outright; an on-time one still counts toward
    * recovery. Returns 'stress' / 'stress-cleared' when the state changed.
    */
-  _stress(lateMs, dMono) {
+  _stress(lateMs, dMono, unjudged = false) {
     if (this.cfg.stressLeave !== true) return null;
     const late = lateMs > this.cfg.stressLagMs;
-    const unjudged = this.blocking.has('hidden') || this.blocking.has('frozen');
     const memFull = this._memRatio !== null && this._memRatio >= this.cfg.memStressRatio;
     if ((late && !unjudged) || memFull) {
       this._okRunMs = 0; this._badRunMs += dMono;
@@ -205,16 +248,27 @@ export function tickLoop(monitor, { baseMs = 1000, fastMs = 250, each = null, un
 /**
  * Browser: visibility, pagehide/pageshow, freeze/resume, online/offline.
  *
- * `hiddenGraceMs`: how long a tab that goes hidden WHILE ATTACHED waits before
+ * `hiddenGraceMs`: how long a tab that goes hidden WHILE SERVING waits before
  * the orderly leave. Default 0: leave at once. THE APPLICATION sets it (David
  * 2026-12-22: a 30 s grace on a desktop browser, none anywhere else). The
  * kernel does not judge what kind of device it is on: capability is measured
  * from behaviour, never from a user-agent string, and this file reads none
  * (option B, David 2026-12-22). Becoming visible inside the grace cancels
- * it and nothing is signalled. pagehide, freeze and offline are never delayed,
- * and each ends a pending grace: the browser gives no second chance there. A
- * page that is ALREADY hidden at attach gets no grace: how long it has been
- * hidden is unknown.
+ * it and nothing is signalled.
+ *
+ * The grace is a timer and nothing else. What the document's visibility IS
+ * goes to the monitor at EVERY event (noteVisibility), read from the document
+ * then, before the event's own signal. That is what keeps these apart:
+ *   - pagehide, freeze and offline are never delayed, and each ends a pending
+ *     grace. The monitor latches 'hidden' on the cut-off node, so online,
+ *     resume or pageshow alone do not bring it back while the document is
+ *     still hidden. Becoming visible does, once.
+ *   - pageshow clears pagehide's block only. It does not make a hidden
+ *     document visible: a page loaded in a background tab gets a pageshow.
+ *   - a tab that goes hidden while NOT serving gets no grace: there is no
+ *     connection for a grace to keep.
+ *   - a page ALREADY hidden at attach gets no grace: how long it has been
+ *     hidden is unknown.
  *
  * It also turns runtime-stress leaving ON (unless the monitor was built with
  * stressLeave: false) and feeds the monitor the heap ratio before each tick.
@@ -226,29 +280,33 @@ export function attachBrowser(monitor, win = globalThis.window, doc = globalThis
   const grace = Number.isFinite(hiddenGraceMs) && hiddenGraceMs > 0 ? hiddenGraceMs : 0;
   let graceTimer = null;
   const endGrace = () => { if (graceTimer !== null) { clearTimer(graceTimer); graceTimer = null; } };
+  // Read the document and tell the monitor, every time. No event is trusted to imply it.
+  const hiddenNow = () => { const h = doc.visibilityState === 'hidden'; monitor.noteVisibility(h); return h; };
+  const cutOff  = (kind) => () => { endGrace(); hiddenNow(); monitor.signal(kind); };   // never delayed
+  const restore = (kind) => () => { hiddenNow(); monitor.signal(kind); };              // visibility re-read before eligibility can return
   // The state the page is ALREADY in: no event is coming for it.
-  if (doc.visibilityState === 'hidden') monitor.signal('visibility-hidden');
+  if (hiddenNow()) monitor.signal('visibility-hidden');
   if (win.navigator && win.navigator.onLine === false) monitor.signal('network-offline');
   listen(off, doc, 'visibilitychange', () => {
-    if (doc.visibilityState !== 'hidden') { endGrace(); monitor.signal('visibility-visible'); return; }
-    if (grace <= 0) { monitor.signal('visibility-hidden'); return; }
+    if (!hiddenNow()) { endGrace(); monitor.signal('visibility-visible'); return; }
+    if (grace <= 0 || !monitor.serving) { endGrace(); monitor.signal('visibility-hidden'); return; }
     if (graceTimer !== null) return;                                   // one grace per hidden spell
     graceTimer = setTimer(() => {
       graceTimer = null;
-      if (doc.visibilityState === 'hidden') monitor.signal('visibility-hidden', { graceMs: grace });
+      if (hiddenNow()) monitor.signal('visibility-hidden', { graceMs: grace });
     }, grace);
   });
-  listen(off, win, 'pagehide', () => { endGrace(); monitor.signal('pagehide'); });
-  listen(off, win, 'pageshow', () => monitor.signal('pageshow'));
-  listen(off, doc, 'freeze', () => { endGrace(); monitor.signal('page-freeze'); });
-  listen(off, doc, 'resume', () => monitor.signal('page-resume'));
-  listen(off, win, 'offline', () => { endGrace(); monitor.signal('network-offline'); });
-  listen(off, win, 'online', () => monitor.signal('network-online'));
+  listen(off, win, 'pagehide', cutOff('pagehide'));
+  listen(off, win, 'pageshow', restore('pageshow'));
+  listen(off, doc, 'freeze', cutOff('page-freeze'));
+  listen(off, doc, 'resume', restore('page-resume'));
+  listen(off, win, 'offline', cutOff('network-offline'));
+  listen(off, win, 'online', restore('network-online'));
   off.push(endGrace);
   if (monitor.cfg.stressLeave === null) monitor.cfg.stressLeave = true;          // a browser node leaves under stress
   // Heap use, where the browser reports it (Chromium's performance.memory). Read before each tick.
   const heap = () => { const pm = win.performance?.memory; monitor.noteMemory(pm && pm.jsHeapSizeLimit > 0 ? pm.usedJSHeapSize / pm.jsHeapSizeLimit : null); };
-  off.push(tickLoop(monitor, { baseMs, fastMs, each: heap }));
+  off.push(tickLoop(monitor, { baseMs, fastMs, each: () => { hiddenNow(); heap(); } }));
   return () => { for (const f of off) try { f(); } catch { /* */ } };
 }
 

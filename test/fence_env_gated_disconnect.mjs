@@ -479,6 +479,155 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
       JSON.stringify({ zero: zero.loss.length, five: five.tm.pending(), born: [...born.m.blocking], left, handlers, det: det.loss.length }));
     zero.off(); five.off(); born.off();
   }
+
+  // ── r5 (Aster c6d6338c finding 1): the ORDERS. Each signal alone was fenced above; these are sequences. ──
+  const blk = (r) => [...r.m.blocking].sort().join('+');
+  { // N1 hidden in grace → offline → online
+    const r = rig(UA.macChrome, DESK); r.p.hide();
+    const inGrace = { serving: r.m.serving, timers: r.tm.pending().length };
+    r.p.fire('offline');
+    const cut = { loss: r.loss.map((e) => `${e.reason}:${e.urgent}`), blocking: blk(r), timers: r.tm.pending().length };
+    r.p.fire('online');
+    const online = { ready: r.ready.length, serving: r.m.serving, blocking: blk(r) };
+    r.tm.run();                                                        // the old grace deadline passes
+    const later = { loss: r.loss.length, ready: r.ready.length };
+    r.p.show();
+    const shown = { ready: r.ready.slice(), serving: r.m.serving, blocking: blk(r) };
+    r.p.show(); r.p.fire('online');
+    check('N1 desktop, hidden inside the 30 s grace, then offline, then online: the offline is an URGENT close at once and LATCHES hidden (blocking offline+hidden, no timer left); online alone brings NOTHING back while the document is hidden; the old deadline adds no loss; becoming visible returns ONCE, and a repeated visible or online adds none',
+      inGrace.serving === true && inGrace.timers === 1 && cut.loss.join() === 'network-offline:true' && cut.blocking === 'hidden+offline' && cut.timers === 0 && online.ready === 0 && online.serving === false && online.blocking === 'hidden'
+        && later.loss === 1 && later.ready === 0 && shown.ready.join() === 'visibility-visible' && shown.serving === true && shown.blocking === '' && r.ready.length === 1,
+      JSON.stringify({ inGrace, cut, online, later, shown, readyEnd: r.ready }));
+    r.off();
+  }
+  { // N2 hidden in grace → freeze → resume; and → pagehide → pageshow while still hidden
+    const f = rig(UA.macChrome, DESK); f.p.hide(); f.p.fire('freeze');
+    const cut = { loss: f.loss.map((e) => `${e.reason}:${e.urgent}`), blocking: blk(f) };
+    f.p.fire('resume');
+    const resumed = { ready: f.ready.length, blocking: blk(f) };
+    f.p.show();
+    const g = rig(UA.winFirefox, DESK); g.p.hide(); g.p.fire('pagehide');
+    const gone = { loss: g.loss.map((e) => `${e.reason}:${e.urgent}:${e.hardDeadlineMs}`), blocking: blk(g) };
+    g.p.fire('pageshow');
+    const back = { ready: g.ready.length, blocking: blk(g) };
+    g.p.show();
+    check('N2 hidden inside the grace, then freeze, then resume: urgent close, hidden latched (frozen+hidden); resume alone returns nothing; visible returns once. The same with pagehide then pageshow: an orderly 1 s leave, pagehide\'s own block apart from the document\'s (hidden+pagehidden); pageshow with the document still hidden returns nothing; visible returns once',
+      cut.loss.join() === 'page-freeze:true' && cut.blocking === 'frozen+hidden' && resumed.ready === 0 && resumed.blocking === 'hidden' && f.ready.length === 1 && f.m.serving === true
+        && gone.loss.join() === 'pagehide:false:1000' && gone.blocking === 'hidden+pagehidden' && back.ready === 0 && back.blocking === 'hidden' && g.ready.length === 1 && g.m.serving === true,
+      JSON.stringify({ cut, resumed, fReady: f.ready, gone, back, gReady: g.ready }));
+    f.off(); g.off();
+  }
+  { // N3 a document hidden at attach receives pageshow (every page load fires one)
+    const r = rig(UA.macChrome, DESK, 'hidden');
+    const born = { blocking: blk(r), timers: r.tm.pending().length };
+    r.p.fire('pageshow');
+    const shownEvent = { ready: r.ready.length, serving: r.m.serving, blocking: blk(r) };
+    r.p.fire('online'); r.p.fire('resume');
+    const others = r.ready.length;
+    r.p.show();
+    check('N3 a page loaded hidden (a background tab) that receives pageshow does NOT connect: pageshow clears pagehide\'s block and nothing else; online and resume add nothing; it connects once, when the document becomes visible',
+      born.blocking === 'hidden' && born.timers === 0 && shownEvent.ready === 0 && shownEvent.serving === false && shownEvent.blocking === 'hidden' && others === 0 && r.ready.length === 1 && r.ready[0] === 'visibility-visible' && r.m.serving === true,
+      JSON.stringify({ born, shownEvent, others, ready: r.ready }));
+    r.off();
+  }
+  { // N4 pagehide is its own block; a restore re-reads the document; no event is trusted to imply visibility
+    const v = rig(UA.macChrome, DESK); v.p.fire('pagehide');           // an old Safari: pagehide with the document still reading visible
+    const hid = { loss: v.loss.length, serving: v.m.serving, blocking: blk(v) };
+    v.p.fire('pageshow');
+    const b = rig(UA.macChrome, DESK); b.p.hide(); b.p.fire('pagehide');   // into the back/forward cache
+    b.p.doc.visibilityState = 'visible';                               // restored: the document reads visible and NO visibilitychange is fired
+    b.p.fire('pageshow');
+    const restored = { ready: b.ready.slice(), blocking: blk(b), serving: b.m.serving };
+    b.p.show();                                                        // if the event does come afterwards, it adds nothing
+    const s = rig(UA.macChrome, DESK);
+    s.p.doc.visibilityState = 'hidden';                                // the document went hidden and the event was missed
+    s.p.fire('offline');
+    const silent = { blocking: blk(s) };
+    s.p.fire('online');
+    const silentOnline = s.ready.length;
+    s.p.show();
+    check('N4 pagehide blocks under its own name whatever the document reads (visible: pagehidden alone, not serving, and pageshow returns once). Restored from the back/forward cache with the document visible and no visibilitychange: pageshow re-reads the document, drops the stale hidden latch and returns once; a late visibilitychange adds none. A document that went hidden with the event missed is still latched at the cut-off, because the page is read at every event',
+      hid.loss === 1 && hid.serving === false && hid.blocking === 'pagehidden' && v.ready.length === 1 && v.m.serving === true
+        && restored.ready.join() === 'pageshow' && restored.blocking === '' && restored.serving === true && b.ready.length === 1
+        && silent.blocking === 'hidden+offline' && silentOnline === 0 && s.ready.length === 1,
+      JSON.stringify({ hid, vReady: v.ready, restored, bReady: b.ready, silent, silentOnline, sReady: s.ready }));
+    v.off(); b.off(); s.off();
+  }
+  { // N5 a tab that goes hidden while NOT serving gets no grace; and the latch does not over-block a visible node
+    const r = rig(UA.macChrome, DESK); r.p.fire('offline'); r.p.hide();
+    const hiddenOffline = { timers: r.tm.pending().length, blocking: blk(r), loss: r.loss.length };
+    r.p.fire('online');
+    const stillHidden = r.ready.length;
+    r.p.show();
+    const c = rig(UA.macChrome, DESK); c.p.fire('offline'); c.p.fire('online');
+    check('N5 offline first, then hidden: no grace timer is armed (there is no connection for a grace to keep), hidden is latched, online returns nothing, visible returns once. Control: a VISIBLE node that goes offline and online returns once, with nothing latched',
+      hiddenOffline.timers === 0 && hiddenOffline.blocking === 'hidden+offline' && hiddenOffline.loss === 1 && stillHidden === 0 && r.ready.length === 1
+        && c.loss.length === 1 && c.ready.join() === 'network-online' && c.m.serving === true && blk(c) === '',
+      JSON.stringify({ hiddenOffline, stillHidden, rReady: r.ready, cReady: c.ready }));
+    r.off(); c.off();
+  }
+  // A rig whose clocks the test owns, for lateness and suspend.
+  const clockRig = (opts = {}, vis = 'visible') => {
+    const ck = { wall: 5_000_000, mono: 5_000_000 }; const loss = [], ready = [];
+    const m = new EnvironmentMonitor({ now: () => ck.wall, mono: () => ck.mono, onLoss: (e) => loss.push(e), onReady: (e) => ready.push(e.reason) });
+    const p = page(UA.macChrome, vis), tm = timers();
+    const off = attachBrowser(m, p.win, p.doc, { baseMs: 60_000, setTimer: tm.set, clearTimer: tm.clear, ...opts });
+    m.tick(1000);
+    const step = (dMono, dWall = dMono, expected = 1000) => { ck.mono += dMono; ck.wall += dWall; return m.tick(expected); };
+    return { m, p, tm, loss, ready, off, step };
+  };
+  { // N6 a hidden tab inside its grace is NOT judged on lateness; neither is the tick that spans the return
+    const r = clockRig(DESK); r.p.hide();
+    const during = []; for (let i = 0; i < 9; i++) during.push(r.step(3600));   // 32.4 s of ticks each 2.6 s late: a browser throttling a hidden tab
+    const inGrace = { loss: r.loss.length, blocking: blk(r), bad: r.m._badRunMs };
+    r.p.show();
+    const span = r.step(6000);                                         // armed while hidden, fires after the return: 5 s late
+    const afterSpan = r.m._badRunMs;
+    const v1 = r.step(3600), v2 = r.step(3600), v3 = r.step(3600);     // now visible and truly late: 10.8 s
+    const c = clockRig(DESK);                                          // control: the same lateness on a VISIBLE tab is stress
+    const ctl = [c.step(3600), c.step(3600), c.step(3600)];
+    check('N6 nine ticks each 2.6 s late over 32 s of a hidden grace raise NO runtime-stress (before: the fourth did), and no lateness is banked; the first tick after the tab returns spans hidden time and is not counted either; from then on lateness counts, and stress stands on the third visible late tick (10.8 s), exactly as on a tab that was never hidden',
+      during.every((k) => k !== 'stress') && inGrace.loss === 0 && inGrace.blocking === '' && inGrace.bad === 0 && span !== 'stress' && afterSpan === 0
+        && v1 !== 'stress' && v2 !== 'stress' && v3 === 'stress' && r.loss.length === 1 && r.loss[0].reason === 'runtime-stress' && ctl.join() === 'lag,lag,stress',
+      JSON.stringify({ during, inGrace, span, afterSpan, v: [v1, v2, v3], loss: r.loss.map((e) => e.reason), ctl }));
+    r.off(); c.off();
+  }
+  { // N7 an OS suspend inside the grace: the wake does not return a hidden tab
+    const r = clockRig(DESK); r.p.hide();
+    const slept = r.step(1000, 60_000);                                // the wall clock ran a minute ahead of the monotonic one
+    const cut = { loss: r.loss.map((e) => `${e.reason}:${e.urgent}`), blocking: blk(r) };
+    const t1 = r.step(250, 250, 250), t2 = r.step(250, 250, 250);
+    const woke = { ticks: [t1, t2], ready: r.ready.length, blocking: blk(r) };
+    r.tm.run();                                                        // the grace deadline passes: already left
+    const lossAfter = r.loss.length;
+    r.p.show();
+    check('N7 a suspend detected inside the grace is an urgent close that latches hidden; two good ticks clear the suspend and return NOTHING while the document is hidden; the grace deadline adds no second loss; visible returns once',
+      slept === 'suspend' && cut.loss.join() === 'os-suspend-sleep:true' && cut.blocking === 'hidden+suspended' && woke.ticks.join() === 'stabilizing,stabilized' && woke.ready === 0 && woke.blocking === 'hidden' && lossAfter === 1 && r.ready.length === 1 && r.m.serving === true,
+      JSON.stringify({ slept, cut, woke, lossAfter, ready: r.ready }));
+    r.off();
+  }
+  { // N8 the monitor's own rule, driven by hand: visibility is read before ANY restore decides
+    const a = new EnvironmentMonitor(); const ra = []; a._onReady = (e) => ra.push(e.reason);
+    a.signal('network-offline'); a.noteVisibility(true); a.signal('network-online');     // hidden after the cut-off, no hidden signal ever sent
+    const b = new EnvironmentMonitor({ now: () => bw.wall, mono: () => bw.mono }); const bw = { wall: 9_000_000, mono: 9_000_000 }; const rb = []; b._onReady = (e) => rb.push(e.reason);
+    b.tick(1000); bw.mono += 1000; bw.wall += 60_000; b.tick(1000);                       // suspend while visible
+    b.noteVisibility(true);
+    bw.mono += 250; bw.wall += 250; b.tick(250); bw.mono += 250; bw.wall += 250; const last = b.tick(250);
+    const cNode = new EnvironmentMonitor(); const rc = []; cNode._onReady = (e) => rc.push(e.reason);
+    cNode.signal('interfaces-none'); cNode.signal('interfaces-live');                     // a Node seat: nobody ever reports visibility
+    check('N8 by hand: a node cut off while visible whose document is hidden when the condition clears does not return (an offline cleared by online; a suspend cleared by two good ticks), and each returns once on visibility-visible. A monitor nobody reports visibility to (a Node seat) is untouched: offline then online returns once',
+      ra.length === 0 && a.blocking.has('hidden') && last === 'stabilized' && rb.length === 0 && b.blocking.has('hidden')
+        && (a.signal('visibility-visible'), ra.length === 1) && (b.signal('visibility-visible'), rb.length === 1) && rc.join() === 'interfaces-live' && cNode.serving === true && cNode._docHidden === null,
+      JSON.stringify({ ra, a: [...a.blocking], last, rb, b: [...b.blocking], rc }));
+  }
+  { // N9 the tick itself reads the document
+    const m = new EnvironmentMonitor(); const p = page(UA.macChrome);
+    const off = attachBrowser(m, p.win, p.doc, { baseMs: 20, hiddenGraceMs: 30000 });
+    p.doc.visibilityState = 'hidden';                                  // no event
+    await wait(90);
+    check('N9 with no event at all, the adapter\'s own tick has read the document: the monitor knows it is hidden, and still serves (hidden is not a loss by itself)', m._docHidden === true && m.serving === true, JSON.stringify({ doc: m._docHidden, serving: m.serving }));
+    off();
+  }
 }
 { // M3 runtime stress: late ticks or a full heap for 10 s is an orderly leave; 10 s of good ticks brings it back (David 2026-12-22)
   const { attachBrowser, attachNode, MONITOR_DEFAULTS: D } = await import('../std/environment.js');
