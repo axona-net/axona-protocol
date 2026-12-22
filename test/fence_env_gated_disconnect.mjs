@@ -571,6 +571,31 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   check('M4 closeUrgent() never steps down (it has no wire to speak on); a step-down that throws does not stop leave()',
     calls === 0 && thrower.peer._started === false && r2.steppedDown === undefined, JSON.stringify({ calls, started: thrower.peer._started, r2 }));
 }
+{ // M5 a return the monitor starts whose connect() throws: reported, never an unhandled rejection
+  const unhandled = []; const onUnhandled = (e) => unhandled.push(String(e?.message || e));
+  process.on('unhandledRejection', onUnhandled);
+  const m = new EnvironmentMonitor();
+  const errs = []; let calls = 0;
+  const sess = createManagedSession({
+    monitor: m,
+    connect: async () => { calls++; throw Object.assign(new Error('connect: no live WebRTC peers'), { code: 'MESH_UNREACHABLE' }); },
+    onStartSubscriptions: async () => {}, onStopSubscriptions: () => {},
+    onConnectError: (err, e) => errs.push({ code: err.code, reason: e.reason }),
+  });
+  m.signal('network-offline');
+  m.signal('network-online');                                          // the monitor starts the reconnect; nobody awaits it
+  await wait(60);
+  const hist = sess.history.filter((h) => h.reason === 'connect-failed');
+  let direct = null; try { await sess.start(); } catch (e) { direct = e.code; }
+  await wait(30);
+  process.off('unhandledRejection', onUnhandled);
+  check('M5 the monitor says ready and connect() throws: no unhandled rejection, onConnectError gets the error and the reason, the history records it, and the session holds no peer',
+    unhandled.length === 0 && calls >= 1 && errs.length === 1 && errs[0].code === 'MESH_UNREACHABLE' && errs[0].reason === 'network-online' && hist.length === 1 && hist[0].report.error.includes('no live WebRTC') && sess.peer === null,
+    JSON.stringify({ unhandled, calls, errs, hist: hist.length, peer: !!sess.peer }));
+  check('M5 start() called by the app still REJECTS to its caller with the same error (the app awaited it; onConnectError is not called for it)',
+    direct === 'MESH_UNREACHABLE' && errs.length === 1, JSON.stringify({ direct, errs: errs.length }));
+  await sess.close();
+}
 { // N nothing local keeps running after closeUrgent
   const c = await makePeer(); await link(c, anchor);
   const am = c.peer._requireAxonaManager('env-fence');

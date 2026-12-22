@@ -45,11 +45,12 @@ export const SESSION_DEFAULTS = Object.freeze({
  * @param {(e:object) => void}           o.onStopSubscriptions REQUIRED, synchronous
  * @param {(e:object) => Promise<void>}  o.onStartSubscriptions REQUIRED
  * @param {(e:object) => void}           [o.onDisconnected]
+ * @param {(err:Error, e:{reason:string}) => void} [o.onConnectError]  a reconnect the SESSION started (the monitor said ready) whose connect() threw. start() and resume() reject to their caller instead.
  * @param {(peer:object, topic:any) => Promise<boolean>|boolean} [o.seatedCheck] evidence that `topic` is attached in this peer
  * @param {object} [o.monitor]  an EnvironmentMonitor; its onLoss/onReady are wired here
  */
 export function createManagedSession({
-  connect, onStopSubscriptions, onStartSubscriptions, onDisconnected = () => {},
+  connect, onStopSubscriptions, onStartSubscriptions, onDisconnected = () => {}, onConnectError = () => {},
   seatedCheck = defaultSeatedCheck, monitor = null,
   now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   ...opts
@@ -183,7 +184,17 @@ export function createManagedSession({
 
   if (monitor) {
     monitor._onLoss = (e) => { endGeneration(e.reason, { urgent: e.urgent, hardDeadlineMs: e.hardDeadlineMs }); };
-    monitor._onReady = (e) => { if (!s.peer && eligible()) scheduleReconnect(e.reason); };
+    // Nobody awaits a reconnect the monitor starts. A connect() that throws
+    // there (no mesh formed, the bridge refused) must not become an unhandled
+    // rejection, which ends a Node seat: it is recorded and handed to the app.
+    // The session does not retry by itself; the app, or the next ready, does.
+    monitor._onReady = (e) => {
+      if (s.peer || !eligible()) return;
+      scheduleReconnect(e.reason).catch((err) => {
+        s.history.push({ gen: s.gen, reason: 'connect-failed', urgent: true, report: { handoff: 'none', error: String(err?.message || err), during: e.reason } });
+        try { onConnectError(err, { reason: e.reason }); } catch { /* the app's handler never throws into the session */ }
+      });
+    };
   }
 
   // A check that cannot outlive its deadline or its generation.
