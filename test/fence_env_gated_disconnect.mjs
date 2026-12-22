@@ -382,6 +382,95 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   check('M the state at attach is read: no interface, a hidden page and navigator.onLine false each block serving from the start',
     nodeOffline === true && browserSeeded === true && m3.serving === false, JSON.stringify({ nodeOffline, blocking3: [...m3.blocking] }));
 }
+{ // M2 a hidden tab: leave at once everywhere, a 30 s grace on a desktop browser only (David 2026-12-22)
+  const { attachBrowser, isDesktopBrowser, DESKTOP_HIDDEN_GRACE_MS } = await import('../src/runtime/EnvironmentMonitor.js');
+  const UA = {
+    macChrome: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36', maxTouchPoints: 0, userAgentData: { mobile: false, platform: 'macOS' } },
+    winFirefox: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0', maxTouchPoints: 0 },
+    iphone: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1', maxTouchPoints: 5 },
+    ipadDesktopUA: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15', maxTouchPoints: 5 },
+    androidPhone: { userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36', maxTouchPoints: 5, userAgentData: { mobile: true, platform: 'Android' } },
+    androidTablet: { userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36', maxTouchPoints: 5, userAgentData: { mobile: false, platform: 'Android' } },
+    unknown: { userAgent: '' },
+  };
+  const cls = Object.fromEntries(Object.entries(UA).map(([k, nav]) => [k, isDesktopBrowser({ navigator: nav })]));
+  check('M2 only a browser that positively identifies as desktop counts as one: Mac Chrome and Windows Firefox yes; iPhone, iPad sending a Mac UA, Android phone, Android tablet and an empty UA no',
+    cls.macChrome === true && cls.winFirefox === true && cls.iphone === false && cls.ipadDesktopUA === false && cls.androidPhone === false && cls.androidTablet === false && cls.unknown === false && isDesktopBrowser({}) === false && DESKTOP_HIDDEN_GRACE_MS === 30000, JSON.stringify(cls));
+
+  // A page double whose events can be fired, and a timer double whose clock the test owns.
+  const page = (nav, vis = 'visible') => {
+    const h = new Map();
+    const tgt = () => ({ addEventListener(ev, fn) { (h.get(ev) || h.set(ev, []).get(ev)).push(fn); }, removeEventListener(ev, fn) { const a = h.get(ev) || []; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } });
+    const doc = { ...tgt(), visibilityState: vis };
+    const win = { ...tgt(), navigator: { onLine: true, ...nav } };
+    return { doc, win, fire: (ev) => { for (const fn of [...(h.get(ev) || [])]) fn(); }, hide() { doc.visibilityState = 'hidden'; this.fire('visibilitychange'); }, show() { doc.visibilityState = 'visible'; this.fire('visibilitychange'); }, handlers: () => [...h.values()].reduce((n, a) => n + a.length, 0) };
+  };
+  const timers = () => { const q = new Map(); let id = 0; return { set: (fn, ms) => { q.set(++id, { fn, ms }); return id; }, clear: (i) => { q.delete(i); }, pending: () => [...q.values()].map((x) => x.ms), run: () => { const all = [...q.entries()]; q.clear(); for (const [, x] of all) x.fn(); } }; };
+  const rig = (nav, opts = {}, vis = 'visible') => {
+    const loss = [], ready = [];
+    const m = new EnvironmentMonitor({ onLoss: (e) => loss.push(e), onReady: (e) => ready.push(e.reason) });
+    const p = page(nav, vis), tm = timers();
+    const off = attachBrowser(m, p.win, p.doc, { baseMs: 60_000, setTimer: tm.set, clearTimer: tm.clear, ...opts });
+    return { m, p, tm, loss, ready, off };
+  };
+
+  { // a phone: hidden is a leave, now
+    const r = rig(UA.iphone); r.p.hide();
+    const a = rig(UA.androidTablet); a.p.hide();
+    const u = rig(UA.unknown); u.p.hide();
+    check('M2 on a phone, a tablet and an unidentified browser a hidden tab leaves AT ONCE: one orderly loss with the 1.5 s deadline, and no timer was armed',
+      [r, a, u].every((x) => x.loss.length === 1 && x.loss[0].reason === 'visibility-hidden' && x.loss[0].urgent === false && x.loss[0].hardDeadlineMs === 1500 && x.tm.pending().length === 0 && x.m.serving === false),
+      JSON.stringify([r, a, u].map((x) => ({ loss: x.loss, timers: x.tm.pending() }))));
+    r.off(); a.off(); u.off();
+  }
+  { // a desktop: hidden arms 30 s and signals nothing yet
+    const r = rig(UA.macChrome); r.p.hide();
+    const armed = { loss: r.loss.length, timers: r.tm.pending(), serving: r.m.serving };
+    r.p.hide();                                                        // a second hidden event in the same spell
+    const again = r.tm.pending().length;
+    r.tm.run();
+    check('M2 on a desktop browser a hidden tab keeps serving: no loss, exactly one 30000 ms timer (a repeated hidden event arms no second one); when it fires with the tab still hidden, one orderly loss with the 1.5 s deadline',
+      armed.loss === 0 && armed.serving === true && armed.timers.length === 1 && armed.timers[0] === 30000 && again === 1 && r.loss.length === 1 && r.loss[0].reason === 'visibility-hidden' && r.loss[0].urgent === false && r.loss[0].hardDeadlineMs === 1500 && r.m.serving === false,
+      JSON.stringify({ armed, again, loss: r.loss }));
+    r.off();
+  }
+  { // back inside the grace: nothing happened
+    const r = rig(UA.winFirefox); r.p.hide(); r.p.show();
+    const cancelled = r.tm.pending().length === 0;
+    r.tm.run();
+    check('M2 a desktop tab that comes back inside the grace never leaves: the timer is cancelled, no loss, no ready (it never stopped serving), still serving',
+      cancelled && r.loss.length === 0 && r.ready.length === 0 && r.m.serving === true, JSON.stringify({ cancelled, loss: r.loss, ready: r.ready }));
+    // the timer double is bypassed: a stale timer that fires after the tab came back must not signal
+    const s = rig(UA.macChrome, { clearTimer: () => {} }); s.p.hide(); s.p.show(); s.tm.run();
+    check('M2 a grace timer that fires after the tab came back signals nothing (the page is read again at the deadline, the cancel is not trusted alone)',
+      s.loss.length === 0 && s.m.serving === true, JSON.stringify({ loss: s.loss }));
+    r.off(); s.off();
+  }
+  { // pagehide, freeze and offline are never delayed, and each ends the grace
+    const out = {};
+    for (const [ev, reason, urgent] of [['pagehide', 'pagehide', false], ['freeze', 'page-freeze', true], ['offline', 'network-offline', true]]) {
+      const r = rig(UA.macChrome); r.p.hide();
+      const before = r.loss.length;
+      r.p.fire(ev);
+      const at = { before, loss: r.loss.map((e) => `${e.reason}:${e.urgent}`), timers: r.tm.pending().length };
+      r.tm.run();
+      out[ev] = { ...at, after: r.loss.length, ok: before === 0 && r.loss.length === 1 && r.loss[0].reason === reason && r.loss[0].urgent === urgent && at.timers === 0 };
+      r.off();
+    }
+    check('M2 during the desktop grace, pagehide (orderly), freeze (urgent) and offline (urgent) each act AT ONCE and cancel the grace: one loss with that reason, no timer left, nothing more when the old deadline passes',
+      out.pagehide.ok && out.freeze.ok && out.offline.ok, JSON.stringify(out));
+  }
+  { // explicit setting, the state at attach, and detach
+    const zero = rig(UA.macChrome, { hiddenGraceMs: 0 }); zero.p.hide();
+    const five = rig(UA.iphone, { hiddenGraceMs: 5000 }); five.p.hide();
+    const born = rig(UA.macChrome, {}, 'hidden');
+    const det = rig(UA.macChrome); det.p.hide(); det.off(); const left = det.tm.pending().length; const handlers = det.p.handlers(); det.tm.run();
+    check('M2 an explicit hiddenGraceMs wins over detection (0 on a desktop leaves at once; 5000 on a phone arms 5000); a page already hidden at attach gets no grace; detach cancels a pending grace and removes every listener',
+      zero.loss.length === 1 && zero.tm.pending().length === 0 && five.loss.length === 0 && five.tm.pending()[0] === 5000 && born.m.blocking.has('hidden') && born.tm.pending().length === 0 && left === 0 && handlers === 0 && det.loss.length === 0,
+      JSON.stringify({ zero: zero.loss.length, five: five.tm.pending(), born: [...born.m.blocking], left, handlers, det: det.loss.length }));
+    zero.off(); five.off(); born.off();
+  }
+}
 { // N nothing local keeps running after closeUrgent
   const c = await makePeer(); await link(c, anchor);
   const am = c.peer._requireAxonaManager('env-fence');

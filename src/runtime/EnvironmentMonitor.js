@@ -148,21 +148,63 @@ export function tickLoop(monitor, { baseMs = 1000, fastMs = 250, each = null, un
   return () => { stopped = true; if (timer) clearTimeout(timer); timer = null; };
 }
 
-/** Browser: visibility, pagehide/pageshow, freeze/resume, online/offline. */
-export function attachBrowser(monitor, win = globalThis.window, doc = globalThis.document, { baseMs = 1000, fastMs = 250 } = {}) {
+/** How long a hidden DESKTOP tab may stay in the mesh before it leaves (David 2026-12-22). */
+export const DESKTOP_HIDDEN_GRACE_MS = 30_000;
+
+/**
+ * True only for a browser that positively identifies as a desktop one. A phone
+ * or tablet gets NO grace: iOS suspends a hidden page in about three seconds
+ * and Android cuts background network inside a minute, so a node that waits
+ * there is stopped mid-wait and never leaves. Unknown counts as not desktop.
+ */
+export function isDesktopBrowser(win = globalThis.window) {
+  const nav = win?.navigator;
+  if (!nav) return false;
+  const ua = String(nav.userAgent || '');
+  if (/Mobi|Android|iPhone|iPad|iPod/i.test(ua)) return false;
+  const uad = nav.userAgentData;
+  if (uad && (uad.mobile === true || /Android|iOS/i.test(String(uad.platform || '')))) return false;
+  if (/Macintosh/.test(ua) && Number(nav.maxTouchPoints) > 1) return false;   // iPadOS sends a desktop-class UA
+  return /Windows NT|Macintosh|X11|Linux|CrOS/.test(ua);
+}
+
+/**
+ * Browser: visibility, pagehide/pageshow, freeze/resume, online/offline.
+ *
+ * `hiddenGraceMs`: how long a tab that goes hidden WHILE ATTACHED waits before
+ * the orderly leave. Default: DESKTOP_HIDDEN_GRACE_MS on a desktop browser, 0
+ * everywhere else (leave at once). Becoming visible inside the grace cancels
+ * it and nothing is signalled. pagehide, freeze and offline are never delayed,
+ * and each ends a pending grace: the browser gives no second chance there. A
+ * page that is ALREADY hidden at attach gets no grace: how long it has been
+ * hidden is unknown.
+ */
+export function attachBrowser(monitor, win = globalThis.window, doc = globalThis.document, { baseMs = 1000, fastMs = 250, hiddenGraceMs = undefined, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   if (!win || !doc) return () => {};
   const listen = (t, el, ev, fn) => { el.addEventListener(ev, fn); t.push(() => el.removeEventListener(ev, fn)); };
   const off = [];
+  const grace = Number.isFinite(hiddenGraceMs) && hiddenGraceMs >= 0 ? hiddenGraceMs : (isDesktopBrowser(win) ? DESKTOP_HIDDEN_GRACE_MS : 0);
+  let graceTimer = null;
+  const endGrace = () => { if (graceTimer !== null) { clearTimer(graceTimer); graceTimer = null; } };
   // The state the page is ALREADY in: no event is coming for it.
   if (doc.visibilityState === 'hidden') monitor.signal('visibility-hidden');
   if (win.navigator && win.navigator.onLine === false) monitor.signal('network-offline');
-  listen(off, doc, 'visibilitychange', () => monitor.signal(doc.visibilityState === 'hidden' ? 'visibility-hidden' : 'visibility-visible'));
-  listen(off, win, 'pagehide', () => monitor.signal('pagehide'));
+  listen(off, doc, 'visibilitychange', () => {
+    if (doc.visibilityState !== 'hidden') { endGrace(); monitor.signal('visibility-visible'); return; }
+    if (grace <= 0) { monitor.signal('visibility-hidden'); return; }
+    if (graceTimer !== null) return;                                   // one grace per hidden spell
+    graceTimer = setTimer(() => {
+      graceTimer = null;
+      if (doc.visibilityState === 'hidden') monitor.signal('visibility-hidden', { graceMs: grace });
+    }, grace);
+  });
+  listen(off, win, 'pagehide', () => { endGrace(); monitor.signal('pagehide'); });
   listen(off, win, 'pageshow', () => monitor.signal('pageshow'));
-  listen(off, doc, 'freeze', () => monitor.signal('page-freeze'));
+  listen(off, doc, 'freeze', () => { endGrace(); monitor.signal('page-freeze'); });
   listen(off, doc, 'resume', () => monitor.signal('page-resume'));
-  listen(off, win, 'offline', () => monitor.signal('network-offline'));
+  listen(off, win, 'offline', () => { endGrace(); monitor.signal('network-offline'); });
   listen(off, win, 'online', () => monitor.signal('network-online'));
+  off.push(endGrace);
   off.push(tickLoop(monitor, { baseMs, fastMs }));
   return () => { for (const f of off) try { f(); } catch { /* */ } };
 }
