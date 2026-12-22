@@ -548,6 +548,29 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
       JSON.stringify({ off: off.loss.length, mb: [mb.cfg.stressLeave, mb._memRatio], mn: mn.cfg.stressLeave, keep: keep.cfg.stressLeave, before, kind, loss: sus.loss }));
   }
 }
+{ // M4 leave() steps a child down after the handoff and before the announcement; closeUrgent() does not
+  const c = await makePeer(); await link(c, anchor);
+  const am = c.peer._requireAxonaManager('env-fence');
+  const order = [];
+  am.axonRoles.set(1n << 201n, { isRoot: false, cache: [], subscribers: new Map(), backupOf: null });   // one role, so leave() runs the handoff step
+  am.pubsubLeaveHandoff = async () => { order.push('handoff'); };
+  am._leaveStepDown = () => { order.push('step-down'); return { stepped: 3, rehomed: 5 }; };
+  const tr = c.peer._transport ?? c.peer._node?.transport;
+  const realNotify = tr.notify.bind(tr);
+  tr.notify = (to, kind, body) => { if (kind === 'peer-leaving' && !order.includes('announce')) order.push('announce'); return realNotify(to, kind, body); };
+  const report = await c.peer.leave({ drain: false, notify: true, hardDeadlineMs: 1500 });
+  check('M4 a real peer\'s leave(): handoff, THEN the step-down, THEN peer-leaving; the report carries what the step-down sent',
+    order.join('>') === 'handoff>step-down>announce' && report.steppedDown?.stepped === 3 && report.steppedDown?.rehomed === 5, JSON.stringify({ order, steppedDown: report.steppedDown }));
+  const u = await makePeer(); await link(u, anchor);
+  const um = u.peer._requireAxonaManager('env-fence'); let calls = 0;
+  um._leaveStepDown = () => { calls++; return { stepped: 0, rehomed: 0 }; };
+  await u.peer.closeUrgent();
+  const thrower = await makePeer(); await link(thrower, anchor);
+  thrower.peer._requireAxonaManager('env-fence')._leaveStepDown = () => { throw new Error('boom'); };
+  const r2 = await thrower.peer.leave({ drain: false, notify: false, hardDeadlineMs: 500 });
+  check('M4 closeUrgent() never steps down (it has no wire to speak on); a step-down that throws does not stop leave()',
+    calls === 0 && thrower.peer._started === false && r2.steppedDown === undefined, JSON.stringify({ calls, started: thrower.peer._started, r2 }));
+}
 { // N nothing local keeps running after closeUrgent
   const c = await makePeer(); await link(c, anchor);
   const am = c.peer._requireAxonaManager('env-fence');

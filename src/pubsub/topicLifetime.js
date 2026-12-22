@@ -425,6 +425,41 @@ export const topicLifetimeMethods = {
       this._stepDownChild(t, role, up, now, demand);
     }
   },
+  // ── leave: a departing child tells its parent and its readers ──────────
+  // Environment-Gated Disconnect v0.2, "Kernel tightening". Until now only the
+  // thin-branch sweep sent the step-down, and pubsubLeaveHandoff skips a
+  // non-root role whose root is alive, so a child that LEFT told nobody: its
+  // readers waited out their seat and its parent could promote it again.
+  //
+  // Called by leave() AFTER the handoff (bodies first) and BEFORE the
+  // peer-leaving announcement (which closes the channels these ride on). Each
+  // reader seat gets REHOME naming the upstream; the parent gets an UNSUB
+  // marked steppedDown. Nothing is retired and no LEFT record is written: the
+  // node is leaving, and body custody was the handoff's work. The same roles
+  // the sweep exempts are exempt here: a root, a backup, a read holder, a role
+  // with no reader seat, and a role whose upstream is gone or unknown.
+  // Synchronous and best-effort; never called by closeUrgent().
+  _leaveStepDown() {
+    const out = { stepped: 0, rehomed: 0 };
+    if (!this._topicLifetime) return out;
+    const me = lc(idHex(this.nodeId));
+    for (const [t, role] of [...this.axonRoles]) {
+      if (role.isRoot || role.backupOf !== null || this._backupTopics.has(t) || role.readHolder) continue;
+      if (role.subscribers.size === 0) continue;                       // not a relay
+      const up = (this._upstream.get(t) || [])[0] || null;
+      if (!up || up === me || !this._isReachableId(up)) continue;      // root gone or unknown: that is the election path
+      let n = 0;
+      for (const [h, s] of role.subscribers) {
+        if (h === me || (s && s.kind === 'standby')) continue;
+        try { const ag = this._attachedGenOf(t); this._route(idBig(h), T.REHOME, { topicId: idHex(t), from: idHex(this.nodeId), upstream: up, ...(ag ? { gen: { ...ag } } : {}) }); n++; } catch { /* best-effort */ }
+      }
+      try { this._send(T.UNSUB, { topicId: idHex(t), via: [up], subscriberId: idHex(this.nodeId), steppedDown: true }); } catch { /* best-effort */ }
+      out.stepped++; out.rehomed += n;
+      this._rolesSteppedDown++;
+      this._log('info', 'child-stepped-down', { topic: idHex(t).slice(0, 12), why: 'leave', rehomed: n, upstream: up.slice(0, 10) });
+    }
+    return out;
+  },
   _stepDownChild(t, role, up, now, demand) {
     const me = lc(idHex(this.nodeId));
     let n = 0;

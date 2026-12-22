@@ -3371,6 +3371,12 @@ export class AxonaPeer extends DHT {
       } else if (roleCount > 0) report.handoff = 'partial-timeout';
     } catch { /* best-effort */ }
 
+    // (2a) a departing child tells its parent and its readers (Environment-
+    // Gated Disconnect v0.2, "Kernel tightening"). After the handoff: bodies
+    // first. Before the announcement below: it closes the channels these ride.
+    // Synchronous sends, so it costs the deadline nothing.
+    try { const sd = this._axonaManager?._leaveStepDown?.(); if (sd) report.steppedDown = sd; } catch { /* best-effort */ }
+
     // (2b) notify peers — AFTER the handoff (see (2) above): receivers
     // hard-close our channel on this signal, so anything still needing the
     // wire must already have happened. Parallel and time-bounded (the old

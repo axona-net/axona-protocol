@@ -235,5 +235,44 @@ console.log('\n[U1] unarmed: no step-down, no cooldown, REHOME consumed without 
   check('unarmed: REHOME changes nothing', ctx.am._upstream.get(TP(9))[0] === lc(idHex(C)) && ctx.log('rehomed').length === 0);
 }
 
+console.log('\n[LV] a child that LEAVES tells its readers and its parent (Environment-Gated Disconnect v0.2, kernel tightening)');
+{
+  const ctx = manager({ neighbors: [ROOT] });
+  await child(ctx, TP(20), [A, B]);                                    // two readers: NOT thin, the sweep would never step it down
+  const before = { rehome: ctx.sent(T.REHOME).length, unsub: ctx.sent(T.UNSUB, (r) => r.payload.steppedDown === true).length, left: ctx.am._leftRecords.size, counted: ctx.am.inspectAdmission().lifetime.steppedDown };
+  const out = ctx.am._leaveStepDown();
+  const rh = ctx.sent(T.REHOME), un = ctx.sent(T.UNSUB, (r) => r.payload.steppedDown === true);
+  check('precondition: a healthy two-reader child, nothing sent yet', before.rehome === 0 && before.unsub === 0 && ctx.held(TP(20)));
+  check('at leave: REHOME to EACH reader from this node naming the upstream, ONE UNSUB marked steppedDown via the parent, and the result counts them',
+    rh.length === 2 && new Set(rh.map((r) => r.target)).size === 2 && rh.every((r) => (r.target === A || r.target === B) && lc(r.payload.from) === lc(idHex(SELF)) && lc(r.payload.upstream) === lc(idHex(ROOT)))
+    && un.length === 1 && lc(un[0].payload.via[0]) === lc(idHex(ROOT)) && lc(un[0].payload.subscriberId) === lc(idHex(SELF)) && out.stepped === 1 && out.rehomed === 2,
+    JSON.stringify({ rh: rh.length, un: un.length, out }));
+  check('nothing is retired and no LEFT record is written (the node is leaving; custody was the handoff\'s): the role still stands, the count moved by one',
+    ctx.held(TP(20)) && ctx.am._leftRecords.size === before.left && ctx.am.inspectAdmission().lifetime.steppedDown === before.counted + 1 && ctx.log('child-stepped-down').some((r) => r.ctx.why === 'leave'));
+}
+{
+  const ctx = manager({ neighbors: [ROOT] });
+  seed(ctx, TP(21), { isRoot: true }); await sub(ctx, TP(21), A, {}, { viaSelf: true });                       // a root with a reader
+  const bk = await child(ctx, TP(22), [A]); bk.backupOf = lc(idHex(ROOT));                                     // a backup replica
+  const rd = await child(ctx, TP(23), [A]); rd.readHolder = true;                                              // a read holder
+  seed(ctx, TP(24), { isRoot: false }); ctx.am._upstream.set(TP(24), [lc(idHex(ROOT))]);                       // a child with no reader seat
+  await child(ctx, TP(25), [A]); ctx.am._upstream.delete(TP(25));                                              // upstream unknown
+  await child(ctx, TP(26), [A]); ctx.am._upstream.set(TP(26), [lc(idHex(STRANGER))]);                          // upstream not reachable
+  await child(ctx, TP(27), [A]); ctx.am._upstream.set(TP(27), [lc(idHex(SELF))]);                              // upstream is this node
+  const out = ctx.am._leaveStepDown();
+  check('exempt at leave, as in the sweep: a root, a backup, a read holder, a child with no reader, and a child whose upstream is unknown, unreachable or itself: nothing sent for any of the seven',
+    out.stepped === 0 && out.rehomed === 0 && ctx.sent(T.REHOME).length === 0 && ctx.sent(T.UNSUB, (r) => r.payload.steppedDown === true).length === 0, JSON.stringify(out));
+  await child(ctx, TP(28), [A]);
+  const st = await child(ctx, TP(29), [A]); st.subscribers.set(lc(idHex(C)), { kind: 'standby' });
+  const out2 = ctx.am._leaveStepDown();
+  const rh = ctx.sent(T.REHOME);
+  check('beside those, the two real children are stepped down and a standby seat gets no REHOME: 2 UNSUBs, 2 REHOMEs, both to the reader',
+    out2.stepped === 2 && out2.rehomed === 2 && rh.length === 2 && rh.every((r) => r.target === A) && ctx.sent(T.UNSUB, (r) => r.payload.steppedDown === true).length === 2, JSON.stringify(out2));
+  const off = manager({ armed: false, neighbors: [ROOT] });
+  await child(off, TP(30), [A]);
+  const o3 = off.am._leaveStepDown();
+  check('unarmed (topic lifetime off): a leaving child sends nothing', o3.stepped === 0 && off.sent(T.REHOME).length === 0 && off.sent(T.UNSUB, (r) => r.payload.steppedDown === true).length === 0);
+}
+
 console.log(`\nfence_child_step_down: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
