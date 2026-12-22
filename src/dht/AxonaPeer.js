@@ -3525,8 +3525,11 @@ export class AxonaPeer extends DHT {
    * sockets are already dead or about to be. Every pending pull settles as
    * { kind: 'aborted' } so no caller waits on a closed generation, the
    * pub/sub machinery and its retry state stop, the peer stops, and the
-   * transport stops. Never throws.
-   * @returns {Promise<{handoff:'skipped-urgent', rolesAtStart:number, pullsAborted:number, elapsedMs:number}>}
+   * transport stops. Never throws: a transport whose stop() throws is REPORTED,
+   * as `closed: false` with `closeError`, exactly as leave() reports it. A
+   * caller that must not run two transports at once reads `closed`. Calling
+   * closeUrgent() again asks the transport to stop again.
+   * @returns {Promise<{handoff:'skipped-urgent', rolesAtStart:number, pullsAborted:number, closed:boolean, closeError?:string, elapsedMs:number}>}
    */
   async closeUrgent() {
     const startedAt = Date.now();
@@ -3546,8 +3549,9 @@ export class AxonaPeer extends DHT {
     this._haltLocalTimers();
     try { await this.stop(); } catch { /* ending */ }
     const t = this._transport ?? this._node?.transport;
-    try { await t?.stop?.(); } catch { /* ending */ }
-    return { handoff: 'skipped-urgent', rolesAtStart, pullsAborted, elapsedMs: Date.now() - startedAt };
+    let closed = true, closeError = null;
+    try { await t?.stop?.(); } catch (e) { closed = false; closeError = String(e?.message || e); }
+    return { handoff: 'skipped-urgent', rolesAtStart, pullsAborted, closed, ...(closed ? {} : { closeError }), elapsedMs: Date.now() - startedAt };
   }
 
   /**

@@ -225,7 +225,7 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
     monitor: mon, flapWindowMs, backoffMinMs: 5, backoffMaxMs: 10, seatPollMs: 10, leaveHardDeadlineMs: 1000, ...(seatedCheck ? { seatedCheck } : {}),
     connect: ({ gen, signal }) => {
       ev.push(['connect', gen]); signals.push(signal);
-      const p = { nodeId: `n${gen}`, closed: 0, closeUrgent: async () => { p.closed++; return { handoff: 'skipped-urgent' }; }, leave: async () => { await wait(leaveMs); return { handoff: 'none' }; } };
+      const p = { nodeId: `n${gen}`, closed: 0, closeUrgent: async () => { p.closed++; return { handoff: 'skipped-urgent', closed: true }; }, leave: async () => { await wait(leaveMs); return { handoff: 'none', closed: true }; } };
       peers.push(p);
       const d = defer(); held.push({ gen, release: () => d.resolve(p) });
       return d.promise;
@@ -281,7 +281,7 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   const mon = new EnvironmentMonitor(); const ev = []; let calls = 0; const made = [];
   const sess = createManagedSession({
     monitor: mon, flapWindowMs: 0, connectTimeoutMs: 80,
-    connect: ({ gen }) => { calls++; ev.push(['connect', gen]); if (calls === 1) return new Promise(() => {}); const p = { nodeId: `n${gen}`, closeUrgent: async () => ({ handoff: 'skipped-urgent' }), leave: async () => ({ handoff: 'none' }) }; made.push(p); return Promise.resolve(p); },
+    connect: ({ gen }) => { calls++; ev.push(['connect', gen]); if (calls === 1) return new Promise(() => {}); const p = { nodeId: `n${gen}`, closeUrgent: async () => ({ handoff: 'skipped-urgent', closed: true }), leave: async () => ({ handoff: 'none', closed: true }) }; made.push(p); return Promise.resolve(p); },
     onStopSubscriptions: () => {}, onStartSubscriptions: async (e) => { ev.push(['start', e.sessionGen]); },
   });
   const t0 = Date.now(); const g1 = await sess.start(); const ms = Date.now() - t0;

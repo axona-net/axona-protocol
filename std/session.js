@@ -18,7 +18,13 @@
 //   loss of serving capability → the current generation ends AT ONCE:
 //     onStopSubscriptions (synchronous, the generation's signal aborts), then
 //     closeUrgent() or leave({ hardDeadlineMs }), then onDisconnected, which
-//     fires only after the peer and transport have stopped.
+//     fires only after the peer and transport have stopped. "Stopped" is the
+//     peer's own report, closed === true, and nothing less. A transport whose
+//     stop threw is NOT disconnected: the session keeps the peer as a cleanup
+//     handle, says so through onCloseError and the state 'close-failed', and
+//     dials no replacement. The next start, resume or ready asks it to close
+//     again first; onDisconnected fires then, once, and only then does the
+//     next generation connect. Two transports of one session never overlap.
 //   ready again → ONE coalesced reconnect: backoff if generations are cycling
 //     (2 s doubling to 30 s when the last one lived under flapWindowMs), a
 //     fresh peer from `connect()`, then onStartSubscriptions.
@@ -52,12 +58,13 @@ export const SESSION_DEFAULTS = Object.freeze({
  * @param {(e:object) => void}           o.onStopSubscriptions REQUIRED, synchronous
  * @param {(e:object) => Promise<void>}  o.onStartSubscriptions REQUIRED
  * @param {(e:object) => void}           [o.onDisconnected]
+ * @param {(e:{sessionGen:number, reason:string, urgent:boolean, report:object, attempts:number}) => void} [o.onCloseError]  a generation's transport did not confirm its stop. onDisconnected has NOT fired for it and no replacement will be dialled until a later attempt closes it.
  * @param {(err:Error, e:{reason:string}) => void} [o.onConnectError]  a reconnect the SESSION started (the monitor said ready) whose connect() threw. start() and resume() reject to their caller instead.
  * @param {(peer:object, topic:any) => Promise<boolean>|boolean} [o.seatedCheck] evidence that `topic` is attached in this peer
  * @param {object} [o.monitor]  an EnvironmentMonitor; its onLoss/onReady are wired here
  */
 export function createManagedSession({
-  connect, onStopSubscriptions, onStartSubscriptions, onDisconnected = () => {}, onConnectError = () => {},
+  connect, onStopSubscriptions, onStartSubscriptions, onDisconnected = () => {}, onConnectError = () => {}, onCloseError = () => {},
   seatedCheck = defaultSeatedCheck, monitor = null,
   now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   ...opts
@@ -69,6 +76,7 @@ export function createManagedSession({
     gen: 0, state: 'idle', peer: null, nodeId: null, closed: false, suspendedBy: null,
     controller: null, registered: new Map(), lastStartAt: null, backoffMs: 0, reconnect: null, again: false, reconnects: 0,
     cancelledConnects: 0, teardown: null,
+    unclosed: null,            // { peer, gen, reason, urgent, attempts }: a generation whose transport did not confirm its stop
     history: [],
   };
 
@@ -97,19 +105,66 @@ export function createManagedSession({
       let report;
       try {
         report = urgent ? await peer.closeUrgent() : await peer.leave({ drain: true, notify: true, hardDeadlineMs: hardDeadlineMs ?? cfg.leaveHardDeadlineMs });
-      } catch (e) { report = { handoff: 'error', error: String(e?.message || e) }; }
-      setState(gen, s.closed ? 'closed' : 'disconnected');
-      s.history.push({ gen, reason, urgent: !!urgent, report });
-      try { onDisconnected({ sessionGen: gen, reason, urgent: !!urgent, report }); } catch { /* */ }
+      } catch (e) { report = { handoff: 'error', error: String(e?.message || e), closed: false }; }
+      // An orderly leave whose transport did not stop gets ONE urgent close, at
+      // once: the wire work is over either way and nothing is left to send.
+      if (!urgent && report?.closed !== true) {
+        const again = await closeAgain(peer);
+        const { closeError: firstError, ...rest } = report ?? {};
+        report = again.closed === true
+          ? { ...rest, closed: true, closedBy: 'urgent-retry', ...(firstError ? { firstCloseError: firstError } : {}) }
+          : { ...rest, closed: false, closeError: again.closeError ?? firstError ?? 'closure not confirmed' };
+      }
+      if (report?.closed === true) { disconnected(gen, reason, urgent, report); return; }
+      // CLOSURE NOT CONFIRMED (r5; Aster 2dfa509a). The transport of this
+      // generation may still be registered and listening. It is NOT reported
+      // disconnected, and nothing is dialled beside it: the peer is kept as the
+      // cleanup handle, and the next start tries the close again first.
+      s.unclosed = { peer, gen, reason, urgent: !!urgent, attempts: 1 };
+      setState(gen, 'close-failed');
+      s.history.push({ gen, reason: 'close-failed', urgent: !!urgent, report, during: reason });
+      try { onCloseError({ sessionGen: gen, reason, urgent: !!urgent, report, attempts: 1 }); } catch { /* the app's handler never throws into the session */ }
     })();
     const tracked = td.finally(() => { if (s.teardown === tracked) s.teardown = null; });
     s.teardown = tracked;
     return tracked;
   }
 
+  // The generation is over and its transport has CONFIRMED its stop.
+  function disconnected(gen, reason, urgent, report) {
+    setState(gen, s.closed ? 'closed' : 'disconnected');
+    s.history.push({ gen, reason, urgent: !!urgent, report });
+    try { onDisconnected({ sessionGen: gen, reason, urgent: !!urgent, report }); } catch { /* */ }
+  }
+  const closeAgain = async (peer) => {
+    try { return (await peer.closeUrgent()) ?? { closed: false }; }
+    catch (e) { return { handoff: 'error', closed: false, closeError: String(e?.message || e) }; }
+  };
+  // The retained handle of a generation whose transport did not stop: asked to
+  // close again. True when nothing is left unclosed. onDisconnected for that
+  // generation fires here, once, when the close is confirmed.
+  async function settleUnclosed() {
+    const u = s.unclosed;
+    if (!u) return true;
+    const report = await closeAgain(u.peer);
+    if (s.unclosed !== u) return !s.unclosed;                          // another caller settled it meanwhile
+    if (report.closed === true) {
+      s.unclosed = null;
+      disconnected(u.gen, u.reason, u.urgent, { ...report, closeAttempts: u.attempts + 1 });
+      return true;
+    }
+    u.attempts++;
+    s.history.push({ gen: u.gen, reason: 'close-failed', urgent: u.urgent, report, during: u.reason });
+    try { onCloseError({ sessionGen: u.gen, reason: u.reason, urgent: u.urgent, report, attempts: u.attempts }); } catch { /* */ }
+    return false;
+  }
+
   async function startGeneration(reason) {
     // The old generation is off the wire and has reported before the new one connects.
     while (s.teardown) await s.teardown;
+    // And its transport has STOPPED. One that has not is tried again here; while
+    // it will not stop, no replacement is dialled.
+    if (!(await settleUnclosed())) return null;
     // Flap control on RE-ENTRY: if the last generation lived under the window,
     // wait, doubling from backoffMinMs to backoffMaxMs.
     if (s.lastStartAt !== null && now() - s.lastStartAt < cfg.flapWindowMs) {
@@ -218,6 +273,8 @@ export function createManagedSession({
     get reconnects() { return s.reconnects; },
     get cancelledConnects() { return s.cancelledConnects; },
     get history() { return s.history.slice(); },
+    /** A generation whose transport has not confirmed its stop, or null. */
+    get unclosed() { return s.unclosed ? { gen: s.unclosed.gen, reason: s.unclosed.reason, attempts: s.unclosed.attempts } : null; },
     isCurrentGen,
     start() { return scheduleReconnect('start'); },
     async suspend(reason = 'manual', { urgent = false, hardDeadlineMs } = {}) {
@@ -225,7 +282,13 @@ export function createManagedSession({
       await endGeneration(reason, { urgent, hardDeadlineMs });
     },
     resume() { s.suspendedBy = null; return scheduleReconnect('resume'); },
-    async close() { s.closed = true; s.suspendedBy = 'closed'; await endGeneration('closed', { urgent: false }); if (!s.peer) s.state = 'closed'; },
+    async close() {
+      s.closed = true; s.suspendedBy = 'closed';
+      await endGeneration('closed', { urgent: false });
+      while (s.teardown) await s.teardown;
+      const settled = await settleUnclosed();                          // a last attempt on a retained handle
+      if (!s.peer) s.state = settled ? 'closed' : 'close-failed';
+    },
     whenRegistered(gen) { return s.registered.get(gen) ?? Promise.resolve(gen < s.gen ? 'aborted' : 'unknown'); },
     async whenSeated(gen, { topics = [], timeoutMs = 5000 } = {}) {
       const deadline = now() + timeoutMs;

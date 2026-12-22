@@ -16,6 +16,12 @@
 //   [E] the report carries the fields the design note names, and no other.
 //   [F] the managed session reports onDisconnected only after the transport
 //       has stopped, however short the hard deadline.
+//   [G] CLOSURE IS CONFIRMED OR THE SESSION DOES NOT MOVE ON (Aster 2dfa509a).
+//       A transport whose stop throws, still registered: closeUrgent() reports
+//       it; on the orderly and the urgent path the session does not fire
+//       onDisconnected and dials no replacement; it retries the close on the
+//       retained handle at the next start; when the stop succeeds,
+//       onDisconnected fires once and exactly one replacement connects.
 // =====================================================================
 import { AxonaPeer }                from '../src/dht/AxonaPeer.js';
 import { AxonaDomain }              from '../src/dht/AxonaDomain.js';
@@ -35,15 +41,17 @@ console.log('fence_leave_shutdown: a peer that has left runs nothing, and its de
 const net = new SimNetwork(), domain = new AxonaDomain();
 const ARMED = { synaptomeMaintain: { kNear: 5, intervalMs: 40, maxPerTick: 3, kCache: 8, pPending: 2, directoryMs: 1000 }, attemptGuard: {}, admissionGate: { kNear: 5, sparseFloor: 2, closeGraceMs: 60000 } };
 const BR = { seeds: ['wss://first.example'], firstBridgeUrl: 'wss://first.example', periodMs: 300, sessionMs: 200, trialBindMs: 100, phaseMs: 150, keepOneIn: 0 };
-async function makePeer({ stopDelayMs = 0, stopThrows = false, armed = true } = {}) {
+async function makePeer({ stopDelayMs = 0, stopThrows = false, armed = true, failStop = false } = {}) {
   const identity = await createNodeIdentity({ lat: 40.7, lng: -74.0, extractable: false });
   const transport = simTransport({ network: net, identity, heartbeatMs: 0 });
   await transport.start(identity.id);
-  const ctl = { returns: 0, maintains: 0, stopCalled: null, stopResolved: null };
+  const ctl = { returns: 0, maintains: 0, stopCalled: null, stopResolved: null, failStop, stopCalls: 0 };
   transport.bridgeReturn = async () => { ctl.returns++; return { url: BR.firstBridgeUrl, ms: 1, outcome: 'no-hello', bridgeId: null, sample: [], peersOffered: 0 }; };
   const realStop = transport.stop.bind(transport);
   transport.stop = async () => {
-    ctl.stopCalled = Date.now();
+    ctl.stopCalled = Date.now(); ctl.stopCalls++;
+    // failStop: the stop throws BEFORE it unregisters, so the transport is still on the network.
+    if (ctl.failStop) { if (ctl.failStop === 'once') ctl.failStop = false; throw new Error('transport would not stop'); }
     if (stopDelayMs) await wait(stopDelayMs);
     if (stopThrows) { try { await realStop(); } catch { /* */ } throw new Error('socket already gone'); }
     await realStop(); ctl.stopResolved = Date.now();
@@ -149,6 +157,117 @@ console.log('\n[F] the session does not report disconnected while the close is p
   check('F1 with a 30 ms deadline and a 300 ms transport stop: at 120 ms onDisconnected has NOT fired; it fires once, after the stop resolved, with closed true and a wireMs inside the deadline',
     early === 0 && seen.length === 1 && seen[0].stopResolved !== null && seen[0].at >= seen[0].stopResolved && seen[0].closed === true && seen[0].wireMs < 80 && seen[0].at - t0 >= 290, JSON.stringify({ early, seen, t0 }));
   await session.close();
+}
+
+console.log('\n[G] closure is confirmed, or the session does not move on');
+const reg = () => net._transports.size;
+{ // the peer's own report
+  const { peer, ctl } = await makePeer({ failStop: true });
+  const before = reg();
+  const first = await peer.closeUrgent();
+  const still = reg();
+  ctl.failStop = false;
+  const second = await peer.closeUrgent();
+  const ok = await (await makePeer()).peer.closeUrgent();
+  check('G0 closeUrgent() reports closure: a transport whose stop throws is closed false with the error and is STILL registered; asked again once it can stop, closed true and unregistered; a healthy peer reports closed true and no closeError',
+    first.closed === false && first.closeError === 'transport would not stop' && first.handoff === 'skipped-urgent' && still === before && second.closed === true && !('closeError' in second) && reg() === before - 1 && ok.closed === true && !('closeError' in ok),
+    JSON.stringify({ first, still, before, second, after: reg(), ok }));
+}
+const rigSession = async ({ failStop, monitor = new EnvironmentMonitor(), stopDelayMs = 0 } = {}) => {
+  const made = [], ev = [], disc = [], closeErr = [];
+  const base = reg();
+  const session = createManagedSession({
+    monitor, leaveHardDeadlineMs: 100, backoffMinMs: 5, backoffMaxMs: 10, flapWindowMs: 0,
+    connect: async ({ gen }) => { const r = await makePeer({ failStop: made.length === 0 ? failStop : false, armed: false, stopDelayMs }); made.push(r); ev.push(`connect:${gen}`); return r.peer; },
+    onStopSubscriptions: () => {}, onStartSubscriptions: async () => {},
+    onDisconnected: (e) => { ev.push(`disconnected:${e.sessionGen}`); disc.push(e); },
+    onCloseError: (e) => { ev.push(`close-failed:${e.sessionGen}:${e.attempts}`); closeErr.push(e); },
+  });
+  await session.start();
+  return { session, monitor, made, ev, disc, closeErr, base, regNow: () => reg() - base };
+};
+for (const urgent of [false, true]) {
+  const name = urgent ? 'URGENT' : 'ORDERLY';
+  const r = await rigSession({ failStop: true });
+  await r.session.suspend('manual', { urgent, hardDeadlineMs: 50 });
+  const failed = { disc: r.disc.length, closeErr: r.closeErr.length, state: r.session.state, unclosed: r.session.unclosed, registered: r.regNow(), stopCalls: r.made[0].ctl.stopCalls, report: r.closeErr[0]?.report };
+  const again = await r.session.resume();
+  const retried = { again, connects: r.made.length, disc: r.disc.length, closeErr: r.closeErr.length, attempts: r.closeErr[1]?.attempts, registered: r.regNow(), state: r.session.state, gen: r.session.gen };
+  check(`G1 ${name}: the transport of generation 1 will not stop. onDisconnected does NOT fire; onCloseError fires once for generation 1 with closed false and the error; the state is close-failed and the peer is retained; the transport is still registered (${urgent ? 'one stop was asked' : 'the leave\'s stop and one urgent close at once: two stops asked'})`,
+    failed.disc === 0 && failed.closeErr === 1 && r.closeErr[0].sessionGen === 1 && r.closeErr[0].urgent === urgent && failed.report?.closed === false && failed.report?.closeError === 'transport would not stop' && failed.state === 'close-failed'
+      && failed.unclosed?.gen === 1 && failed.unclosed?.attempts === 1 && failed.registered === 1 && failed.stopCalls === (urgent ? 1 : 2), JSON.stringify(failed));
+  check(`G2 ${name}: resume() while it still will not stop dials NOTHING: it resolves null, connect was called once in all, the close was tried again (onCloseError attempts 2), still no onDisconnected, one transport registered, generation 1`,
+    retried.again === null && retried.connects === 1 && retried.disc === 0 && retried.closeErr === 2 && retried.attempts === 2 && retried.registered === 1 && retried.state === 'close-failed' && retried.gen === 1, JSON.stringify(retried));
+  r.made[0].ctl.failStop = false;                               // the transport can stop now
+  const [a, b] = await Promise.all([r.session.resume(), r.session.resume()]);   // two callers at once
+  await wait(30);
+  const recovered = { a, b, connects: r.made.length, disc: r.disc.map((e) => [e.sessionGen, e.report?.closed, e.report?.closeAttempts]), ev: r.ev, registered: r.regNow(), state: r.session.state, gen: r.session.gen, unclosed: r.session.unclosed, closeErr: r.closeErr.length };
+  check(`G3 ${name}: once the stop succeeds, onDisconnected(1) fires ONCE with closed true (the third attempt), BEFORE connect(2); exactly ONE replacement connects under two concurrent resumes; one transport registered (the new one); generation 2 active; nothing retained`,
+    a === 2 && b === 2 && recovered.connects === 2 && recovered.disc.length === 1 && recovered.disc[0].join() === '1,true,3' && r.ev.indexOf('disconnected:1') > -1 && r.ev.indexOf('disconnected:1') < r.ev.indexOf('connect:2')
+      && recovered.registered === 1 && recovered.state === 'active' && recovered.gen === 2 && recovered.unclosed === null && recovered.closeErr === 2, JSON.stringify(recovered));
+  await r.session.close();
+}
+{ // an orderly leave whose stop fails once: the urgent close at once succeeds
+  const r = await rigSession({ failStop: 'once' });
+  await r.session.suspend('manual', { hardDeadlineMs: 50 });
+  const rep = r.disc[0]?.report;
+  check('G4 an orderly leave whose transport stop throws ONCE: the urgent close that follows at once succeeds, so onDisconnected fires then, with closed true, closedBy urgent-retry and the first error kept; no onCloseError; nothing retained; nothing registered; resume connects one replacement',
+    r.disc.length === 1 && rep?.closed === true && rep?.closedBy === 'urgent-retry' && rep?.firstCloseError === 'transport would not stop' && !('closeError' in rep) && r.closeErr.length === 0 && r.session.unclosed === null && r.session.state === 'disconnected' && r.regNow() === 0
+      && (await r.session.resume()) === 2 && r.made.length === 2, JSON.stringify({ disc: r.disc.map((e) => e.report), closeErr: r.closeErr.length, state: r.session.state, registered: r.regNow() }));
+  await r.session.close();
+}
+{ // the monitor's own reconnect, and close()
+  const r = await rigSession({ failStop: true });
+  r.monitor.signal('network-offline');                           // an urgent loss
+  await wait(40);
+  r.monitor.signal('network-online');                            // ready: the session's own reconnect
+  await wait(60);
+  const viaMonitor = { connects: r.made.length, disc: r.disc.length, closeErr: r.closeErr.length, registered: r.regNow(), state: r.session.state };
+  await r.session.close();
+  const closedWhileFailing = { state: r.session.state, disc: r.disc.length, closeErr: r.closeErr.length };
+  r.made[0].ctl.failStop = false;
+  await r.session.close();
+  check('G5 a ready from the monitor while the old transport will not stop dials nothing (one connect in all, close tried again, still registered). close() on such a session ends close-failed, not closed; close() again once the transport can stop ends closed, with onDisconnected fired once and nothing registered',
+    viaMonitor.connects === 1 && viaMonitor.disc === 0 && viaMonitor.closeErr === 2 && viaMonitor.registered === 1 && viaMonitor.state === 'close-failed' && closedWhileFailing.state === 'close-failed' && closedWhileFailing.disc === 0 && closedWhileFailing.closeErr === 3
+      && r.session.state === 'closed' && r.disc.length === 1 && r.regNow() === 0 && r.made.length === 1, JSON.stringify({ viaMonitor, closedWhileFailing, end: { state: r.session.state, disc: r.disc.length, registered: r.regNow() } }));
+}
+{ // control: a transport that stops
+  const r = await rigSession({ failStop: false });
+  await r.session.suspend('manual', { hardDeadlineMs: 50 });
+  const g = await r.session.resume();
+  check('G6 control, a transport that stops: onDisconnected fires once with closed true, no onCloseError, nothing registered between generations, and resume connects generation 2',
+    r.disc.length === 1 && r.disc[0].report.closed === true && r.closeErr.length === 0 && g === 2 && r.made.length === 2 && r.regNow() === 1 && r.ev.join() === 'connect:1,disconnected:1,connect:2', JSON.stringify({ ev: r.ev, registered: r.regNow() }));
+  await r.session.close();
+}
+
+{ // a report that does not SAY closed is not a confirmed close
+  const shapes = { 'no closed field': () => ({ handoff: 'skipped-urgent' }), 'undefined': () => undefined, 'closed: "yes"': () => ({ closed: 'yes' }), 'throws': () => { throw new Error('gone'); } };
+  const out = {};
+  for (const [name, make] of Object.entries(shapes)) {
+    const disc = [], closeErr = [];
+    const session = createManagedSession({
+      monitor: new EnvironmentMonitor(), leaveHardDeadlineMs: 50, backoffMinMs: 5, flapWindowMs: 0,
+      connect: async () => ({ nodeId: 'n1', leave: async () => make(), closeUrgent: async () => make() }),
+      onStopSubscriptions: () => {}, onStartSubscriptions: async () => {},
+      onDisconnected: (e) => disc.push(e), onCloseError: (e) => closeErr.push(e),
+    });
+    await session.start();
+    await session.suspend('manual', { urgent: name === 'undefined' });
+    out[name] = { disc: disc.length, closeErr: closeErr.length, state: session.state, closed: closeErr[0]?.report?.closed, unclosed: !!session.unclosed };
+  }
+  check('G7 only closed === true is a confirmed close. A peer whose report has no closed field, is undefined, says closed "yes", or whose close throws: no onDisconnected, one onCloseError with closed false, state close-failed, the peer retained',
+    Object.values(out).every((o) => o.disc === 0 && o.closeErr === 1 && o.state === 'close-failed' && o.closed !== true && o.unclosed === true), JSON.stringify(out));
+}
+{ // two callers settle the same retained handle at once
+  const r = await rigSession({ failStop: true, stopDelayMs: 60 });
+  await r.session.suspend('manual', { urgent: true });
+  r.made[0].ctl.failStop = false;
+  const before = { disc: r.disc.length, unclosed: !!r.session.unclosed };
+  await Promise.all([r.session.resume(), r.session.close()]);   // a reconnect and a close, both retrying the 60 ms stop
+  await wait(30);
+  check('G8 a resume and a close that retry the same slow stop at the same time: onDisconnected(1) fires ONCE, not once per caller; nothing is left registered; the closed session dials nothing',
+    before.disc === 0 && before.unclosed === true && r.disc.length === 1 && r.disc[0].sessionGen === 1 && r.session.unclosed === null && r.regNow() === 0 && r.made.length === 1 && r.session.state === 'closed',
+    JSON.stringify({ before, disc: r.disc.length, registered: r.regNow(), made: r.made.length, state: r.session.state }));
 }
 
 clearInterval(keepAlive); clearTimeout(watchdog);
