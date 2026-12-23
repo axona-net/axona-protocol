@@ -183,17 +183,30 @@ export function createManagedSession({
   //     (Aster 647542e2, superseding the r3 re-entry rule for this case). When
   //     the dial does settle, its close is read like any other; a late close
   //     that fails keeps its retry handle.
-  // A connector that REJECTS has returned control, and its rejection is its
-  // word: `closed: false` with a `cleanup` is retained; anything else is taken
-  // as "nothing is left". connect() says which on every error it throws.
+  // A connector that REJECTS has returned control. That proves the promise
+  // settled. It does NOT prove what the connector left allocated (r8; Aster
+  // 4de0b849). The slot is released on POSITIVE word only:
+  //   - `closed: true`, or `allocated: false`: nothing is left;
+  //   - a `cleanup` function: it is kept as the retry handle;
+  //   - anything else (a bare error, `closed: false` with no handle, a thrown
+  //     string): closure is UNKNOWN. It is surfaced (close-failed, `unknown`)
+  //     and the slot is HELD. There is nothing to retry, so only close() ends
+  //     it, and close() reports close-failed.
+  // connect() says which on every error it throws. A foreign connector that
+  // guarantees a clean rejection says so itself: it sets `closed: true`.
   function ownUnadopted(gen, why, settlement) {
     const closeOutcome = async (o) => {
       if (o && o.peer) return { report: await closeAgain(o.peer), close: () => closeAgain(o.peer) };
       const err = o?.err;
-      if (err && err.closed === false && typeof err.cleanup === 'function') {
-        return { report: { closed: false, closeError: err.closeError ?? 'the transport did not confirm its stop' }, close: async () => (await err.cleanup()) ?? { closed: false } };
+      const says = (k) => { try { return err !== null && (typeof err === 'object' || typeof err === 'function') ? err[k] : undefined; } catch { return undefined; } };
+      if (says('closed') === true || says('allocated') === false) return { report: { closed: true }, close: null };
+      const cleanup = says('cleanup');
+      if (typeof cleanup === 'function') {
+        const closeError = says('closeError');
+        return { report: { closed: false, closeError: closeError ?? 'the transport did not confirm its stop' }, close: async () => (await cleanup()) ?? { closed: false } };
       }
-      return { report: { closed: true }, close: null };
+      const unknown = { closed: false, unknown: true, closeError: 'the connector rejected without saying what it left allocated' };
+      return { report: unknown, close: async () => unknown };
     };
     const retain = (close, report) => {
       s.unclosed = { close, gen, reason: why, urgent: true, attempts: 1, adopted: false };
@@ -218,7 +231,7 @@ export function createManagedSession({
           if (retry) return retry();
           if (!arrived) return unsettledReport;
           const { report, close: again } = await arrived;
-          if (report.closed === true || !again) return { closed: true };
+          if (report.closed === true) return { closed: true };
           retry = again;
           return report;
         };
@@ -226,7 +239,7 @@ export function createManagedSession({
         return;
       }
       const { report, close } = await closeOutcome(o);
-      if (report.closed === true || !close) { setState(gen, s.closed ? 'closed' : 'disconnected'); return; }
+      if (report.closed === true) { setState(gen, s.closed ? 'closed' : 'disconnected'); return; }
       retain(close, report);
     })();
     const tracked = td.finally(() => { if (s.teardown === tracked) s.teardown = null; });

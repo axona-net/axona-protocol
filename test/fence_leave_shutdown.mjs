@@ -282,7 +282,7 @@ const makeWire = async ({ failStop = false, stopDelayMs = 0, hold = false, start
   const transport = simTransport({ network: net, identity, heartbeatMs: 0 });
   const ctl = { failStop, stopCalls: 0, hold: null, release: null };
   if (hold) ctl.hold = new Promise((res) => { ctl.release = res; });     // the stop waits here until the test releases it, with an error or without
-  if (startThrows) { const realStart = transport.start.bind(transport); transport.start = async (...a) => { await realStart(...a); throw new Error('start failed after it registered'); }; }
+  if (startThrows) { const realStart = transport.start.bind(transport); transport.start = async (...a) => { await realStart(...a); const err = new Error('start failed after it registered'); throw startThrows === 'frozen' ? Object.freeze(err) : err; }; }
   const realStop = transport.stop.bind(transport);
   transport.stop = async () => { ctl.stopCalls++; if (ctl.hold) { const h = ctl.hold; ctl.hold = null; const err = await h; if (err) throw err; } if (ctl.failStop) { if (ctl.failStop === 'once') ctl.failStop = false; throw new Error('transport would not stop'); } if (stopDelayMs) await wait(stopDelayMs); await realStop(); };
   return { identity, transport, ctl };
@@ -473,6 +473,79 @@ for (const late of ['success', 'failure']) {
   check('H13 a connect that fails BEFORE allocation leaves the slot free: start() rejects with it, nothing is retained, the state is disconnected, no close failure is surfaced',
     t3 instanceof TypeError && t3.allocated === false && s3.unclosed === null && s3.state === 'disconnected' && !closeErr.some((e) => Array.isArray(e) && e[0] === 's3'), JSON.stringify({ n: t3?.name, allocated: t3?.allocated, state: s3.state }));
   await s3.close();
+}
+
+{ // r8 (Aster 4de0b849): a rejection proves the promise settled, not what was left allocated
+  const before = reg();
+  const bad = await makeWire({ startThrows: 'frozen', failStop: true });
+  let e1 = null; try { await connect({ nodeIdentity: bad.identity, transport: bad.transport, author: false, ready: QUICK }); } catch (e) { e1 = e; }
+  const left = reg() - before;
+  bad.ctl.failStop = false;
+  const again = await e1?.cleanup?.();
+  const ok = await makeWire({ startThrows: 'frozen' });
+  let e2 = null; try { await connect({ nodeIdentity: ok.identity, transport: ok.transport, author: false, ready: QUICK }); } catch (e) { e2 = e; }
+  const pre = new AbortController(); pre.abort(Object.freeze(new Error('frozen reason')));
+  const w3 = await makeWire();
+  let e3 = null; try { await connect({ nodeIdentity: w3.identity, transport: w3.transport, author: false, signal: pre.signal }); } catch (e) { e3 = e; }
+  check('H14 transport.start() registers, then throws a FROZEN error, and its stop fails: connect() throws a fresh error with the same message, the frozen original as its cause, allocated true, closed false, the close error and a cleanup; the transport is still registered until cleanup() stops it. A frozen error with a clean stop carries allocated true, closed true. A pre-aborted connect carries allocated false, closed true',
+    e1 && Object.isFrozen(e1.cause) && e1.cause.message === 'start failed after it registered' && e1.message === 'start failed after it registered' && e1.allocated === true && e1.closed === false && e1.closeError === 'transport would not stop' && typeof e1.cleanup === 'function' && left === 1 && again?.closed === true
+      && e2?.allocated === true && e2.closed === true && Object.isFrozen(e2.cause) && !('cleanup' in e2)
+      && e3?.allocated === false && e3.closed === true && reg() - before === 0,
+    JSON.stringify({ e1: { m: e1?.message, cause: !!e1?.cause, allocated: e1?.allocated, closed: e1?.closed, closeError: e1?.closeError, cleanup: typeof e1?.cleanup }, left, again, e2: { allocated: e2?.allocated, closed: e2?.closed }, e3: { n: e3?.name, allocated: e3?.allocated, closed: e3?.closed }, reg: reg() - before }));
+}
+{ // the same in a session: frozen error + failed stop + successful retry (Aster's reproduction)
+  const wires = [], closeErr = [], disc = []; const base = reg(); let maxReg = 0;
+  const sampler = setInterval(() => { maxReg = Math.max(maxReg, reg() - base); }, 5);
+  const session = createManagedSession({
+    monitor: new EnvironmentMonitor(), backoffMinMs: 5, flapWindowMs: 0,
+    connect: async ({ signal }) => {
+      const w = await makeWire(wires.length === 0 ? { startThrows: 'frozen', failStop: true } : {}); wires.push(w);
+      return (await connect({ nodeIdentity: w.identity, transport: w.transport, author: false, signal, allowBridgeOnly: true, ready: QUICK })).peer;
+    },
+    onStopSubscriptions: () => {}, onStartSubscriptions: async () => {}, onDisconnected: (e) => disc.push(e), onCloseError: (e) => closeErr.push(e),
+  });
+  let thrown = null; try { await session.start(); } catch (e) { thrown = e; }
+  const failedAt = { msg: thrown?.message, state: session.state, unclosed: session.unclosed?.gen, registered: reg() - base };
+  const blocked = await session.start(); const blocked2 = await session.resume();
+  const held = { blocked, blocked2, wires: wires.length, registered: reg() - base };
+  wires[0].ctl.failStop = false;
+  const g = await session.start(); await wait(30);
+  maxReg = Math.max(maxReg, reg() - base); clearInterval(sampler);
+  check('H15 in a session, a FROZEN start error with a failed stop (until r8: disconnected with 1 registered, the retry active with 2): close-failed, the cleanup retained, one registered; a start and a resume dial nothing. Once it can stop, the next start closes it and connects ONE replacement: never two registered',
+    failedAt.msg === 'start failed after it registered' && failedAt.state === 'close-failed' && failedAt.unclosed === 1 && failedAt.registered === 1 && held.blocked === null && held.blocked2 === null && held.wires === 1 && held.registered === 1
+      && g === 2 && wires.length === 2 && session.state === 'active' && reg() - base === 1 && maxReg === 1 && disc.length === 0,
+    JSON.stringify({ failedAt, held, g, wires: wires.length, state: session.state, registered: reg() - base, maxReg }));
+  await session.close();
+  const afterClose = { state: session.state, registered: reg() - base };
+  check('H15b close() on that session leaves nothing registered', afterClose.state === 'closed' && afterClose.registered === 0, JSON.stringify(afterClose));
+}
+{ // a foreign connector: what its rejection says decides the slot
+  const run = async (reject) => {
+    let calls = 0; const closeErr = [];
+    const session = createManagedSession({
+      monitor: new EnvironmentMonitor(), backoffMinMs: 5, flapWindowMs: 0,
+      connect: async () => { calls++; throw reject(); },
+      onStopSubscriptions: () => {}, onStartSubscriptions: async () => {}, onCloseError: (e) => closeErr.push(e),
+    });
+    let first = null; try { await session.start(); } catch (e) { first = e; }
+    const state1 = session.state, unclosed1 = session.unclosed?.gen ?? null;
+    let second = 'none'; try { second = await session.start(); } catch (e) { second = 'threw'; }
+    const callsAfter = calls;
+    await session.close();
+    return { rejected: first !== null, state1, unclosed1, second, calls: callsAfter, report: closeErr[0]?.report ?? null, closedState: session.state };
+  };
+  const bare = await run(() => new Error('plain rejection after allocation'));
+  const noHandle = await run(() => Object.assign(new Error('says it is not closed'), { closed: false }));
+  const str = await run(() => 'a thrown string');
+  const frozenBare = await run(() => Object.freeze(new Error('frozen and silent')));
+  const heldOK = (r) => r.rejected && r.state1 === 'close-failed' && r.unclosed1 === 1 && r.second === null && r.calls === 1 && r.report?.closed === false && r.report?.unknown === true && r.closedState === 'close-failed';
+  check('H16 a foreign connector that rejects WITHOUT saying what it left (a bare error, closed false with no cleanup, a thrown string, a frozen bare error): closure is UNKNOWN. onCloseError says so (closed false, unknown), the state is close-failed, the slot is HELD and the next start dials nothing; close() ends close-failed',
+    heldOK(bare) && heldOK(noHandle) && heldOK(str) && heldOK(frozenBare), JSON.stringify({ bare, noHandle, str, frozenBare }));
+  const clean = await run(() => Object.assign(new Error('normalized: nothing left'), { closed: true }));
+  const never = await run(() => Object.assign(new Error('nothing was allocated'), { allocated: false }));
+  const freeOK = (r) => r.rejected && r.state1 === 'disconnected' && r.unclosed1 === null && r.second === 'threw' && r.calls === 2 && r.report === null && r.closedState === 'closed';
+  check('H17 control: a rejection that says closed true, or allocated false, frees the slot: disconnected, nothing retained, no close failure surfaced, the next start dials again, close() ends closed',
+    freeOK(clean) && freeOK(never), JSON.stringify({ clean, never }));
 }
 
 clearInterval(keepAlive); clearTimeout(watchdog);

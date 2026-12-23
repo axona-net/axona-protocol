@@ -277,10 +277,9 @@ async function connectBuilt({
     if (closed) builtClosed = true;
     return closed ? { closed: true } : { closed: false, closeError };
   };
-  const withClosure = (err, report) => {
-    try { err.closed = report.closed; if (!report.closed) { err.closeError = report.closeError; err.cleanup = closeBuilt; } } catch { /* a frozen error still throws */ }
-    return err;
-  };
+  const withClosure = (err, report) => annotate(err, report.closed
+    ? { allocated: true, closed: true }
+    : { allocated: true, closed: false, closeError: report.closeError, cleanup: closeBuilt });
   try {
   if (signal?.aborted) throw abortError();                 // aborted while the identities and the transport were being built
   await live(transport.start(nodeIdentity.id));
@@ -388,9 +387,34 @@ async function connectBuilt({
     let original = signal?.aborted ? (e?.name === 'AbortError' ? e : abortError()) : e;
     if (original === null || (typeof original !== 'object' && typeof original !== 'function')) original = new Error(String(original));
     const closure = await closeBuilt();
-    try { original.allocated = true; } catch { /* frozen */ }
     throw withClosure(original, closure);
   }
+}
+
+/**
+ * Put the closure facts ON the error a caller will catch. r8 (Aster 4de0b849):
+ * until r8 the facts were assigned inside a try, and an error that cannot take
+ * a property (frozen, sealed, non-extensible, or not an object at all) was
+ * rethrown BARE. Its caller read a bare error as "nothing left", and dialled a
+ * second transport beside one that had not stopped. When the facts do not
+ * stick, a FRESH error is thrown that carries them, with the original as its
+ * `cause` and its name and message kept.
+ */
+function annotate(err, facts) {
+  const keys = Object.keys(facts);
+  if (err !== null && (typeof err === 'object' || typeof err === 'function')) {
+    try { for (const k of keys) err[k] = facts[k]; } catch { /* frozen: read back below */ }
+    let stuck = true;
+    try { for (const k of keys) if (err[k] !== facts[k]) { stuck = false; break; } } catch { stuck = false; }
+    if (stuck) return err;
+  }
+  let message = 'connect failed', name = 'Error';
+  try { if (err && typeof err.message === 'string') message = err.message; else if (err !== null && typeof err !== 'object') message = String(err); } catch { /* */ }
+  try { if (err && typeof err.name === 'string') name = err.name; } catch { /* */ }
+  const fresh = new Error(message, { cause: err });
+  if (name !== 'Error') { try { Object.defineProperty(fresh, 'name', { value: name, configurable: true, writable: true }); } catch { /* */ } }
+  for (const k of keys) fresh[k] = facts[k];
+  return fresh;
 }
 
 /**
@@ -405,7 +429,7 @@ export async function connect(options = {}) {
   const built = { allocated: false };
   try { return await connectBuilt(options, built); }
   catch (e) {
-    if (!built.allocated && e !== null && typeof e === 'object') { try { e.allocated = false; e.closed = true; } catch { /* frozen */ } }
+    if (!built.allocated) throw annotate(e, { allocated: false, closed: true });
     throw e;
   }
 }

@@ -744,7 +744,7 @@ function stubSession({ leaveMs = 0, seatedCheck = undefined, flapWindowMs = 0 } 
   const errs = []; let calls = 0;
   const sess = createManagedSession({
     monitor: m,
-    connect: async () => { calls++; throw Object.assign(new Error('connect: no live WebRTC peers'), { code: 'MESH_UNREACHABLE' }); },
+    connect: async () => { calls++; throw Object.assign(new Error('connect: no live WebRTC peers'), { code: 'MESH_UNREACHABLE', allocated: true, closed: true }); },   // what the real connect() says on its no-mesh throw: built, and closed (r8: a bare rejection holds the slot)
     onStartSubscriptions: async () => {}, onStopSubscriptions: () => {},
     onConnectError: (err, e) => errs.push({ code: err.code, reason: e.reason }),
   });
