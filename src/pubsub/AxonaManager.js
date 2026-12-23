@@ -1198,13 +1198,25 @@ export class AxonaManager {
   // 'standing' | 'outranked'. The return value is unchanged.
   _mergeCandidate(topicBig, winnerHex, winnerEpoch, source) {
     const role = this.axonRoles.get(topicBig);
-    if (!this._mergeCapable || !role || !role.isRoot || !this._rootClaim.hasCustody(role)) {
+    if (!this._mergeCapable || !role || !role.isRoot) {
       const r = this._rootClaim.demote(topicBig, winnerHex, source);
       this._candidateOutcome = r ? 'demoted' : 'demote-refused';
       return r;
     }
     const w = lc(winnerHex);
     if (w === lc(idHex(this.nodeId))) { this._candidateOutcome = 'self'; return false; }
+    // ONE ORDERING BEFORE EITHER EXIT (r2; Aster c9ba1ea0 #1). Until r2 a root
+    // WITHOUT custody left through a direct step-down before any comparison.
+    // Two empty roots that heard each other's beacons each stepped down, one
+    // on epoch and one on distance: upstream A to B and B to A, and no root.
+    // The comparison below now runs first for every merge-capable root; what
+    // differs afterwards is only HOW it yields (a round with custody, a direct
+    // step-down without). A claim that arrives WITH its epoch is recorded.
+    if (Number.isInteger(winnerEpoch) && winnerEpoch > 0) {
+      if (!role.merge) role.merge = makeMergeState();
+      const had = role.merge.claims.get(w);
+      if (!had || !had.root || winnerEpoch >= had.epoch) role.merge.claims.set(w, { root: true, epoch: winnerEpoch, at: this._now() });
+    }
     // UNKNOWN IS NOT A VERDICT (Two Roots, One Winner; Aster 3b5f18d7).
     // Four callers name a winner without its epoch (verify-closer,
     // defer-terminal, defer-confirmed, handoff-better-heir). claimWins reads a
@@ -1228,8 +1240,15 @@ export class AxonaManager {
       if (learnt && learnt.root && learnt.epoch > 0 && nowMs - learnt.at < holdMs) epochUsed = learnt.epoch;
       else {
         const y = role.merge?.yielded?.get(w);
-        if (y != null && nowMs - y < holdMs) {
-          if (role.merge._unsettledLog !== w + '|' + y) { role.merge._unsettledLog = w + '|' + y; this._log('info', 'merge-candidate-unsettled', { topic: idHex(topicBig).slice(0, 12), id: w.slice(0, 10), source, sinceMs: nowMs - y, holdMs }); }
+        // PLACEMENT (r2; Aster c9ba1ea0): the floor is one hold, doubled for each
+        // repeat yield (`until`). Past it, a node that yielded is offered the
+        // root only while this root holds a live channel to it: time passing is
+        // not evidence that its link is back. Where the transport cannot say
+        // (null), the floor alone decides, as before.
+        const why = !y ? null : nowMs < y.until ? 'floor' : this._rootClaim.channelLive(w) === false ? 'unreachable' : null;
+        if (why) {
+          const key = w + '|' + y.at + '|' + why;
+          if (role.merge._unsettledLog !== key) { role.merge._unsettledLog = key; this._log('info', 'merge-candidate-unsettled', { topic: idHex(topicBig).slice(0, 12), id: w.slice(0, 10), source, why, sinceMs: nowMs - y.at, waitMs: Math.max(0, y.until - nowMs), yields: y.n }); }
           this._candidateOutcome = 'unsettled';
           return false;
         }
@@ -1240,6 +1259,16 @@ export class AxonaManager {
       this._log('info', 'merge-candidate-loses', { topic: idHex(topicBig).slice(0, 12), id: w.slice(0, 10), epoch: claim.epoch, source, myEpoch: role.epoch | 0 });
       this._candidateOutcome = 'loses';
       return false;
+    }
+    if (!this._rootClaim.hasCustody(role)) {
+      // Nothing to hand over: step down directly toward the claim that won.
+      const r = this._rootClaim.demote(topicBig, winnerHex, source);
+      if (r) {
+        const after = this.axonRoles.get(topicBig);
+        if (after) { if (!after.merge) after.merge = makeMergeState(); after.merge.directYield = { to: w, epoch: epochUsed, at: this._now() }; }
+      }
+      this._candidateOutcome = r ? 'demoted' : 'demote-refused';
+      return r;
     }
     if (!role.merge) role.merge = makeMergeState();
     const prev = role.merge.candidate;

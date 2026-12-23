@@ -94,6 +94,10 @@ console.log('fence_merge_authority_single_path: 4(d) — every claim-shedding pa
   // its own token after a reached offer timed out). Each body is found by its
   // header and the next method-level close brace; nothing else may call demote.
   const dir = new URL('../src/pubsub/', import.meta.url);
+  // Two-roots r2: _mergeCandidate now holds TWO direct calls, both inside the one
+  // entry: the unchanged first exit (not merge-capable, or no root claim), and
+  // the no-custody step-down, which moved BELOW the claim comparison (Aster
+  // c9ba1ea0 #1). Four permitted calls in all; still none outside these ranges.
   const offenders = []; let inside = 0;
   const bodyRange = (lines, header) => {
     let start = -1;
@@ -115,7 +119,7 @@ console.log('fence_merge_authority_single_path: 4(d) — every claim-shedding pa
       if (ranges.some(([a, b]) => i > a && i < b)) inside++; else offenders.push(`${f}:${i + 1}`);
     });
   }
-  check('8 structural: the only .demote( calls outside rootClaim.js are the direct branch inside _mergeCandidate, step 5 inside _mergeStep5, and the legacy fallback inside _mergeSweep (each minting the token it needs)', offenders.length === 0 && inside === 3, `offenders=${offenders.join(' ')} inside=${inside}`);
+  check('8 structural: the only .demote( calls outside rootClaim.js are the direct branch inside _mergeCandidate, step 5 inside _mergeStep5, and the legacy fallback inside _mergeSweep (each minting the token it needs)', offenders.length === 0 && inside === 4, `offenders=${offenders.join(' ')} inside=${inside}`);
 }
 
 console.log(`\nfence_merge_authority_single_path: ${passed} passed, ${failed} failed`);

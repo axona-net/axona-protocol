@@ -80,8 +80,9 @@ export function makeMergeState() {
     // Two Roots, One Winner ( axona-docs Two-Roots-One-Winner): what
     // this root has been TOLD about another node's claim, and who yielded to it.
     claims: new Map(),      // id -> {root, epoch, at}: a claim learnt from that node's own answer (outranked / not-root) or its offer
+    directYield: null,      // {to, epoch, at}: this node stepped down DIRECTLY (no custody, no round) to that root; binds the stage path only
     stall: null,            // {winner, n, until}: after a stalled round, no offer to that winner before `until`
-    yielded: new Map(),     // id -> at: a node that stepped down to this root, or said it is holding; not re-nominated on distance until the hold has passed
+    yielded: new Map(),     // id -> {at, n, until}: a node that stepped down to this root, or said it is holding; not nominated on distance before `until` (one hold, doubling per repeat yield)
   };
 }
 

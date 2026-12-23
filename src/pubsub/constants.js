@@ -601,6 +601,13 @@ export const MERGE_E_MAX_MS         = FUTURE_TOLERANCE_MS;      // E = the kerne
 export const MERGE_IDLE_MS          = 30_000;
 export const MERGE_STALL_BACKOFF_MIN_MS = 15_000;               // after a stalled round the next offer to that winner waits this long,
 export const MERGE_STALL_BACKOFF_MAX_MS = 300_000;              // doubling per consecutive stall to this cap; a completed round clears it
+// PLACEMENT BACKOFF (two-roots r2; Aster c9ba1ea0). A node that yielded is
+// not nominated on distance for one step-down hold. 300 s is a FLOOR, not
+// proof that the node is healthy: one that yields AGAIN within this window
+// of its last yield waits twice as long each time, to this cap. A relay whose
+// link keeps failing is therefore offered its root back at 5, 10, 20, 40
+// minutes and then hourly, not every five minutes.
+export const MERGE_PLACEMENT_BACKOFF_MAX_MS = 3_600_000;
 export const MERGE_TICK_MS          = 5_000;                    // P: one scheduler tick (refreshIntervalMs default)
 export const MERGE_RETENTION_MS     = MERGE_TIMEOUT_MS + 2 * FUTURE_TOLERANCE_MS + MERGE_TICK_MS;   // R = A + E_L + E_W + P at equal tolerances
 export const MERGE_OFFER_TIMEOUT_MS = 2 * HANDOFF_ACK_MAX_MS;   // an OFFER unanswered for this long: the winner is legacy or gone (fallback, d4)

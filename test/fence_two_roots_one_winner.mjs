@@ -194,6 +194,103 @@ console.log('\n[C] control: closer-born is intact');
     JSON.stringify({ w: w?.isRoot, l: l?.isRoot, staged: S.logs(S.W, 'merge-stage-start').length }));
 }
 
+console.log('\n[B] beacons and the direct step-down (r2; Aster c9ba1ea0 #1)');
+let bseq = 0;
+const beacon = (S, to, from, epoch) => to.am._onRootBeacon({ root: idHex(from.id), topics: [idHex(S.Lt.topicId)], epochs: [epoch], beaconId: `b-${++bseq}-${S.fab.clock}`, layer: 0 }, { targetId: to.id, isTerminal: false, hopCount: 1, fromId: idHex(from.id) });
+async function beaconScene(name, { aBody = false, bBody = false, aDel = false, order = 'ab' } = {}) {
+  const S = await splitScene(name, { wOpts: CUT, lOpts: CUT });
+  S.wRole.epoch = 5; S.lRole.epoch = 6;
+  S.A = S.W; S.B = S.Ln; S.aHex = idHex(S.wId).toLowerCase(); S.bHex = idHex(S.lId).toLowerCase();
+  S.A.am.saturated = () => false; S.B.am.saturated = () => false;
+  S.aRole = () => S.A.am.axonRoles.get(S.Lt.topicId); S.bRole = () => S.B.am.axonRoles.get(S.Lt.topicId);
+  S.rows = (n, ev) => S.logs(n, ev);
+  if (aBody) await S.stamp(S.A, 1);
+  if (bBody) await S.stamp(S.B, 2);
+  if (aDel) { const id = await S.stamp(S.A, 3); await S.kill(S.A, id, 1); }          // A holds only a tombstone
+  const send = { a: () => beacon(S, S.A, S.B, 6), b: () => beacon(S, S.B, S.A, 5) };  // a: A hears B's beacon; b: B hears A's
+  for (const k of order === 'ab' ? ['a', 'b'] : ['b', 'a']) send[k]();
+  await S.fab.settle();
+  const up = (n) => (n.am._upstream.get(S.Lt.topicId) || [])[0] || null;
+  S.snap = () => ({ aRoot: S.aRole()?.isRoot === true, bRoot: S.bRole()?.isRoot === true, aUp: up(S.A) === S.bHex, bUp: up(S.B), aEpoch: S.aRole()?.epoch, staged: S.rows(S.A, 'merge-stage-start').length });
+  S.first = S.snap();
+  S.fab.clock += 1000; await S.trigger();                                            // B verifies one second later
+  S.after = S.snap();
+  S.oneRootB = (s) => s.aRoot === false && s.bRoot === true && s.aUp === true && s.bUp === null && s.aEpoch === 5 && s.staged === 0;
+  return S;
+}
+{
+  const res = {};
+  for (const order of ['ab', 'ba']) for (const [k, o] of [['empty', {}], ['bOnly', { bBody: true }], ['aOnly', { aBody: true }], ['both', { aBody: true, bBody: true }], ['aTomb', { aDel: true }]]) {
+    const S = await beaconScene(`trow-b-${k}-${order}`, { ...o, order });
+    res[`${k}-${order}`] = { ok: S.oneRootB(S.first) && S.oneRootB(S.after), first: S.first, after: S.after, direct: !!S.aRole()?.merge?.directYield, hold: !!S.A.am._stepDownHold.get(S.Lt.topicId) };
+  }
+  const bad = Object.entries(res).filter(([, v]) => !v.ok);
+  check('B1 A (closer, epoch 5) and B (farther, epoch 6) hear each other\'s BEACONS, in either order, with no custody, B only, A only, both, or A holding only a tombstone: ten scenes. Each ends with ONE root, B; A\'s upstream is B and B has none (4.175.0, empty custody: both stepped down, upstream A to B and B to A, no root); B\'s verify one second later moves nothing and A never stages',
+    bad.length === 0 && Object.keys(res).length === 10, JSON.stringify(Object.fromEntries(bad)));
+  check('B2 HOW A yields differs by custody and nothing else: with nothing to hand over it steps down directly and leaves a direct-yield record, with NO promotion hold toward the farther B (a winner that leaves is replaced as before); with a body or a tombstone it yields through a round and the step-down hold stands',
+    ['empty-ab', 'empty-ba', 'bOnly-ab', 'bOnly-ba'].every((k) => res[k].direct === true && res[k].hold === false) && ['aOnly-ab', 'aOnly-ba', 'both-ab', 'both-ba', 'aTomb-ab', 'aTomb-ba'].every((k) => res[k].direct === false && res[k].hold === true),
+    JSON.stringify(Object.fromEntries(Object.entries(res).map(([k, v]) => [k, [v.direct, v.hold]]))));
+}
+{
+  // One-sided custody, and B has forgotten what it heard (a restart, or a 4.175.0 B): B offers the root back on distance.
+  const S = await beaconScene('trow-b-reverse', { bBody: true });
+  S.bRole().merge.claims.clear(); S.bRole().merge.yielded.clear(); S.bRole().merge.candidate = null;
+  S.fab.clock += 1000; await S.trigger();
+  const held = S.rows(S.A, 'merge-stage-held').at(-1)?.ctx;
+  const r = { ...S.snap(), bOffers: S.rows(S.B, 'merge-offer').length, held, bSaw: S.rows(S.B, 'merge-refused').at(-1)?.ctx, bYielded: S.bRole().merge.yielded.has(S.aHex) };
+  S.fab.clock += 1000; await S.trigger();
+  check('B3 only B holds a body; A stepped down to it directly. B then loses what it heard and offers A the root on distance (4.175.0: A staged and was root again at epoch 7). A DECLINES: not-root, held, naming B at epoch 6. B records that A yielded and its next verify offers nothing. One root throughout',
+    r.aRoot === false && r.bRoot === true && r.staged === 0 && r.bOffers === 1 && r.held?.direct === true && r.bSaw?.why === 'not-root' && r.bSaw?.held === true && r.bYielded === true && S.rows(S.B, 'merge-offer').length === 1 && S.oneRootB(S.snap()),
+    JSON.stringify(r));
+}
+{
+  // A stale beacon: A's epoch-5 beacon reaches B again long after A yielded, and B's reaches A.
+  const S = await beaconScene('trow-b-stale', {});
+  S.fab.clock += 20_000; beacon(S, S.B, S.A, 5); beacon(S, S.A, S.B, 6); await S.fab.settle();
+  S.fab.clock += 1000; await S.trigger();
+  check('B4 a STALE beacon: 20 s after A yielded, A\'s old epoch-5 beacon reaches B again. B ranks it below its own 6 and stays root; one root, no reciprocal upstream',
+    S.oneRootB(S.snap()) && S.rows(S.B, 'merge-candidate-loses').every((l) => l.ctx.epoch === 5 && l.ctx.myEpoch === 6), JSON.stringify({ snap: S.snap(), loses: S.rows(S.B, 'merge-candidate-loses').map((l) => [l.ctx.epoch, l.ctx.source]) }));
+}
+{
+  // Orion 13bfcfa2 #1: a root that has never merged keeps the offerer's epoch.
+  const S = await scene('trow-fresh-claim');
+  const before = S.aRole().merge;
+  await S.A.handlers.get('pubsub:mergeoffer')({ topicId: idHex(S.Lt.topicId), corr: '9'.repeat(32), loser: S.bHex, loserEpoch: 6, count: 2, hw: 1, handoff: 1, timing: S.A.am._mergeTiming() }, { targetId: S.wId, isTerminal: true, hopCount: 1, fromId: S.bHex });
+  const c = S.aRole().merge?.claims?.get(S.bHex);
+  check('B5 a root that has NEVER merged (no merge state yet) receives an offer from a root that outranks it: the offerer\'s epoch is recorded (until r2 it was dropped in silence)',
+    before === null && c?.root === true && c.epoch === 6, JSON.stringify({ before, c }));
+}
+
+console.log('\n[PB] placement: a floor, a backoff, and a live channel (r2; Aster c9ba1ea0)');
+{
+  const S = await scene('trow-placement-backoff');
+  let live = null; S.B.am.dht.isLive = () => live;
+  await S.verifyB();                                               // A yields to B: the first yield
+  const y1 = { ...S.bRole().merge.yielded.get(S.aHex) };
+  live = false;
+  await S.verifyB(HOLD + 2_000);                                   // past the floor, but B holds NO channel to A
+  const unreachable = { offers: S.rows(S.B, 'merge-offer').length, why: S.rows(S.B, 'merge-candidate-unsettled').at(-1)?.ctx.why, aRoot: S.aRole().isRoot };
+  live = true;
+  await S.verifyB(1_000);                                          // the channel is back: B places the root at A
+  const placed = { aRoot: S.aRole().isRoot, bRoot: S.bRole().isRoot, transfers: S.transfers() };
+  check('PB1 the first yield blocks a distance nomination for one hold (300 s). Past it, with NO live channel to the node that yielded, B still offers nothing (unsettled, unreachable). With the channel back, B places the root at the closer A',
+    y1.n === 1 && y1.until - y1.at === HOLD && unreachable.offers === 1 && unreachable.why === 'unreachable' && unreachable.aRoot === false && placed.aRoot === true && placed.bRoot === false && placed.transfers === 2,
+    JSON.stringify({ y1: { n: y1.n, waitMs: y1.until - y1.at }, unreachable, placed }));
+  // A's link fails again: B (epoch now 8 after promotion elsewhere) wins the next meeting, and A yields a SECOND time.
+  const rec = S.bRole().merge.yielded.get(S.aHex);
+  S.fab.clock += 400_000;                                          // A got the root back after the floor, and yields again
+  const second = { ...S.B.am._mergeNoteYield(S.bRole(), S.aHex) };
+  S.fab.clock += 700_000;
+  const third = { ...S.B.am._mergeNoteYield(S.bRole(), S.aHex) };
+  S.fab.clock += 1_000;
+  const thirdAgain = { ...S.B.am._mergeNoteYield(S.bRole(), S.aHex) };      // the same yield heard twice (the step-down, then a held answer one second later)
+  S.fab.clock += 3_600_001 + 2_400_000;
+  const fresh = { ...S.B.am._mergeNoteYield(S.bRole(), S.aHex) };
+  check('PB2 a node that yields AGAIN waits longer: the second yield within the window blocks 600 s, the third 1,200 s; the same yield heard twice is not counted twice; a yield more than an hour after the last starts again at 300 s',
+    rec?.n === 1 && second.n === 2 && second.until - second.at === 600_000 && third.n === 3 && third.until - third.at === 1_200_000 && thirdAgain.n === 3 && fresh.n === 1 && fresh.until - fresh.at === HOLD,
+    JSON.stringify({ first: rec?.n, second: [second.n, second.until - second.at], third: [third.n, third.until - third.at], thirdAgain: thirdAgain.n, fresh: [fresh.n, fresh.until - fresh.at] }));
+}
+
 console.log('\n[W] writes and deletes after the meeting; [D] a real departure');
 {
   const S = await scene('trow-writes');
@@ -313,6 +410,88 @@ async function stalled(name, drop) {
   check('T5 a round that keeps MOVING is never stalled: several frames, each delivered 20 s after the last, more than 30 s in all. No stalled abort on either side, and it completes: one transfer, every body at the winner',
     steps >= 3 && total > IDLE && S.rows(S.A, 'merge-abort').length === 0 && S.rows(S.B, 'merge-pull-stalled').length === 0 && S.aRole().isRoot === false && S.bRole().isRoot === true && S.transfers() === 1 && S.ids.every((id) => S.bRole().cacheIds.has(id)),
     JSON.stringify({ steps, total, aborts: S.rows(S.A, 'merge-abort').map((l) => l.ctx.why), bStalled: S.rows(S.B, 'merge-pull-stalled').length, aRoot: S.aRole().isRoot, transfers: S.transfers() }));
+}
+
+console.log('\n[T2] what is NOT progress (r2; Aster c9ba1ea0 #2, Orion 13bfcfa2 #2 and #3)');
+const replay = (node, j) => node.handlers.get(j.type)({ ...j.payload }, { ...j.meta });
+{
+  // The header is replayed BEFORE any data frame arrived: every data frame is dropped.
+  let seen = 0;
+  const S = await stalled('trow-dup-header', (j) => j.type === 'pubsub:replayup' && ++seen > 1);
+  const corr = S.aRole().merge.gate.corr;
+  const header = S.fab.sent.find((j) => j.type === 'pubsub:replayup' && j.payload?.header);
+  const p = S.bRole().sync.openPulls.get(corr);
+  const before = { progressAt: p.progressAt, cursor: p.cursor, pins: S.bRole().merge.pins.size, pulls: S.B.routed.filter((j) => j.type === 'pubsub:pullup').length };
+  S.fab.clock += 28_000;
+  await replay(S.B, header); await S.fab.settle();
+  const afterDup = { progressAt: p.progressAt, cursor: p.cursor, pins: S.bRole().merge.pins.size, pulls: S.B.routed.filter((j) => j.type === 'pubsub:pullup').length, dup: S.rows(S.B, 'merge-header-duplicate').length, admitted: S.rows(S.B, 'merge-admitted').length };
+  await S.sweep(4_000);                                            // +32 s since the one real admission
+  const end = { bPulls: S.bRole().sync.openPulls.size, bStalled: S.rows(S.B, 'merge-pull-stalled').length, pins: S.bRole().merge?.pins?.size ?? 0, aAbort: S.rows(S.A, 'merge-abort').at(-1)?.ctx.why, aRoot: S.aRole().isRoot, bRoot: S.bRole().isRoot };
+  check('T6 the HEADER replayed at +28 s, before any data frame: admitted ONCE. The duplicate is logged and changes nothing (cursor, progress clock, pins, no second pull). At +32 s W drops its pull and releases its pins in the same sweep in which L aborts (until r2: W admitted it again and held pull and pins until +62 s)',
+    !!header && afterDup.dup === 1 && afterDup.admitted === 1 && afterDup.progressAt === before.progressAt && afterDup.cursor === before.cursor && afterDup.pins === before.pins && afterDup.pulls === before.pulls
+      && end.bPulls === 0 && end.bStalled === 1 && end.pins === 0 && end.aAbort === 'stalled' && end.aRoot === true && end.bRoot === true, JSON.stringify({ before, afterDup, end }));
+}
+{
+  // The header is replayed AFTER the first data frame: several frames, the round held open by holding each pull.
+  const S = await scene('trow-dup-header-late');
+  for (let k = 10; k < 16; k++) await S.stamp(S.W, k, 20_000);
+  let pulls = 0;
+  S.fab.tap = (j) => (j.type === 'pubsub:pullup' && ++pulls > 2 ? null : j);   // the header pull and the first data pull pass; the round then waits
+  S.A.am._mergeCandidate(S.Lt.topicId, S.bHex, 6, 'beacon');
+  await S.fab.settle();
+  const corr = S.aRole().merge.gate.corr;
+  const header = S.fab.sent.find((j) => j.type === 'pubsub:replayup' && j.payload?.header);
+  const p = S.bRole().sync.openPulls.get(corr);
+  const before = { framesIn: p.framesIn, cursor: p.cursor, progressAt: p.progressAt, held: p.held };
+  S.fab.clock += 28_000;
+  await replay(S.B, header); await S.fab.settle();
+  const after = { framesIn: p.framesIn, cursor: p.cursor, progressAt: p.progressAt, held: p.held, dup: S.rows(S.B, 'merge-header-duplicate').length };
+  check('T7 the header replayed AFTER the first data frame: the cursor is NOT reset to the start, the frame count and the progress clock are unchanged',
+    before.framesIn >= 1 && before.cursor !== 'h' && after.cursor === before.cursor && after.framesIn === before.framesIn && after.progressAt === before.progressAt && after.dup === 1, JSON.stringify({ before, after }));
+  // Orion #3: a frame that says MORE and moves the cursor nowhere.
+  const pullsBefore = S.B.routed.filter((j) => j.type === 'pubsub:pullup').length;
+  S.fab.clock += 1_000;
+  await S.B.handlers.get('pubsub:replayup')({ topicId: idHex(S.Lt.topicId), corr, loserEpoch: 5, cursor: p.cursor, lastCursor: p.cursor, more: true, msgs: [], dels: [], slice: { bodies: [], dels: [] } }, { targetId: S.lId, isTerminal: true, hopCount: 1, fromId: S.aHex });
+  await S.B.handlers.get('pubsub:replayup')({ topicId: idHex(S.Lt.topicId), corr, loserEpoch: 5, cursor: p.cursor, lastCursor: null, more: true, msgs: [], dels: [], slice: { bodies: [], dels: [] } }, { targetId: S.lId, isTerminal: true, hopCount: 1, fromId: S.aHex });
+  const na = { logged: S.rows(S.B, 'merge-frame-no-advance').length, progressAt: p.progressAt, cursor: p.cursor, framesIn: p.framesIn, pulls: S.B.routed.filter((j) => j.type === 'pubsub:pullup').length - pullsBefore };
+  check('T8 a frame that says MORE and does not move the cursor forward (the same cursor, or none): not applied, the progress clock is not reset, and the same cursor is not pulled again (until r2: the clock was reset and W pulled the same cursor for ever)',
+    na.logged === 2 && na.progressAt === before.progressAt && na.cursor === before.cursor && na.framesIn === before.framesIn && na.pulls === 0, JSON.stringify(na));
+}
+{
+  // Orion #2: the LAST frame has gone and its answer never comes back. A duplicate of the final pull must not keep L's clock alive.
+  const S = await stalled('trow-sealed-export', (j) => j.type === 'pubsub:replayack');
+  const corr = S.aRole().merge.gate?.corr;
+  const m = S.aRole().sync.openMerges.get(corr);
+  const lastPull = S.fab.sent.filter((j) => j.type === 'pubsub:pullup').at(-1);
+  const sealed = { gate: !!S.aRole().merge.gate, exportDone: m?.exportDone === true, progressAt: S.aRole().merge.gate?.progressAt };
+  const framesBefore = S.A.routed.filter((j) => j.type === 'pubsub:replayup').length;
+  S.fab.clock += 28_000;
+  await replay(S.A, lastPull); await S.fab.settle();
+  const dup = { progressAt: S.aRole().merge.gate?.progressAt, frames: S.A.routed.filter((j) => j.type === 'pubsub:replayup').length - framesBefore, why: S.rows(S.A, 'merge-cursor-invalid').at(-1)?.ctx.why };
+  await S.sweep(4_000);
+  const end = { abort: S.rows(S.A, 'merge-abort').at(-1)?.ctx, aRoot: S.aRole().isRoot, gate: !!S.aRole().merge.gate };
+  check('T9 the export is SEALED once its last frame has gone: a duplicate of the final pull at +28 s is answered with nothing and does not reset L\'s clock (until r2: an empty frame, and the clock alive to the 194.5 s bound). At +32 s L aborts as stalled and keeps its root',
+    sealed.gate && sealed.exportDone && dup.progressAt === sealed.progressAt && dup.frames === 0 && dup.why === 'export-done' && end.abort?.why === 'stalled' && end.abort.idleMs < OUTER && end.aRoot === true && end.gate === false, JSON.stringify({ sealed, dup, end }));
+}
+{
+  // The stall backoff counts CONSECUTIVE stalls only.
+  const S = await stalled('trow-stall-scope', (j) => j.type === 'pubsub:replayup');
+  await S.sweep(IDLE + 1_000);
+  const one = S.aRole().merge.stall?.n;
+  // The winner then ANSWERS an offer (it is told not-root): the link works, the count is cleared.
+  S.fab.tap = null; S.fab.clock = S.aRole().merge.stall.until + 1;
+  S.bRole().isRoot = false;                                        // B is no root when the next offer arrives
+  S.A.am._mergeCandidate(S.Lt.topicId, S.bHex, 6, 'beacon'); await S.fab.settle();
+  const cleared = { stall: S.aRole().merge.stall, refused: S.rows(S.A, 'merge-refused').at(-1)?.ctx.why };
+  // And a stall long past is not counted with a new one.
+  const T2 = await stalled('trow-stall-aged', (j) => j.type === 'pubsub:replayup');
+  await T2.sweep(IDLE + 1_000);
+  T2.fab.clock += 3 * 3_600_000;
+  T2.A.am._mergeCandidate(T2.Lt.topicId, T2.bHex, 6, 'beacon'); await T2.fab.settle();
+  await T2.sweep(IDLE + 1_000);
+  const aged = { n: T2.aRole().merge.stall?.n, waitMs: T2.aRole().merge.stall.until - T2.fab.clock };
+  check('T10 the stall backoff counts CONSECUTIVE stalls: an answer from that winner (here not-root) clears it, and a stall three hours after the last starts again at 15 s',
+    one === 1 && cleared.stall === null && cleared.refused === 'not-root' && aged.n === 1 && aged.waitMs === 15_000, JSON.stringify({ one, cleared, aged }));
 }
 
 console.log(`\nfence_two_roots_one_winner: ${passed} passed, ${failed} failed`);
