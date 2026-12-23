@@ -702,20 +702,6 @@ export const mergeMachineMethods = {
     {
       try { this._rootClaim.releaseIfDeparted?.(topicBig); } catch { /* evidence only */ }
       const hold = this._rootClaim.holdFor(topicBig);
-      // A DIRECT YIELD IS A YIELD TOO (r2; Aster c9ba1ea0 #1). A root with no
-      // custody steps down to a higher-epoch root without a merge round, and to
-      // a FARTHER one without a promotion hold (4.102.0: holding there once left
-      // zero roots). The winner's next verify then offered it the root and it
-      // staged straight back. The step-down leaves a record that binds THIS path
-      // only: the reverse offer from that winner is declined for one hold. No
-      // promotion hold is added, so a winner that leaves is replaced as before.
-      const dy = role?.merge?.directYield;
-      if (!hold && dy && lc(dy.to) === lc(loser) && this._now() - dy.at < (this._stepDownHoldMs | 0)) {
-        this._log('info', 'merge-stage-held', { topic: idHex(topicBig).slice(0, 12), corr: String(payload.corr).slice(0, 8), from: String(loser).slice(0, 10), to: dy.to.slice(0, 10), heldMs: this._now() - dy.at, direct: true });
-        this._route(loserBig, T.REPLAYACK, { topicId: payload.topicId, corr: payload.corr, winner: idHex(this.nodeId), winnerEpoch: role?.epoch | 0, loser, loserEpoch: Number.isInteger(payload.loserEpoch) ? payload.loserEpoch : 0,
-          disposition: 'not-root', held: 1, claim: { id: dy.to, epoch: dy.epoch | 0 } });
-        return true;
-      }
       if (hold) {
         const heldMs = this._now() - (hold.since ?? hold.at);
         const placement = lc(hold.to) === lc(loser) && heldMs >= (this._stepDownHoldMs | 0);

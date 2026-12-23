@@ -278,6 +278,7 @@ export const wireHandlersMethods = {
     if (d === 'reroute') { this._reroute(T.SUB, payload); return 'consumed'; }
 
     const topicBig = idBig(payload.topicId);
+    this._rootClaim.yieldedBack(topicBig, payload);   // two-roots r3: the node this one stepped down to has subscribed to it
     if (this._holdIntercept(topicBig, T.SUB, payload)) return 'consumed';   // step-down hold (4.102.0)
     if (this._stagingIntercept(topicBig, T.SUB, payload)) return 'consumed';   // 3b: a staged role serves nothing
     // Root-beacon last-mile correction (SUB). A stranded subscribe must not
@@ -1381,7 +1382,13 @@ export const wireHandlersMethods = {
       return 'consumed';
     }
     const accepted = !gated || decision.v !== 'data';
-    if (payload.from && accepted) {
+    // A ROOT HAS NO UPSTREAM (two-roots r3). The answer to a subscribe this node
+    // sent BEFORE it took the root (its confirming SUB to the root it had
+    // stepped down to) arrives after it: pinning that sender left a root that
+    // named its own child as upstream.
+    if (payload.from && accepted && this.axonRoles.get(topicBig)?.isRoot) {
+      this._log('info', 'suback-ignored', { topic: idHex(topicBig).slice(0, 12), from: lc(payload.from).slice(0, 10), why: 'i-am-root' });
+    } else if (payload.from && accepted) {
       const fromHex = lc(payload.from);
       const prev = this._upstream.get(topicBig);
       // Re-pin to our relay. If the relay CHANGED (re-home after a churn), snap the

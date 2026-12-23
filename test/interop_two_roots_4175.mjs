@@ -11,7 +11,7 @@
 //       old/old moves the root twice (the incident). Any pairing with ONE
 //       new side moves it once.
 //   [E] neither holds anything; each hears the other's beacon, both orders.
-//       old/old ends with NO root. What a mixed pair does is recorded here.
+//       old/old ends with NO root. Every pairing with one new side ends with one.
 // Manager fixtures on an in-memory wire. Not a wire test.
 // Run: node test/interop_two_roots_4175.mjs
 // =====================================================================
@@ -70,13 +70,13 @@ for (const [aOld, bOld] of [[true, true], [false, true], [true, false], [false, 
   for (const k of order === 'ab' ? ['a', 'b'] : ['b', 'a']) send[k]();
   await S.fab.settle(); S.fab.clock += 1000; await S.trigger();
   const roots = (S.a()?.isRoot === true ? 1 : 0) + (S.b()?.isRoot === true ? 1 : 0);
-  observed[`${names(aOld, bOld)}, ${order}`] = { roots, aRoot: S.a()?.isRoot === true, bRoot: S.b()?.isRoot === true, reciprocal: S.up(S.W) === idHex(S.lId).toLowerCase() && S.up(S.Ln) === idHex(S.wId).toLowerCase() };
+  observed[`${names(aOld, bOld)}, ${order}`] = { roots, aRoot: S.a()?.isRoot === true, bRoot: S.b()?.isRoot === true, aUp: S.up(S.W), reciprocal: S.up(S.W) === idHex(S.lId).toLowerCase() && S.up(S.Ln) === idHex(S.wId).toLowerCase() };
 }
 const of = (p) => Object.entries(observed).filter(([k]) => k.startsWith(p)).map(([, v]) => v);
 check('old A, old B (control): BOTH step down, in both beacon orders. No root, upstream A to B and B to A', of('old A, old B').every((v) => v.roots === 0 && v.reciprocal), JSON.stringify(of('old A, old B')));
 check('new A, new B: one root (B), no reciprocal upstream, both orders', of('new A, new B').every((v) => v.roots === 1 && v.bRoot && !v.reciprocal), JSON.stringify(of('new A, new B')));
 check('old A, new B: one root (B), both orders. The new B does not step down to the lower epoch, and the old A yields on epoch as it always did', of('old A, new B').every((v) => v.roots === 1 && v.bRoot && !v.reciprocal), JSON.stringify(of('old A, new B')));
-check('new A, old B: the OLD B still steps down on distance while the new A yields on epoch: no root, as on 4.175.0. A mixed fleet keeps this fault wherever the higher-epoch root is the old one', of('new A, old B').every((v) => v.roots === 0 && v.reciprocal), JSON.stringify(of('new A, old B')));
+check('new A, old B: the OLD B still steps down on distance while the new A yields on epoch. B\'s confirming SUB reaches A, which holds toward B and is the closer of the two: A releases the hold and takes the root. ONE root (A), where 4.175.0 leaves none', of('new A, old B').every((v) => v.roots === 1 && v.aRoot && !v.bRoot && v.aUp === null), JSON.stringify(of('new A, old B')));
 
 console.log(`\ninterop_two_roots_4175: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

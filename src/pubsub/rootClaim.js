@@ -80,7 +80,6 @@ export function makeMergeState() {
     // Two Roots, One Winner ( axona-docs Two-Roots-One-Winner): what
     // this root has been TOLD about another node's claim, and who yielded to it.
     claims: new Map(),      // id -> {root, epoch, at}: a claim learnt from that node's own answer (outranked / not-root) or its offer
-    directYield: null,      // {to, epoch, at}: this node stepped down DIRECTLY (no custody, no round) to that root; binds the stage path only
     stall: null,            // {winner, n, until}: after a stalled round, no offer to that winner before `until`
     yielded: new Map(),     // id -> {at, n, until}: a node that stepped down to this root, or said it is holding; not nominated on distance before `until` (one hold, doubling per repeat yield)
   };
@@ -210,6 +209,24 @@ export class RootClaim {
     if (b.root === lc(idHex(m.nodeId))) return null;
     let rb; try { rb = idBig(b.root); } catch { return null; }
     if ((rb ^ topicBig) >= (m.nodeId ^ topicBig)) return null;   // never defer to a farther node (I-2)
+    // ROUTING HONOURS THE RESOLVED CLAIM (two-roots r3; Aster 8ee9e5a6 #1). This
+    // node is the ROOT, and the beacon record names a closer node whose claim
+    // this root has already settled: it yielded here, or it said it is no root,
+    // or its known epoch is below this root's. Election had picked this root
+    // and forwarding still sent every write to the loser, which held and
+    // returned it: three writes undeliverable in the first 21 s. The record
+    // itself is kept (its epoch is seat history, and a delayed losing beacon
+    // rewrites it); only the defer goes. A NEWER claim from that node arrives
+    // with a higher epoch, wins the comparison, and this root yields to it.
+    {
+      const mine = m.axonRoles.get(topicBig);
+      if (mine?.isRoot && mine.merge) {
+        const y = mine.merge.yielded?.get(b.root);
+        if (y && m._now() - y.at < (m._stepDownHoldMs | 0)) return null;
+        const c = mine.merge.claims?.get(b.root);
+        if (c && (c.root === false || (c.epoch > 0 && (mine.epoch | 0) > 0 && c.epoch < (mine.epoch | 0)))) return null;
+      }
+    }
     // REGION ROLES: a root outside the topic's region is never deferred to. Its
     // beacon record stays (epoch evidence, the merge trigger); only the defer goes.
     if (m._regionRoles && !m._roleRegionOk(topicBig, rb)) return null;
@@ -679,6 +696,41 @@ export class RootClaim {
     const m = this.m;
     if (typeof m.dht?.isLive !== 'function') return null;
     try { return m.dht.isLive(idBig(hex)) === true; } catch { return false; }
+  }
+
+  // THE HELD ROOT SUBSCRIBED TO ME (two-roots r3; Aster 8ee9e5a6 #3). This node
+  // stepped down to a root and holds toward it. A bare SUB from THAT node,
+  // arriving here as the terminus, says it is a root no longer: it has stepped
+  // down toward us (an empty root that named us on distance, or a 4.175.0 root).
+  // Until r3 both then waited out the hold with no root. The hold and the
+  // accepted-winner record are released, and the SUB is handled as at any
+  // unheld terminus: this node may promote on it.
+  //
+  // The SUB is the confirming subscribe of a step-down: it is pinned to this
+  // node by name, so it is not a bare request and would never promote anyone.
+  // Two nodes that each name the other as upstream have no root between them.
+  // The CLOSER of the two takes it: when the subscriber is this node's own
+  // upstream (or its held root) and this node is strictly closer to the topic,
+  // the hold is released and this node promotes. The farther one does nothing.
+  yieldedBack(topicBig, payload) {
+    const m = this.m;
+    const sub = typeof payload?.subscriberId === 'string' ? lc(payload.subscriberId) : null;
+    if (!sub) return false;
+    const via = Array.isArray(payload.via) ? payload.via : [];
+    if (via.length > 1 || (via.length === 1 && lc(String(via[0])) !== lc(idHex(m.nodeId)))) return false;   // addressed to this node, or bare
+    const role = m.axonRoles.get(topicBig);
+    if (!role || role.isRoot || role.staging) return false;
+    const h = m._stepDownHold?.get(topicBig);
+    const up = (m._upstream.get(topicBig) || [])[0];
+    if (!((h && h.to === sub) || (up && lc(up) === sub))) return false;
+    let sb; try { sb = idBig(sub); } catch { return false; }
+    if ((m.nodeId ^ topicBig) >= (sb ^ topicBig)) return false;          // only the closer of the pair
+    if (h && h.to === sub) m._stepDownHold.delete(topicBig);
+    if (role.merge?.acceptedWinner && role.merge.acceptedWinner.id === sub) role.merge.acceptedWinner = null;
+    if (role.merge?.candidate && lc(role.merge.candidate.id) === sub) role.merge.candidate = null;
+    m._log('info', 'root-hold-released', { topic: idHex(topicBig).slice(0, 12), to: sub.slice(0, 10), why: 'held-root-subscribed', held: !!h, heldS: h ? Math.round((m._now() - (h.since ?? h.at)) / 1000) : 0 });
+    this.promote(role, { via: [] }, { isTerminal: true });
+    return true;
   }
 
   releaseIfDeparted(topicBig) {

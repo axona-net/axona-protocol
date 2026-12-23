@@ -1262,10 +1262,20 @@ export class AxonaManager {
     }
     if (!this._rootClaim.hasCustody(role)) {
       // Nothing to hand over: step down directly toward the claim that won.
-      const r = this._rootClaim.demote(topicBig, winnerHex, source);
-      if (r) {
+      // A YIELD TO A KNOWN CLAIM IS HELD LIKE A MERGE'S (r3; Aster 8ee9e5a6
+      // #2). A direct step-down to a FARTHER root armed no hold (4.102.0: two
+      // roots that each deferred to the other were both held out). The next
+      // bare write at this node then promoted it again, one epoch up. With one
+      // comparison only ONE side yields, so the yield is held exactly as step 5
+      // holds it: the hold whether or not the winner is closer, and the
+      // accepted-winner record its beacons refresh. Recovery is step 5's too:
+      // a winner that leaves is replaced when the record runs out, and one
+      // that subscribes back to this node releases the hold at once.
+      const known = epochUsed > 0;
+      const r = this._rootClaim.demote(topicBig, winnerHex, source, known ? { holdAlways: true } : null);
+      if (r && known) {
         const after = this.axonRoles.get(topicBig);
-        if (after) { if (!after.merge) after.merge = makeMergeState(); after.merge.directYield = { to: w, epoch: epochUsed, at: this._now() }; }
+        if (after) { if (!after.merge) after.merge = makeMergeState(); const at = this._now(); after.merge.acceptedWinner = { id: w, epoch: epochUsed, at, exp: at + (this._stepDownHoldMs | 0) }; }
       }
       this._candidateOutcome = r ? 'demoted' : 'demote-refused';
       return r;

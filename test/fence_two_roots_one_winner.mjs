@@ -23,6 +23,8 @@
 //       beacons, A still accepts B (and only B).
 //   [C] control: closer-born is intact. A closer node with no role and no
 //       hold still takes the root on the first offer.
+//   [F] r3: after the election a write at the closer node reaches the root; a
+//       direct yield is held; a reciprocal pair resolves to the closer node.
 //   [W] a write and a delete arriving at the node that yielded reach the root.
 //   [D] a real departure of the winner: held out one hold, never longer.
 //   [T] the stall clock: a bound round with no validated forward progress for
@@ -222,14 +224,14 @@ async function beaconScene(name, { aBody = false, bBody = false, aDel = false, o
   const res = {};
   for (const order of ['ab', 'ba']) for (const [k, o] of [['empty', {}], ['bOnly', { bBody: true }], ['aOnly', { aBody: true }], ['both', { aBody: true, bBody: true }], ['aTomb', { aDel: true }]]) {
     const S = await beaconScene(`trow-b-${k}-${order}`, { ...o, order });
-    res[`${k}-${order}`] = { ok: S.oneRootB(S.first) && S.oneRootB(S.after), first: S.first, after: S.after, direct: !!S.aRole()?.merge?.directYield, hold: !!S.A.am._stepDownHold.get(S.Lt.topicId) };
+    res[`${k}-${order}`] = { ok: S.oneRootB(S.first) && S.oneRootB(S.after), first: S.first, after: S.after, round: S.rows(S.A, 'merge-step5').length, hold: S.A.am._stepDownHold.get(S.Lt.topicId)?.to === S.bHex, aw: S.aRole()?.merge?.acceptedWinner?.epoch ?? null };
   }
   const bad = Object.entries(res).filter(([, v]) => !v.ok);
   check('B1 A (closer, epoch 5) and B (farther, epoch 6) hear each other\'s BEACONS, in either order, with no custody, B only, A only, both, or A holding only a tombstone: ten scenes. Each ends with ONE root, B; A\'s upstream is B and B has none (4.175.0, empty custody: both stepped down, upstream A to B and B to A, no root); B\'s verify one second later moves nothing and A never stages',
     bad.length === 0 && Object.keys(res).length === 10, JSON.stringify(Object.fromEntries(bad)));
-  check('B2 HOW A yields differs by custody and nothing else: with nothing to hand over it steps down directly and leaves a direct-yield record, with NO promotion hold toward the farther B (a winner that leaves is replaced as before); with a body or a tombstone it yields through a round and the step-down hold stands',
-    ['empty-ab', 'empty-ba', 'bOnly-ab', 'bOnly-ba'].every((k) => res[k].direct === true && res[k].hold === false) && ['aOnly-ab', 'aOnly-ba', 'both-ab', 'both-ba', 'aTomb-ab', 'aTomb-ba'].every((k) => res[k].direct === false && res[k].hold === true),
-    JSON.stringify(Object.fromEntries(Object.entries(res).map(([k, v]) => [k, [v.direct, v.hold]]))));
+  check('B2 HOW A yields differs by custody and nothing else: with nothing to hand over it steps down directly (no round); with a body or a tombstone it yields through one round. EITHER way the yield is held the same: a hold toward B though B is farther, and the accepted-winner record at epoch 6 that B\'s beacons refresh (r3)',
+    ['empty-ab', 'empty-ba', 'bOnly-ab', 'bOnly-ba'].every((k) => res[k].round === 0) && ['aOnly-ab', 'aOnly-ba', 'both-ab', 'both-ba', 'aTomb-ab', 'aTomb-ba'].every((k) => res[k].round === 1) && Object.values(res).every((v) => v.hold === true && v.aw === 6),
+    JSON.stringify(Object.fromEntries(Object.entries(res).map(([k, v]) => [k, [v.round, v.hold, v.aw]]))));
 }
 {
   // One-sided custody, and B has forgotten what it heard (a restart, or a 4.175.0 B): B offers the root back on distance.
@@ -240,7 +242,7 @@ async function beaconScene(name, { aBody = false, bBody = false, aDel = false, o
   const r = { ...S.snap(), bOffers: S.rows(S.B, 'merge-offer').length, held, bSaw: S.rows(S.B, 'merge-refused').at(-1)?.ctx, bYielded: S.bRole().merge.yielded.has(S.aHex) };
   S.fab.clock += 1000; await S.trigger();
   check('B3 only B holds a body; A stepped down to it directly. B then loses what it heard and offers A the root on distance (4.175.0: A staged and was root again at epoch 7). A DECLINES: not-root, held, naming B at epoch 6. B records that A yielded and its next verify offers nothing. One root throughout',
-    r.aRoot === false && r.bRoot === true && r.staged === 0 && r.bOffers === 1 && r.held?.direct === true && r.bSaw?.why === 'not-root' && r.bSaw?.held === true && r.bYielded === true && S.rows(S.B, 'merge-offer').length === 1 && S.oneRootB(S.snap()),
+    r.aRoot === false && r.bRoot === true && r.staged === 0 && r.bOffers === 1 && r.held?.to === S.bHex.slice(0, 10) && r.bSaw?.why === 'not-root' && r.bSaw?.held === true && r.bYielded === true && S.rows(S.B, 'merge-offer').length === 1 && S.oneRootB(S.snap()),
     JSON.stringify(r));
 }
 {
@@ -259,6 +261,102 @@ async function beaconScene(name, { aBody = false, bBody = false, aDel = false, o
   const c = S.aRole().merge?.claims?.get(S.bHex);
   check('B5 a root that has NEVER merged (no merge state yet) receives an offer from a root that outranks it: the offerer\'s epoch is recorded (until r2 it was dropped in silence)',
     before === null && c?.root === true && c.epoch === 6, JSON.stringify({ before, c }));
+}
+
+console.log('\n[F] election and forwarding agree (r3; Aster 8ee9e5a6)');
+{
+  // #1: both hold a body, both hear the other's beacon. B wins. Then the first signed writes arrive at A, the closest node.
+  const S = await beaconScene('trow-f-forward', { aBody: true, bBody: true });
+  const subId = idHex(S.lId ^ 0xffffn).toLowerCase();
+  await S.A.handlers.get('pubsub:sub')({ topicId: idHex(S.Lt.topicId), via: [], subscriberId: subId, since: 'all' }, { targetId: S.wId, isTerminal: true, hopCount: 2, fromId: subId, originId: subId });
+  await S.fab.settle();
+  const replayed = S.A.routed.filter((j) => j.type === 'pubsub:deliver' && idHex(j.target).toLowerCase() === subId).length;
+  const got = [];
+  for (const [k, dt] of [[20, 0], [21, 5_000], [22, 15_000]]) {      // about +1, +6 and +21 s after the election
+    S.fab.clock += dt;
+    const before = S.A.routed.filter((j) => j.type === 'pubsub:deliver' && idHex(j.target).toLowerCase() === subId).length;
+    const id = await S.stamp(S.A, k);
+    got.push({ atB: S.bRole().cacheIds.has(id), echoed: S.A.routed.filter((j) => j.type === 'pubsub:deliver' && idHex(j.target).toLowerCase() === subId).length > before });
+  }
+  const victim = [...S.bRole().cacheIds][0];
+  await S.kill(S.A, victim, 1);
+  const r = { got, killed: !S.bRole().cacheIds.has(victim), undeliverable: S.rows(S.A, 'undeliverable').length + S.rows(S.B, 'undeliverable').length, reentry: S.rows(S.A, 'hold-reentry').length, bRecord: S.B.am._rootBeacons.get(S.Lt.topicId)?.root === S.aHex, aSubOfB: [...S.bRole().subscribers.keys()].map((k) => String(k).toLowerCase()).includes(S.aHex), replayed, ...S.snap() };
+  check('F1 after the election B is root while its beacon record STILL names the closer A. A subscriber attaches at A and is replayed the cache; three signed writes at A at about +1, +6 and +21 s are each stamped at B and echoed to that subscriber; a delete at A is applied at B. Nothing is undeliverable and nothing returns to A (until r3: B forwarded each write back to A, which held it; the three were in neither cache)',
+    r.got.length === 3 && r.got.every((g) => g.atB && g.echoed) && r.killed && r.undeliverable === 0 && r.reentry === 0 && r.bRecord === true && r.aSubOfB && r.replayed >= 1 && S.oneRootB(S.snap()), JSON.stringify(r));
+  // A delayed LOSING beacon from A, then a write: still B. A GENUINE newer claim from A (epoch 7): B yields to it.
+  S.fab.clock += 5_000; beacon(S, S.B, S.A, 5); await S.fab.settle();
+  const idLate = await S.stamp(S.A, 30);
+  const late = { atB: S.bRole().cacheIds.has(idLate), bRoot: S.bRole().isRoot };
+  const defer5 = S.B.am._liveCloserRoot(S.Lt.topicId, { requireReachable: false });
+  S.bRole().merge.claims.set(S.aHex, { root: true, epoch: 7, at: S.fab.clock }); S.bRole().merge.yielded.delete(S.aHex);
+  const defer7 = S.B.am._liveCloserRoot(S.Lt.topicId, { requireReachable: false });
+  check('F2 a DELAYED losing beacon from A (epoch 5) rewrites B\'s record and changes nothing: the next write is stamped at B, and B does not defer to A. A claim from A at a HIGHER epoch (7) is deferred to again: the guard hides only a claim this root has settled',
+    late.atB && late.bRoot && defer5 === null && defer7 === S.aHex, JSON.stringify({ late, defer5: defer5?.slice(0, 8) ?? null, defer7: defer7?.slice(0, 8) ?? null }));
+}
+{
+  // #2: A holds nothing. It yields directly. Bare signed writes arrive at A.
+  for (const [name, o] of [['empty', {}], ['bOnly', { bBody: true }]]) {
+    const S = await beaconScene(`trow-f-promote-${name}`, o);
+    const got = [];
+    for (const [k, dt] of [[20, 0], [21, 5_000], [22, 15_000], [23, 45_000], [24, 120_000]]) {
+      S.fab.clock += dt; beacon(S, S.A, S.B, 6);                       // B is alive and beaconing, as a root does
+      const id = await S.stamp(S.A, k);
+      got.push(S.bRole().cacheIds.has(id));
+    }
+    const r = { got, promotes: S.rows(S.A, 'root-transition').filter((l) => l.ctx.isRoot === true && l.ctx.why === 'terminal-promote').length, ...S.snap() };
+    check(`F3 (${name}) A held nothing and stepped down directly. Five bare signed writes at A over 186 s are each stamped at B; A never promotes and stays at epoch 5 (until r3: the first one promoted A at epoch 7, two roots, and only A cached it)`,
+      r.got.length === 5 && r.got.every(Boolean) && r.promotes === 0 && S.oneRootB(S.snap()), JSON.stringify(r));
+  }
+  // Departure recovery is kept: B leaves, its beacons stop, the record runs out, and A takes the root on the next write.
+  const S = await beaconScene('trow-f-promote-departed', {});
+  S.B.alive = false;
+  S.fab.clock += 60_000; await S.stamp(S.A, 40);
+  const inside = { aRoot: S.aRole().isRoot };
+  S.fab.clock += HOLD; const id = await S.stamp(S.A, 41);
+  check('F4 departure recovery is kept: the winner leaves and its beacons stop. One minute on A still holds. With no beacon to refresh them the hold and the accepted-winner record run out at 300 s; the next bare write finds no hold and A takes the root and stamps it',
+    inside.aRoot === false && S.aRole().isRoot === true && S.aRole().cacheIds.has(id) && S.rows(S.A, 'root-hold-expired').length === 1 && S.rows(S.A, 'merge-record-expired').length === 1, JSON.stringify({ inside, aRoot: S.aRole().isRoot, has: S.aRole().cacheIds.has(id), expired: S.rows(S.A, 'root-hold-expired').length, record: S.rows(S.A, 'merge-record-expired').length }));
+}
+{
+  // #3: asymmetric beacon loss, both empty.
+  const mk = async (name) => {
+    const S = await splitScene(name, { wOpts: CUT, lOpts: CUT });
+    S.wRole.epoch = 5; S.lRole.epoch = 6;
+    S.A = S.W; S.B = S.Ln; S.aHex = idHex(S.wId).toLowerCase(); S.bHex = idHex(S.lId).toLowerCase();
+    S.A.am.saturated = () => false; S.B.am.saturated = () => false;
+    S.aRole = () => S.A.am.axonRoles.get(S.Lt.topicId); S.bRole = () => S.B.am.axonRoles.get(S.Lt.topicId);
+    S.rows = (n, ev) => S.logs(n, ev);
+    const up = (n) => (n.am._upstream.get(S.Lt.topicId) || [])[0] || null;
+    S.snap = () => ({ aRoot: S.aRole()?.isRoot === true, bRoot: S.bRole()?.isRoot === true, aUp: up(S.A), bUp: up(S.B), aEpoch: S.aRole()?.epoch, bEpoch: S.bRole()?.epoch });
+    return S;
+  };
+  const one = await mk('trow-f-asym-a');
+  beacon(one, one.A, one.B, 6); await one.fab.settle();              // only A hears B: A yields
+  const yielded = one.snap();
+  one.fab.clock += 1000; await one.trigger();                        // B, which heard nothing, names the closer A on distance and steps down
+  const s1 = one.snap();
+  check('F5 both empty and ONLY A hears the other\'s beacon: A yields to B. B, which heard nothing, verifies one second later, names the closer A with no epoch and steps down toward it (until r3: no root, upstream A to B and B to A). B\'s confirming subscribe reaches A; A holds toward B and is the closer of the two, so it releases the hold and takes the root. ONE root, one upstream',
+    yielded.aRoot === false && yielded.bRoot === true && s1.aRoot === true && s1.bRoot === false && s1.aUp === null && s1.bUp === one.aHex && s1.aEpoch === 7 && one.rows(one.A, 'root-hold-released').at(-1)?.ctx.why === 'held-root-subscribed', JSON.stringify({ yielded, s1 }));
+  const two = await mk('trow-f-asym-301');
+  beacon(two, two.A, two.B, 6); beacon(two, two.B, two.A, 5); await two.fab.settle();
+  two.fab.clock += 301_000; await two.trigger();                     // no beacon for 301 s: B's record of A has gone, and it names A on distance
+  const s2 = two.snap();
+  check('F6 both beacons heard, then 301 s with none: B\'s record of A\'s claim has expired, its verify names A on distance and it steps down. The same rule gives ONE root (A) and one upstream (until r3: none)',
+    s2.aRoot === true && s2.bRoot === false && s2.aUp === null && s2.bUp === two.aHex, JSON.stringify(s2));
+  const three = await mk('trow-f-asym-b');
+  beacon(three, three.B, three.A, 5); await three.fab.settle();      // only B hears A
+  three.fab.clock += 1000; await three.trigger();
+  const s3 = three.snap();
+  beacon(three, three.A, three.B, 6); await three.fab.settle();      // A hears B at last
+  const s3b = three.snap();
+  check('F7 ONLY B hears the other\'s beacon: B outranks what it heard and keeps its root, and A, which heard nothing, keeps its own. Two roots stand, never none, until A hears B; then A yields and there is one. (Nothing here makes B tell A; a root\'s beacons do that.)',
+    s3.aRoot === true && s3.bRoot === true && s3b.aRoot === false && s3b.bRoot === true && s3b.aUp === three.bHex && s3b.bUp === null, JSON.stringify({ s3, s3b }));
+  // The farther of a reciprocal pair does nothing: a subscribe from A to B while B's upstream is A must not promote B.
+  const four = await mk('trow-f-asym-farther');
+  beacon(four, four.A, four.B, 6); await four.fab.settle();
+  const acted = four.B.am._rootClaim.yieldedBack(four.Lt.topicId, { topicId: idHex(four.Lt.topicId), via: [four.bHex], subscriberId: four.aHex });
+  const stranger = four.A.am._rootClaim.yieldedBack(four.Lt.topicId, { topicId: idHex(four.Lt.topicId), via: [four.aHex], subscriberId: idHex(four.lId ^ 0xffn).toLowerCase() });
+  check('F8 the rule is narrow: a subscribe from a node that is NOT the one this node stepped down to releases nothing, and a root is never moved by it',
+    acted === false && stranger === false && four.snap().aRoot === false && four.snap().bRoot === true && !!four.A.am._stepDownHold.get(four.Lt.topicId), JSON.stringify({ acted, stranger, snap: four.snap() }));
 }
 
 console.log('\n[PB] placement: a floor, a backoff, and a live channel (r2; Aster c9ba1ea0)');
