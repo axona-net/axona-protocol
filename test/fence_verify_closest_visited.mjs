@@ -11,11 +11,17 @@
 // topic against the root's 0x00039d…; _verifyRoots read hop 41 and kept a
 // spurious claim for nine hours.
 //
-// Checks: a strictly-closer node mid-path demotes (A); a closer LAST hop still
-// demotes (B); a path with no closer node keeps the claim (C); a path of self
-// alone keeps it (D); the demotion pairs with the confirming SUB toward the
-// closer node, the existing one-sided-link remedy (E); a role that is no
-// longer root when the lookup resolves is left alone (F).
+// WHAT THE VERIFY DOES WITH THAT NODE changed at Two Roots, One Winner r4
+// (David 2026-12-23 "Let's go with option A"). It used to step down toward it
+// at once and send a confirming SUB. A node named on distance has accepted
+// nothing, so the root now OFFERS to it and stays root until that round's
+// last step. WHICH node the walk names is this file's subject and is as it was.
+//
+// Checks: a strictly-closer node mid-path is the one offered to (A); a closer
+// LAST hop is too (B); a path with no closer node keeps the claim and offers
+// nothing (C); a path of self alone the same (D); the offer goes to the closer
+// node and NO subscribe is sent before a round completes (E); a role that is
+// no longer root when the lookup resolves is left alone (F).
 //
 // Mutant (red): restore `r.path[r.path.length - 1]` as the terminus → A fails.
 // Run: node test/fence_verify_closest_visited.mjs
@@ -64,35 +70,37 @@ async function verifyOnce({ am, rc, clock }) {
 }
 const demotedTo = (ctx) => (ctx.am._upstream.get(T) || [])[0] || null;
 const demoteLog = (ctx) => ctx.logs.find((l) => l.ev === 'pubsub:root-verify-demote');
+const offeredTo = (ctx) => { const o = ctx.routed.filter((r) => r.type === 'pubsub:mergeoffer'); return o.length === 1 ? idHex(o[0].target) : (o.length ? 'many' : null); };
+const candidate = (ctx) => ctx.am.axonRoles.get(T)?.merge?.candidate?.id ?? null;
 
 console.log('fence_verify_closest_visited: (b) — the verify reads the closest visited node, not the last hop');
 
 { // A — the case that cost nine hours: closer node mid-path, far node last.
   const ctx = makeManager([SELF, FAR1, NEAR, FAR2]);
   const role = await verifyOnce(ctx);
-  check('A closer node at hop 2 of 3, far node last: the claim yields to the closer node', role.isRoot === false && demotedTo(ctx) === idHex(NEAR), `isRoot=${role.isRoot} to=${String(demotedTo(ctx)).slice(0, 10)}`);
-  check('A …and the demote is logged with the closer node', !!demoteLog(ctx) && demoteLog(ctx).ctx.to === idHex(NEAR).slice(0, 10));
+  check('A closer node at hop 2 of 3, far node last: the CLOSER node is the candidate and the one offer goes to it; the root stays root with no upstream until a round completes', role.isRoot === true && candidate(ctx) === idHex(NEAR) && offeredTo(ctx) === idHex(NEAR) && demotedTo(ctx) === null, `isRoot=${role.isRoot} cand=${String(candidate(ctx)).slice(-8)} offer=${String(offeredTo(ctx)).slice(-8)}`);
+  check('A …and the verify row names the closer node, outcome offered', !!demoteLog(ctx) && demoteLog(ctx).ctx.to === idHex(NEAR).slice(0, 10) && demoteLog(ctx).ctx.outcome === 'offered');
 }
 { // B — today's case still holds: the closer node IS the last hop.
   const ctx = makeManager([SELF, FAR1, NEAR]);
   const role = await verifyOnce(ctx);
-  check('B closer node as the last hop: yields, as before', role.isRoot === false && demotedTo(ctx) === idHex(NEAR));
+  check('B closer node as the last hop: it is the candidate and is offered to', role.isRoot === true && candidate(ctx) === idHex(NEAR) && offeredTo(ctx) === idHex(NEAR));
 }
 { // C — no closer node anywhere: keep the claim.
   const ctx = makeManager([SELF, FAR1, FAR2]);
   const role = await verifyOnce(ctx);
-  check('C no strictly-closer node visited: the claim stands', role.isRoot === true && !demoteLog(ctx));
+  check('C no strictly-closer node visited: the claim stands and nothing is offered', role.isRoot === true && !demoteLog(ctx) && offeredTo(ctx) === null);
 }
 { // D — self alone: confirmed.
   const ctx = makeManager([SELF]);
   const role = await verifyOnce(ctx);
-  check('D a path of self alone: the claim stands', role.isRoot === true && !demoteLog(ctx));
+  check('D a path of self alone: the claim stands and nothing is offered', role.isRoot === true && !demoteLog(ctx) && offeredTo(ctx) === null);
 }
-{ // E — the demotion pairs with the confirming SUB toward the closer node (one-sided-link lesson).
+{ // E — nothing is subscribed toward a node that has accepted nothing; the confirming SUB belongs to the round's last step.
   const ctx = makeManager([SELF, FAR1, NEAR, FAR2]);
   await verifyOnce(ctx);
   const sub = ctx.routed.find((r) => r.type === 'pubsub:sub' && Array.isArray(r.payload?.via) && r.payload.via[0] === idHex(NEAR));
-  check('E the demotion sends the confirming SUB via the closer node', !!sub, JSON.stringify(ctx.routed.map((r) => r.type)));
+  check('E the offer goes to the closer node and NO subscribe is sent toward it before a round completes (until r4: the root stepped down and subscribed at once)', !sub && offeredTo(ctx) === idHex(NEAR), JSON.stringify(ctx.routed.map((r) => r.type)));
 }
 { // F — the role stopped being root while the lookup was in flight: nothing moves.
   const ctx = makeManager([SELF, FAR1, NEAR, FAR2]);

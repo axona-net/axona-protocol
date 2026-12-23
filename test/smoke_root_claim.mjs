@@ -118,7 +118,8 @@ async function main() {
     const role2 = rc2.become(T, 'handoff-heir');
     am2._rootBeacons.set(T, { root: idHex(NEAR2), at: am2._now(), exp: am2._now() + 50_000 });
     rc2.handoffArrived(T, idHex(NEAR));
-    check('heir yields to a closer live root that is NOT the leaver', role2.isRoot === false);
+    // Two-roots r4 (option A): the yield is an offer. The heir records the closer root as its candidate and keeps the claim until that root accepts.
+    check('heir yields to a closer live root that is NOT the leaver: it is the candidate, and the heir is still root until it accepts', role2.isRoot === true && role2.merge?.candidate?.id === idHex(NEAR2) && role2.merge.candidate.source === 'handoff-better-heir');
   }
 
   // ── meshBare / selfClosestReachable / claimReachable ──────────────────

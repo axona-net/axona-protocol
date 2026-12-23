@@ -181,10 +181,11 @@ ok('0b an unreadable id shares no region', sameRegion(HOME, 'zz') === false && s
     await am._onSub(subOf(HOME), term);
     const role = am.axonRoles.get(HOME);
     am._onRootBeacon({ root: idHex(PEER_OUT), topics: [idHex(HOME)], epochs: [role.epoch + 7], beaconId: 'b-' + armed, layer: 1 }, { fromId: idHex(PEER_OUT) });
-    return { isRoot: am.axonRoles.get(HOME)?.isRoot, rec: am._rootBeacons.get(HOME), want: role.epoch + 7 };
+    return { isRoot: am.axonRoles.get(HOME)?.isRoot, cand: am.axonRoles.get(HOME)?.merge?.candidate?.id ?? null, rec: am._rootBeacons.get(HOME), want: role.epoch + 7 };
   };
   const on = await run(true), off = await run(false);
-  ok('F2 a foreign root at a HIGHER epoch is not yielded to; unarmed the root yields', on.isRoot === true && off.isRoot === false, JSON.stringify({ on: on.isRoot, off: off.isRoot }));
+  // Two-roots r4 (option A): a yield is a recorded candidate and an offer, with the claim kept until the round ends; it is no longer a direct step-down.
+  ok('F2 a foreign root at a HIGHER epoch is not yielded to: no candidate is recorded. Unarmed the root yields to it: it is the candidate', on.isRoot === true && on.cand === null && off.isRoot === true && off.cand === idHex(PEER_OUT), JSON.stringify({ on: [on.isRoot, on.cand], off: [off.isRoot, off.cand] }));
   ok('F3 and its beacon is still recorded: the epoch is seat history either way', on.rec?.root === idHex(PEER_OUT) && on.rec?.epoch === on.want, JSON.stringify(on.rec)); }
 
 // ── G. the bridge region, by equality ──────────────────────────────────

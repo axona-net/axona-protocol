@@ -26,6 +26,14 @@ const SELF     = REG | 0x1001n;
 const PROMOTED = REG | 0x1004n;
 const NB       = REG | 0x8000n;
 
+// Two Roots, One Winner r4 (David 2026-12-23, option A). WHO wins is this file's
+// subject and is unchanged. HOW a loser yields changed: a merge-capable root
+// no longer steps down directly, even with nothing stored. It records the
+// winner as its candidate and OFFERS, and is still root until that round's
+// last step. So "yields to X" reads here as: X is the candidate, one offer
+// went to X, and the claim has not been dropped unasked.
+const yieldsTo = (am, who) => { const r = am.axonRoles.get(TOPIC); return r?.isRoot === true && r.merge?.candidate?.id === lc(idHex(who)) && am._offers.length === 1 && am._offers[0] === lc(idHex(who)); };
+
 function mk(selfId = SELF) {
   const clock = { t: 1_000_000 };
   const dht = {
@@ -40,6 +48,8 @@ function mk(selfId = SELF) {
   };
   const am = new AxonaManager({ dht: sealTestDht(dht), now: () => clock.t, rootReplicas: 0 });
   am.nodeId = selfId;
+  const realRoute = dht.routeMessage; am._offers = [];
+  dht.routeMessage = async (target, type, payload) => { if (type === 'pubsub:mergeoffer') am._offers.push(lc(idHex(typeof target === 'bigint' ? target : BigInt(`0x${target}`)))); return realRoute(target, type, payload); };
   const logs = [];
   am.setLogSink((lvl, evt, data) => logs.push({ lvl, evt, data }));
   return { am, clock, logs };
@@ -58,10 +68,10 @@ const beacon = (am, root, epoch, seq = 0) => am._onRootBeacon(
   beacon(am, PROMOTED, 5);                                // the promoted (FARTHER) root beacons epoch 5
   ok('1a a farther beacon with a HIGHER epoch passes the closeness gate',
     am._rootBeacons.get(TOPIC)?.epoch === 5);
-  ok('1b the returning root ADOPTS — demoted despite being closest',
-    !am.axonRoles.get(TOPIC)?.isRoot);
-  ok('1c the yield is attributed: epoch-superseded',
-    logs.some((l) => l.evt === 'pubsub:root-transition' && l.data?.why === 'epoch-superseded'));
+  ok('1b the returning root ADOPTS — it yields to the farther, higher-epoch root despite being closest (by an offer, r4)',
+    yieldsTo(am, PROMOTED));
+  ok('1c the yield is attributed: the candidate is recorded as epoch-superseded, at epoch 5',
+    logs.some((l) => l.evt === 'pubsub:merge-candidate' && l.data?.source === 'epoch-superseded' && l.data?.epoch === 5));
 }
 
 // ── 2. A stale (lower-epoch) claim never takes the seat, even from closer ───
@@ -87,8 +97,8 @@ const beacon = (am, root, epoch, seq = 0) => am._onRootBeacon(
   const role = am._rootClaim.become(TOPIC, 'test');
   role.epoch = 2;
   beacon(am, CLOSER, 3);
-  ok('3a a closer, higher-epoch claimant takes the seat (the ordinary rule)',
-    !am.axonRoles.get(TOPIC)?.isRoot);
+  ok('3a a closer, higher-epoch claimant is yielded to (the ordinary rule; by an offer, r4)',
+    yieldsTo(am, CLOSER));
 }
 
 // ── 4. Wire compat: an UNVERSIONED (epoch 0) claimant gets 4.61.x behavior ──
@@ -99,8 +109,8 @@ const beacon = (am, root, epoch, seq = 0) => am._onRootBeacon(
   const role = am._rootClaim.become(TOPIC, 'test');
   role.epoch = 6;
   beacon(am, CLOSER, 0);                                  // pre-epoch node
-  ok('4a closer unversioned claimant still wins — the old closeness rule is the whole rule',
-    !am.axonRoles.get(TOPIC)?.isRoot);
+  ok('4a closer unversioned claimant still wins — the old closeness rule is the whole rule (yielded to by an offer, r4)',
+    yieldsTo(am, CLOSER));
 }
 {
   const { am } = mk();

@@ -118,7 +118,7 @@ function mk({ neighbors = [NB, ALIVE], deadVia = [DEAD], consumeAt = null,
     onRoutedMessage: () => {},
     routeMessage: async (target, type, payload) => {
       const via = [...(payload.via || [])];
-      sends.push({ type, via, topicId: payload.topicId });
+      sends.push({ type, via, topicId: payload.topicId, to: typeof target === 'bigint' ? idHex(target) : String(target) });
       let result;
       if (via.length && dead.has(lc(via[0]))) {
         result = (consumeAt != null)
@@ -161,6 +161,7 @@ const settle      = () => new Promise((r) => setImmediate(r));
 const sentTo = (sends, who, type = null) =>
   sends.filter((s) => s.via.length && lc(s.via[0]) === lc(idHex(who)) && (!type || s.type === type));
 
+const offeredTo = (sends, who) => sends.filter((s) => s.type === T.MERGE_OFFER && lc(s.to) === lc(idHex(who)));   // an offer is routed to its target by id, not via-pinned
 console.log('pub defers to corpse — a forward may probe, but only evidence moves state\n');
 
 // ── 1. THE FAILED FORWARD MUST TEACH: invalidate, retry locally, touch nothing ─
@@ -310,10 +311,14 @@ console.log('pub defers to corpse — a forward may probe, but only evidence mov
   await settle();
   ok('4c. CONTROL — the probe reached the multi-hop root and was consumed THERE',
     sentTo(sends, DEAD, T.PUB).length === 1);
-  ok('4d. CONTROL — confirmed consumption AT the named root DOES re-home us under it',
-    am.axonRoles.get(TOPIC)?.isRoot !== true &&
-    lc((am._upstream.get(TOPIC) || [])[0] || '') === lc(idHex(DEAD)),
-    JSON.stringify({ isRoot: am.axonRoles.get(TOPIC)?.isRoot, upstream: am._upstream.get(TOPIC) }));
+  // Two Roots, One Winner r4 (David 2026-12-23, option A): the consumed forward
+  // is evidence about ONE request. It makes the named root the candidate; it is
+  // not that root's acceptance of this hand-over. We OFFER to it and stay root
+  // until that round's last step (until r4: we stepped down and re-homed here).
+  ok('4d. CONTROL — confirmed consumption AT the named root makes it the candidate: we OFFER to it and are still root with no upstream',
+    am.axonRoles.get(TOPIC)?.isRoot === true && lc(am.axonRoles.get(TOPIC)?.merge?.candidate?.id || '') === lc(idHex(DEAD)) &&
+    offeredTo(sends, DEAD).length === 1 && !(am._upstream.get(TOPIC) || [])[0],
+    JSON.stringify({ isRoot: am.axonRoles.get(TOPIC)?.isRoot, cand: am.axonRoles.get(TOPIC)?.merge?.candidate, upstream: am._upstream.get(TOPIC) }));
 }
 
 // ── 5. CONTROLS — green before AND after; red here means the fix broke #353 ─
@@ -377,10 +382,10 @@ console.log('pub defers to corpse — a forward may probe, but only evidence mov
   am._onSub(subPayload(), TERMINAL);
   await am._onPub(pubPayload(), TERMINAL);
   await settle();
-  ok('7a. bigint atNode attributes correctly — confirmed consumption re-homes us',
-    am.axonRoles.get(TOPIC)?.isRoot !== true &&
-    lc((am._upstream.get(TOPIC) || [])[0] || '') === lc(idHex(DEAD)),
-    JSON.stringify({ isRoot: am.axonRoles.get(TOPIC)?.isRoot, upstream: am._upstream.get(TOPIC) }));
+  ok('7a. bigint atNode attributes correctly — confirmed consumption names that root the candidate and we offer to it (r4)',
+    am.axonRoles.get(TOPIC)?.isRoot === true && lc(am.axonRoles.get(TOPIC)?.merge?.candidate?.id || '') === lc(idHex(DEAD)) &&
+    offeredTo(sends, DEAD).length === 1,
+    JSON.stringify({ isRoot: am.axonRoles.get(TOPIC)?.isRoot, cand: am.axonRoles.get(TOPIC)?.merge?.candidate, upstream: am._upstream.get(TOPIC) }));
   void sends;
 }
 {

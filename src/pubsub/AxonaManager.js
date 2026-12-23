@@ -1260,26 +1260,20 @@ export class AxonaManager {
       this._candidateOutcome = 'loses';
       return false;
     }
-    if (!this._rootClaim.hasCustody(role)) {
-      // Nothing to hand over: step down directly toward the claim that won.
-      // A YIELD TO A KNOWN CLAIM IS HELD LIKE A MERGE'S (r3; Aster 8ee9e5a6
-      // #2). A direct step-down to a FARTHER root armed no hold (4.102.0: two
-      // roots that each deferred to the other were both held out). The next
-      // bare write at this node then promoted it again, one epoch up. With one
-      // comparison only ONE side yields, so the yield is held exactly as step 5
-      // holds it: the hold whether or not the winner is closer, and the
-      // accepted-winner record its beacons refresh. Recovery is step 5's too:
-      // a winner that leaves is replaced when the record runs out, and one
-      // that subscribes back to this node releases the hold at once.
-      const known = epochUsed > 0;
-      const r = this._rootClaim.demote(topicBig, winnerHex, source, known ? { holdAlways: true } : null);
-      if (r && known) {
-        const after = this.axonRoles.get(topicBig);
-        if (after) { if (!after.merge) after.merge = makeMergeState(); const at = this._now(); after.merge.acceptedWinner = { id: w, epoch: epochUsed, at, exp: at + (this._stepDownHoldMs | 0) }; }
-      }
-      this._candidateOutcome = r ? 'demoted' : 'demote-refused';
-      return r;
-    }
+    // CUSTODY DECIDES NOTHING (r4; David 2026-12-23 "Let's go with option A";
+    // Aster f63cd281, ee7f1735). Dual-root 4(d) let a root that held nothing
+    // step down DIRECTLY here, for every caller. Nobody had accepted the root.
+    // A beacon ranks a candidate; a consumed forward concerns one request;
+    // neither confirms THIS hand-over. The other node might be holding,
+    // unable to serve, unreachable or gone, and the subscribe meant to tell it
+    // could be lost, late or stale. Two empty roots stepped down to each
+    // other, and a write arriving next was stored nowhere.
+    // A merge-capable root now yields ONE way, with or without custody: it
+    // OFFERS, and it stays root until that round's last step. A root pulls an
+    // empty export; a closer node stages an empty hand-over; a refusal, a lost
+    // frame or silence leaves this root where it is, still serving. The round
+    // id and both epochs bind the transfer. The price is stated: two roots
+    // that cannot reach each other both stand until an offer gets through.
     if (!role.merge) role.merge = makeMergeState();
     const prev = role.merge.candidate;
     // THE SAME WINNER AGAIN (4.159.0). A later trigger naming the winner
@@ -1573,6 +1567,9 @@ export class AxonaManager {
         replayCacheSize: r.cache.length,
         lastReplicaAt: stampedAt,                        // epoch ms (_now is Date.now); 0 = never stamped
         lastReplicaAgeMs: stampedAt ? Math.max(0, now - stampedAt) : null,   // null = never, NOT "infinitely old"
+        // Two Roots, One Winner r4: a root whose offers to a named winner go unanswered keeps its claim.
+        // null = no such offer; otherwise how many, and for how long, so a standing split has an age.
+        unansweredOffer: r.merge?.unanswered ? { winner: r.merge.unanswered.winner.slice(0, 10), attempts: r.merge.unanswered.n, sinceMs: Math.max(0, now - r.merge.unanswered.since) } : null,
       });
     }
     return out;

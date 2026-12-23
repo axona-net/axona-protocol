@@ -278,7 +278,6 @@ export const wireHandlersMethods = {
     if (d === 'reroute') { this._reroute(T.SUB, payload); return 'consumed'; }
 
     const topicBig = idBig(payload.topicId);
-    this._rootClaim.yieldedBack(topicBig, payload);   // two-roots r3: the node this one stepped down to has subscribed to it
     if (this._holdIntercept(topicBig, T.SUB, payload)) return 'consumed';   // step-down hold (4.102.0)
     if (this._stagingIntercept(topicBig, T.SUB, payload)) return 'consumed';   // 3b: a staged role serves nothing
     // Root-beacon last-mile correction (SUB). A stranded subscribe must not

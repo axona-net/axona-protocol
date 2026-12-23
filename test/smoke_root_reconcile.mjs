@@ -43,7 +43,7 @@ const idHex = (big) => big.toString(16).padStart(66, '0');
 // kernel's. This is the topology that strands traffic.
 class DivergentFabric {
   constructor() { this.nodes = new Map(); this.queue = []; this.clock = Date.now(); }
-  addNode(idBig, neighborIds = []) {
+  addNode(idBig, neighborIds = [], opts = {}) {
     const self = this; const handlers = new Map();
     const rec = { id: idBig, handlers, alive: true, got: [], neighbors: new Set(neighborIds) };
     const dht = {
@@ -66,7 +66,7 @@ class DivergentFabric {
         return best === null ? { path: [] } : { path: [idHex(best)] };
       },
     };
-    rec.am = new AxonaManager({ dht: sealTestDht(dht), now: () => self.clock, renewMs: 60_000, renewFastMs: 5_000, dropMs: 180_000 });
+    rec.am = new AxonaManager({ dht: sealTestDht(dht), now: () => self.clock, renewMs: 60_000, renewFastMs: 5_000, dropMs: 180_000, ...opts });
     rec.am.onPubsubDelivery((_t, _j, msgId) => rec.got.push(msgId));
     this.nodes.set(idBig, rec);
     return rec;
@@ -237,18 +237,30 @@ P.am._send('pubsub:pub', { topicId: idHex(T), via: [], json: await envFor('m4') 
 await fab.settle();
 check('delivery works under the new root', S4.got.length >= 1, `S4 got ${S4.got.length}`);
 
-console.log('— phase 5 (root self-verification): beacon-shadowed spurious root demotes itself —');
+console.log('— phase 5 (root self-verification): a beacon-shadowed spurious root OFFERS to the true root —');
 // Fresh topic + shadowed corner (the prod orphan-subscriber signature): W is a
 // local minimum for the topic in ITS corner and hears NO beacons (not linked to
 // the root's neighbourhood). A stranded SUB there mints a spurious root with a
-// via-pinned, permanently-orphaned subscriber — until W's own periodic verify
-// (iterative lookup) finds the true root and demotes.
+// via-pinned, permanently-orphaned subscriber. W's own periodic verify
+// (iterative lookup) finds the true root.
+//
+// WHAT W DOES THEN changed at Two Roots, One Winner r4 (David 2026-12-23,
+// option A; Aster ee7f1735). It used to step down at once and pin itself to a
+// root it had just shown it could not reach. It now OFFERS, and keeps its
+// claim, and keeps serving its own subscribers, until the true root accepts.
+//   5a  the offer cannot be delivered (CUTOVER on, as production runs): BOTH
+//       roots stand. Silence does not make a root abandon its claim.
+//   5b  the path is restored: the next verify's offer arrives, the round
+//       completes, and the true root is alone.
+//   5c  with CUTOVER off the legacy fallback still ends an unanswered offer
+//       (its own topic and nodes, below).
+const CUT_ON = { cutover: true }, CUT_OFF = { cutover: false };
 const T2NAME = { region: 'useast', name: 'root-reconcile-smoke-2', write: 'open' };
 const T2 = await deriveTopicIdBig(T2NAME);
 const near2 = (lo) => T2 ^ BigInt(lo);
 const envFor2 = async (text) => JSON.stringify(await buildEnvelope({ topic: T2NAME, message: text, identity: author }));
-const R  = fab.addNode(near2(0x02));   // true closest for T2
-const W  = fab.addNode(near2(0x70));   // shadowed corner host
+const R  = fab.addNode(near2(0x02), [], CUT_ON);   // true closest for T2
+const W  = fab.addNode(near2(0x70), [], CUT_ON);   // shadowed corner host
 const S5 = fab.addNode(near2(0x74));   // subscriber, knows only W
 const P2 = fab.addNode(near2(0x80));   // publisher, knows R and W
 fab.link(R.id, P2.id); fab.link(W.id, S5.id); fab.link(W.id, P2.id);
@@ -261,29 +273,56 @@ S5.am.pubsubSubscribe(T2); S5.am.mySubscriptions.get(T2).since = 0;
 await fab.settle();
 const splitRoots = fab.roots(T2);
 check('disease precondition: split exists (R and W both root)', splitRoots.length === 2, JSON.stringify(splitRoots));
+const step = async (ms) => { fab.advance(ms); await fab.tickAll(); await new Promise((r) => setTimeout(r, 20)); await fab.settle(); };
 // Advance past ROOT_VERIFY_FIRST_MS; W's tick launches the iterative lookup,
-// which converges on R → W demotes, re-homes, and PULLUP/replay flows down.
-fab.advance(7_000);
-await fab.tickAll();
-await new Promise((r) => setTimeout(r, 20));   // let the non-blocking verify promise land
-await fab.settle();
-await fab.tickAll();                            // W's re-home SUB renewal + replay
-await new Promise((r) => setTimeout(r, 20));
-await fab.settle();
-const healedRoots = fab.roots(T2);
-check('spurious root self-verified and demoted (single root = R)',
-  healedRoots.length === 1 && healedRoots[0] === idHex(R.id).slice(-4), JSON.stringify(healedRoots));
-// The demoted W now KNOWS R's id (verified pointer). In the live kernel the
-// mesh machinery (5-closest-peer rule / introductions) then forms the W↔R
-// synapse; this sparse fabric has no introduction layer, so model that step
-// with an explicit link before W's renewal routes its SUB + hw upward.
+// which names R. W offers. In this fabric W is its own local minimum toward
+// R's id, so the offer comes back to W and R never sees it.
+await step(7_000);
+const wOffered = W.am.axonRoles.get(T2)?.merge?.candidate?.id === idHex(R.id);
+for (let i = 0; i < 8; i++) await step(5_000);          // 40 s more: well past the offer's own timeout
+const unreachable = fab.roots(T2);
+check('5a W names the true root and offers; the offer cannot be delivered (cutover on): BOTH roots still stand 47 s later, and W has not stepped down toward a root it cannot reach',
+  wOffered && unreachable.length === 2 && W.am.axonRoles.get(T2).isRoot === true && !(W.am._upstream.get(T2) || [])[0], JSON.stringify({ wOffered, unreachable }));
+// The path is restored. (In the live kernel the mesh machinery forms the W↔R
+// synapse once W knows R's id; this sparse fabric has no introduction layer.)
 fab.link(W.id, R.id);
+const epochs = { w: W.am.axonRoles.get(T2).epoch, r: R.am.axonRoles.get(T2).epoch };
+let oneAfterS = null;
+for (let s = 5; s <= 90 && oneAfterS === null; s += 5) { await step(5_000); if (fab.roots(T2).length === 1) oneAfterS = s; }
+const merged = fab.roots(T2);
+const winner = merged[0] === idHex(W.id).slice(-4) ? W : R;
+// Which of the two keeps it is the ONE relation's answer: the higher known epoch, then distance. W minted
+// later (it had heard nothing), so it outranks R; R, told so, hands its custody to W. The split ends in one round.
+check('5b the path is restored: the next offer arrives and the split ends with ONE root, the one the relation picks (the higher epoch), holding the message the other root had stored',
+  oneAfterS !== null && merged.length === 1 && epochs.w > epochs.r && winner === W && W.am.axonRoles.get(T2).cache.length === 1 && R.am.axonRoles.get(T2).isRoot === false, JSON.stringify({ oneAfterS, merged, epochs, wCache: W.am.axonRoles.get(T2).cache.length }));
+// (The later move of a settled root to the closer node is fenced in fence_two_roots_one_winner P1 and PB1.)
+const healedRoots = merged;
 await fab.tickAll();
 await new Promise((r) => setTimeout(r, 20));
 await fab.settle();
 P2.am._send('pubsub:pub', { topicId: idHex(T2), via: [], json: await envFor2('m6') });
 await fab.settle();
 check('orphaned subscriber now receives (history + live)', S5.got.length >= 2, `S5 got ${S5.got.length}`);
+
+console.log('— phase 5c (the legacy fallback, on its own): cutover OFF, the offer is never answered —');
+{
+  const T3NAME = { region: 'useast', name: 'root-reconcile-smoke-3', write: 'open' };
+  const T3 = await deriveTopicIdBig(T3NAME);
+  const near3 = (lo) => T3 ^ BigInt(lo);
+  const R3 = fab.addNode(near3(0x02), [], CUT_OFF), W3 = fab.addNode(near3(0x70), [], CUT_OFF), S6 = fab.addNode(near3(0x74)), P3 = fab.addNode(near3(0x80));
+  fab.link(R3.id, P3.id); fab.link(W3.id, S6.id); fab.link(W3.id, P3.id);
+  P3.am._send('pubsub:pub', { topicId: idHex(T3), via: [], json: JSON.stringify(await buildEnvelope({ topic: T3NAME, message: 'm7', identity: author })) });
+  await fab.settle();
+  S6.am.pubsubSubscribe(T3); S6.am.mySubscriptions.get(T3).since = 0;
+  await fab.settle();
+  const split3 = fab.roots(T3).length;
+  await step(7_000);
+  const early = fab.roots(T3).length;
+  let fellBackAfterS = null;
+  for (let s = 5; s <= 90 && fellBackAfterS === null; s += 5) { await step(5_000); if (fab.roots(T3).length === 1) fellBackAfterS = s; }
+  check('5c cutover OFF: W offers and is still root 7 s later; when the offer has gone unanswered past its timeout the legacy fallback steps W down, and one root (R) remains',
+    split3 === 2 && early === 2 && fellBackAfterS !== null && fab.roots(T3)[0] === idHex(R3.id).slice(-4) && W3.am.axonRoles.get(T3).isRoot === false, JSON.stringify({ split3, early, fellBackAfterS, roots: fab.roots(T3) }));
+}
 
 console.log('— phase 6 (alone-in-the-dark): an unmeshed node must not self-root on subscribe —');
 // Prod signature: EVERY freshly-joined subscriber (mesh not yet formed) minted
@@ -296,7 +335,7 @@ Z.am.pubsubSubscribe(T2); Z.am.mySubscriptions.get(T2).since = 0;
 await fab.settle();
 const zRole = Z.am.axonRoles.get(T2);
 check('unmeshed subscriber did NOT root the topic', !(zRole && zRole.isRoot), zRole ? 'rooted!' : '');
-check('root set unchanged (still exactly R)', JSON.stringify(fab.roots(T2)) === JSON.stringify(healedRoots), JSON.stringify(fab.roots(T2)));
+check('root set unchanged (still exactly the one root)', JSON.stringify(fab.roots(T2)) === JSON.stringify(healedRoots), JSON.stringify(fab.roots(T2)));
 // The mesh forms; the renewFastMs renewal re-runs the election and seats Z.
 fab.link(Z.id, R.id);
 fab.advance(6_000);

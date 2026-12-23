@@ -248,7 +248,16 @@ export const mergeMachineMethods = {
             // 3e step 6 (cutover): silence is never a winner. The round closes,
             // the candidate is cleared so the next verify offers again, and L
             // keeps its root; no demotion toward a node that never answered.
-            this._log('warn', 'merge-offer-timeout', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), winner: m.winner.slice(0, 10), reached: m.reached ?? null, cutover: true });
+            // HOW LONG, AND HOW MANY TIMES (r4; Aster ee7f1735). This root keeps its
+            // claim while its offers go unanswered, so two roots may stand. That
+            // is visible: every unanswered offer to the same winner is counted
+            // from the first, in this row and in inspectRoles.
+            if (role.merge) {
+              const u = role.merge.unanswered;
+              role.merge.unanswered = u && u.winner === m.winner ? { winner: u.winner, since: u.since, n: u.n + 1, last: now } : { winner: m.winner, since: m.offeredAt, n: 1, last: now };
+            }
+            this._log('warn', 'merge-offer-timeout', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), winner: m.winner.slice(0, 10), reached: m.reached ?? null, cutover: true,
+              unanswered: role.merge?.unanswered?.n ?? 1, sinceMs: now - (role.merge?.unanswered?.since ?? m.offeredAt) });
             if (role.merge?.candidate?.id === m.winner) role.merge.candidate = null;
           } else if (m.reached !== true || !role.isRoot || role.merge?.gate) {
             this._log('warn', 'merge-offer-timeout', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), winner: m.winner.slice(0, 10), reached: m.reached ?? null });
@@ -679,6 +688,9 @@ export const mergeMachineMethods = {
   _stageOffer(topicBig, role, loser, payload) {
     if (this._neverRoot || (typeof this.saturated === 'function' && this.saturated())) return false;
     if (this._regionIneligible(topicBig)) return false;   // REGION ROLES (Orion ef78e8c7): no staging outside the topic's region
+    // r4 (Aster f63cd281): a node that cannot SERVE accepts no root. The offerer
+    // is told not-root and keeps its claim; terminal promotion has the same test.
+    if (typeof this.dht?.servingCapable === 'function' && !this.dht.servingCapable()) return false;
     // Part 7 capability gate (David 2026-11-03 "go ahead with Part 7"): stage
     // only from a loser that advertises the staged handover. An old loser
     // forwards writes to a winner that cannot stamp (no staged-gate
@@ -853,6 +865,7 @@ export const mergeMachineMethods = {
       m.state = 'bound'; m.boundAt = this._now(); m.tB = this._mono(); m.tBWall = this._now();
       m.lastCursorSent = 'h';
       if (role.merge?.gate?.corr === corr) role.merge.gate.progressAt = this._now();   // the bind is progress
+      if (role.merge?.unanswered?.winner === m.winner) role.merge.unanswered = null;   // the winner answered with a pull
       this._mergeManifestHash(manifest.bodies, manifest.dels).then((hash) => {
         m.hash = hash;
         // 4.175.0 (Region Map v0.12 open question 14; Aster 7a66b2fa and 8b4a564e,
@@ -1258,6 +1271,7 @@ export const mergeMachineMethods = {
       // nominated on distance again until a hold has passed.
       if (role.merge) {
         if (role.merge.stall && role.merge.stall.winner === m.winner) role.merge.stall = null;   // it ANSWERED: the link works, no stall backoff is owed (Orion 13bfcfa2)
+        if (role.merge.unanswered?.winner === m.winner) role.merge.unanswered = null;             // and the count of unanswered offers ends
         if (payload.disposition === 'outranked' && Number.isInteger(payload.winnerEpoch) && payload.winnerEpoch > 0) role.merge.claims?.set(m.winner, { root: true, epoch: payload.winnerEpoch, at: this._now() });
         else if (payload.disposition === 'not-root') { role.merge.claims?.set(m.winner, { root: false, epoch: 0, at: this._now() }); if (payload.held === 1) this._mergeNoteYield(role, m.winner); }
       }

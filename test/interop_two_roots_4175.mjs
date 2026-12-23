@@ -12,6 +12,8 @@
 //       new side moves it once.
 //   [E] neither holds anything; each hears the other's beacon, both orders.
 //       old/old ends with NO root. Every pairing with one new side ends with one.
+//   [R] rollout: one side upgraded, nothing stored, then the first signed write
+//       at A, with both beacons heard and with only A hearing.
 // Manager fixtures on an in-memory wire. Not a wire test.
 // Run: node test/interop_two_roots_4175.mjs
 // =====================================================================
@@ -77,6 +79,27 @@ check('old A, old B (control): BOTH step down, in both beacon orders. No root, u
 check('new A, new B: one root (B), no reciprocal upstream, both orders', of('new A, new B').every((v) => v.roots === 1 && v.bRoot && !v.reciprocal), JSON.stringify(of('new A, new B')));
 check('old A, new B: one root (B), both orders. The new B does not step down to the lower epoch, and the old A yields on epoch as it always did', of('old A, new B').every((v) => v.roots === 1 && v.bRoot && !v.reciprocal), JSON.stringify(of('old A, new B')));
 check('new A, old B: the OLD B still steps down on distance while the new A yields on epoch. B\'s confirming SUB reaches A, which holds toward B and is the closer of the two: A releases the hold and takes the root. ONE root (A), where 4.175.0 leaves none', of('new A, old B').every((v) => v.roots === 1 && v.aRoot && !v.bRoot && v.aUp === null), JSON.stringify(of('new A, old B')));
+
+console.log('\n[R] rollout: one side upgraded, nothing stored, then the FIRST signed write at A (Aster f63cd281)');
+const first = {};
+for (const [aOld, bOld] of [[false, true], [true, false]]) for (const heard of ['both', 'onlyA']) {
+  const S = await pair(`i2r-r-${+aOld}${+bOld}-${heard}`, aOld, bOld);
+  beacon(S, S.W, S.Ln, 6); if (heard === 'both') beacon(S, S.Ln, S.W, 5);
+  await S.fab.settle(); S.fab.clock += 1000; await S.trigger();
+  const before = { aRoot: S.a()?.isRoot === true, bRoot: S.b()?.isRoot === true };
+  const id = await S.stamp(S.W, 20);
+  const after = { aRoot: S.a()?.isRoot === true, bRoot: S.b()?.isRoot === true, atA: S.a()?.cacheIds?.has(id) === true, atB: S.b()?.cacheIds?.has(id) === true, aEpoch: S.a()?.epoch };
+  first[`${names(aOld, bOld)}, ${heard}`] = { before, after, roots: +after.aRoot + +after.bRoot, held: after.atA || after.atB };
+}
+const fr = (k) => first[k];
+check('new A, old B, both hear: ONE root (A) before the write and after, and the write is stored at it',
+  fr('new A, old B, both').before.aRoot && !fr('new A, old B, both').before.bRoot && fr('new A, old B, both').roots === 1 && fr('new A, old B, both').after.atA, JSON.stringify(fr('new A, old B, both')));
+check('new A, old B, ONLY A hears: KNOWN GAP in a mixed fleet. The new A yields to the old B through a round and holds toward it. The OLD B then names A on distance and steps down directly, as 4.175.0 does. No root, and the first write at A is stored NOWHERE while A holds (up to one hold, 300 s). On 4.175.0 both ways round there is no root either, but A is not held and the first write promotes it. Nothing an upgraded A can read tells it that B gave up',
+  !fr('new A, old B, onlyA').before.aRoot && !fr('new A, old B, onlyA').before.bRoot && fr('new A, old B, onlyA').roots === 0 && !fr('new A, old B, onlyA').held, JSON.stringify(fr('new A, old B, onlyA')));
+check('old A, new B, only A hears: the old A steps down directly; the new B names it on distance and OFFERS, where 4.175.0 stepped down too and left no root. The old A accepts the hand-over and B steps down at its last step. ONE root (A); the first write is stored at it',
+  fr('old A, new B, onlyA').before.aRoot && !fr('old A, new B, onlyA').before.bRoot && fr('old A, new B, onlyA').roots === 1 && fr('old A, new B, onlyA').after.atA, JSON.stringify(fr('old A, new B, onlyA')));
+check('old A, new B, both hear: ONE root (B) before the write. The OLD A holds no hold toward a farther root, so the first bare write PROMOTES it at epoch 7 beside B, and the write is stored at A. An upgraded B cannot prevent what an old A does; this ends when A is upgraded. The write is not lost',
+  fr('old A, new B, both').before.bRoot && !fr('old A, new B, both').before.aRoot && fr('old A, new B, both').after.aRoot && fr('old A, new B, both').after.aEpoch === 7 && fr('old A, new B, both').after.atA, JSON.stringify(fr('old A, new B, both')));
 
 console.log(`\ninterop_two_roots_4175: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

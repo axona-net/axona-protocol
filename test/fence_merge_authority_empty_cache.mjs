@@ -3,20 +3,26 @@
 // fence_merge_authority_empty_cache.mjs — dual-root packet Part 3 "custody"
 // (axona-docs 14a6bd8; David "build it" 2026-10-17).
 //
-// CUSTODY IS A BODY OR AN ACTIVE TOMBSTONE, NOTHING ELSE. A root holding
-// nothing has nothing to reconcile: on a merge-capable node every path that
-// sheds its claim demotes directly, as 4.114.1 did, with no candidate record
-// and no custody refusal. A root with an empty cache but an ACTIVE tombstone
-// holds custody (a merge that dropped it would resurrect the killed
-// message at the winner); an EXPIRED tombstone is not custody.
+// CUSTODY IS A BODY OR AN ACTIVE TOMBSTONE, NOTHING ELSE. That definition
+// stands: it is what the custody gate at _set reads.
+//
+// WHAT CUSTODY NO LONGER DECIDES (Two Roots, One Winner r4; David 2026-12-23
+// "Let's go with option A"; Aster f63cd281, ee7f1735). Until r4 a root that
+// held nothing shed its claim DIRECTLY on every path, with no candidate
+// record: nothing to reconcile, so nothing to ask. Nobody had accepted the
+// root, and two empty roots stepped down to each other. A merge-capable root
+// now yields ONE way, with or without custody: it records the candidate and
+// OFFERS, and it is still root until that round's last step.
 //
 // Checks (armed): (1) hasCustody: empty → false, body → true, active
 // tombstone alone → true, expired tombstone alone → false; (2) the beacon
-// yield at an empty root demotes directly; (3) the verify at an empty root
-// demotes directly; (4) ADOPT at an empty root adopts; (5) handoffArrived
-// at an empty root with a closer live root demotes directly; (6) an active
-// tombstone alone makes the beacon yield record a candidate instead;
-// (7) once the tombstone expires the next beacon yield demotes directly.
+// yield at an empty root records a candidate and offers, and the root stays;
+// (3) the verify at an empty root does the same; (4) ADOPT at an empty root
+// adopts (the parent asked: that path is unchanged); (5) handoffArrived at
+// an empty root with a closer live root offers; (6) an active tombstone
+// alone: the same offer, and the count it carries is the tombstone's;
+// (7) once the tombstone expires the next beacon changes nothing: the claim
+// is kept and the offer stands.
 //
 // Mutant (red): make hasCustody ignore tombstones → 1 and 6 fail.
 // Run: node test/fence_merge_authority_empty_cache.mjs
@@ -26,9 +32,11 @@ import { makeManager, seedCache, seedTombstone, hearBeacon, log, subsTo, upstrea
 
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
-const direct = (ctx, role) => role.isRoot === false && upstreamOf(ctx) === idHex(NEAR) && subsTo(ctx, idHex(NEAR)).length === 1 && log(ctx, 'merge-candidate').length === 0 && log(ctx, 'custody-refused').length === 0;
+// The yield of r4: still root, no upstream, no confirming SUB, ONE candidate, ONE offer routed to the named node.
+const offersTo = (ctx, hex) => ctx.routed.filter((r) => r.type === 'pubsub:mergeoffer' && idHex(r.target) === hex);
+const offered = (ctx, role) => role.isRoot === true && upstreamOf(ctx) === null && subsTo(ctx, idHex(NEAR)).length === 0 && role.merge?.candidate?.id === idHex(NEAR) && log(ctx, 'merge-candidate').length === 1 && log(ctx, 'custody-refused').length === 0 && offersTo(ctx, idHex(NEAR)).length === 1 && log(ctx, 'root-transition').filter((l) => l.ctx.isRoot === false).length === 0;
 
-console.log('fence_merge_authority_empty_cache: Part 3 — a root holding nothing yields directly; custody is a body or an active tombstone');
+console.log('fence_merge_authority_empty_cache: Part 3 — a root holding nothing yields as every root does, by an offer; custody is a body or an active tombstone');
 
 { // 1
   const ctx = makeManager({ mergeCapable: true });
@@ -43,14 +51,14 @@ console.log('fence_merge_authority_empty_cache: Part 3 — a root holding nothin
   const ctx = makeManager({ mergeCapable: true });
   const role = ctx.rc.become(T, 'sub-terminal');
   hearBeacon(ctx, NEAR, 0);
-  check('2 the beacon yield at an empty root demotes directly (no candidate, no refusal)', direct(ctx, role));
+  check('2 the beacon yield at an empty root records the candidate and OFFERS (count 0); the root stays root, pins no upstream and sends no SUB (until r4: it stepped down at once)', offered(ctx, role) && offersTo(ctx, idHex(NEAR))[0].payload.count === 0, JSON.stringify({ isRoot: role.isRoot, up: upstreamOf(ctx), offers: offersTo(ctx, idHex(NEAR)).length }));
 }
 { // 3 verify
   const ctx = makeManager({ mergeCapable: true, lookupPath: [SELF, FAR, NEAR] });
   const role = ctx.rc.become(T, 'sub-terminal');
   role.formedAt = ctx.clock.t - ROOT_VERIFY_FIRST_MS - 1; role.lastVerify = 0;
   ctx.am._verifyRoots(ctx.clock.t); await settle();
-  check('3 the self-verify at an empty root demotes directly', direct(ctx, role) && log(ctx, 'root-verify-demote').length === 1);
+  check('3 the self-verify at an empty root offers and stays root; the verify row says outcome offered', offered(ctx, role) && log(ctx, 'root-verify-demote').length === 1 && log(ctx, 'root-verify-demote')[0].ctx.outcome === 'offered', JSON.stringify(log(ctx, 'root-verify-demote').map((l) => l.ctx)));
 }
 { // 4 adopt
   const ctx = makeManager({ mergeCapable: true });
@@ -63,7 +71,7 @@ console.log('fence_merge_authority_empty_cache: Part 3 — a root holding nothin
   const role = ctx.rc.become(T, 'sub-terminal');
   ctx.am._rootBeacons.set(T, { root: idHex(NEAR), at: ctx.clock.t, exp: ctx.clock.t + 60_000, epoch: 0 });
   ctx.rc.handoffArrived(T, idHex(FAR));
-  check('5 handoffArrived at an empty root with a closer live root demotes directly', direct(ctx, role));
+  check('5 handoffArrived at an empty root with a closer live root offers to it and stays root', offered(ctx, role), JSON.stringify({ isRoot: role.isRoot, cand: role.merge?.candidate?.id?.slice(-6), offers: offersTo(ctx, idHex(NEAR)).length }));
 }
 { // 6, 7 active tombstone alone
   const ctx = makeManager({ mergeCapable: true });
@@ -72,7 +80,7 @@ console.log('fence_merge_authority_empty_cache: Part 3 — a root holding nothin
   check('6 an active tombstone alone is custody: the beacon yield records a candidate and keeps the claim', role.isRoot === true && role.merge?.candidate?.id === idHex(NEAR) && log(ctx, 'merge-candidate').length === 1 && subsTo(ctx, idHex(NEAR)).length === 0, JSON.stringify(role.merge?.candidate));
   ctx.clock.t += 61_000;                                     // past the tombstone's exp
   hearBeacon(ctx, NEAR, 0, T, 2);
-  check('7 once the tombstone expires the next beacon yield demotes directly', role.isRoot === false && upstreamOf(ctx) === idHex(NEAR) && subsTo(ctx, idHex(NEAR)).length === 1 && log(ctx, 'merge-candidate').length === 1);
+  check('7 once the tombstone expires the next beacon changes nothing: the root is still root with the same one candidate, no upstream and no SUB (until r4: it stepped down directly here)', role.isRoot === true && upstreamOf(ctx) === null && subsTo(ctx, idHex(NEAR)).length === 0 && log(ctx, 'merge-candidate').length === 1 && role.merge?.candidate?.id === idHex(NEAR));
 }
 
 console.log(`\nfence_merge_authority_empty_cache: ${passed} passed, ${failed} failed`);
