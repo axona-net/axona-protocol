@@ -250,8 +250,11 @@ console.log('— phase 5 (root self-verification): a beacon-shadowed spurious ro
 // claim, and keeps serving its own subscribers, until the true root accepts.
 //   5a  the offer cannot be delivered (CUTOVER on, as production runs): BOTH
 //       roots stand. Silence does not make a root abandon its claim.
-//   5b  the path is restored: the next verify's offer arrives, the round
-//       completes, and the true root is alone.
+//   5b  the path is restored: the next verify's offer arrives and the split
+//       ends in one round with ONE root. Which one is the relation's answer:
+//       the higher known epoch, then distance. Here that is W, minted later,
+//       and the closer R hands it the message it had stored. R gets the root
+//       back only by placement, one hold later (fence_two_roots P1, PB1).
 //   5c  with CUTOVER off the legacy fallback still ends an unanswered offer
 //       (its own topic and nodes, below).
 const CUT_ON = { cutover: true }, CUT_OFF = { cutover: false };

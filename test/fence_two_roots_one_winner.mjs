@@ -459,6 +459,52 @@ console.log('\n[H] the last empty root gives up only to a successor that accepte
   check('H7 UNREACHABLE (cutover on): three offers go unanswered. The root keeps its claim each time, and the split has an AGE: the timeout row and inspectRoles count the unanswered offers 1, 2, 3 from the first. RESTORED: the next offer is accepted, the hand-over completes, one root, and the count is gone',
     ages.map((a) => a[0]).join() === '1,2,3' && ages.map((a) => a[2]).join() === '1,2,3' && ages[2][1] > ages[0][1] && standing.bRoot === true && standing.aRoot === false && un.snap().aRoot === true && un.snap().bRoot === false && insp?.unansweredOffer === null,
     JSON.stringify({ ages, standing, end: un.snap(), insp: insp?.unansweredOffer }));
+  // THE SCHEDULER SENDS THE COMPLETION AGAIN (r5; Aster fe7fca07). No hand call: only refreshTick, every 5 s.
+  const tick = async (S, n = 1) => { for (let i = 0; i < n; i++) { S.fab.clock += 5_000; S.A.am.saturated = () => false; S.B.am.saturated = () => false; S.B.am.refreshTick(); await S.fab.settle(); } };   // the OLD root's scheduler is the one under test
+  const merges = (S) => S.B.routed.filter((j) => j.type === 'pubsub:sub' && j.payload?.merge).length;
+  {
+    let lostC = 0;
+    const sc = await mk('trow-h-sched-none', (j) => j.type === 'pubsub:sub' && j.payload?.merge && ++lostC === 1);
+    await sc.trigger();
+    const gapS = { ...sc.snap(), completing: !!sc.bRole()?.merge?.completing, subs: sc.bRole().subscribers.size, own: sc.B.am.mySubscriptions.has(sc.Lt.topicId), sent: merges(sc) };
+    await tick(sc);
+    const one = { ...sc.snap(), completing: !!sc.bRole()?.merge?.completing, sent: merges(sc) };
+    check('H9 the completion is lost and the old root has NO subscriber and no subscription of its own: the scheduler sends it again at the next 5 s tick, and the successor takes the root (until r5: it was sent ONCE, and nobody was root)',
+      gapS.aRoot === false && gapS.bRoot === false && gapS.completing && gapS.subs === 0 && gapS.own === false && gapS.sent === 1 && one.aRoot === true && one.bRoot === false && one.sent === 2 && one.completing === false, JSON.stringify({ gapS, one }));
+    // LATE DUPLICATE: the frame that was lost arrives after all.
+    const lost = sc.fab.sent.find((j) => j.type === 'pubsub:sub' && j.payload?.merge);
+    const epochA = sc.aRole().epoch, staleBefore = sc.rows(sc.A, 'merge-stale').length;
+    await sc.A.handlers.get(lost.type)({ ...lost.payload }, { ...lost.meta }); await sc.fab.settle();
+    await tick(sc, 3);
+    check('H10 the LOST completion arrives late, after the retry healed it: nothing changes. A is root at the same epoch, B sends no further completion over three more ticks (the round is closed)',
+      sc.aRole().isRoot === true && sc.aRole().epoch === epochA && sc.bRole()?.isRoot !== true && merges(sc) === 2 && !sc.bRole()?.merge?.completing, JSON.stringify({ aRoot: sc.aRole().isRoot, epoch: [epochA, sc.aRole().epoch], sent: merges(sc), stale: sc.rows(sc.A, 'merge-stale').length - staleBefore }));
+  }
+  {
+    // The old root has its OWN app subscription, renewed a moment ago at a 60 s interval.
+    let lostC = 0;
+    const so = await mk('trow-h-sched-own', (j) => j.type === 'pubsub:sub' && j.payload?.merge && ++lostC === 1);
+    so.B.am.mySubscriptions.set(so.Lt.topicId, { since: 0, interval: 60_000, lastRenewSent: so.fab.clock });
+    await so.trigger();
+    so.B.am.mySubscriptions.get(so.Lt.topicId).lastRenewSent = so.fab.clock; so.B.am.mySubscriptions.get(so.Lt.topicId).interval = 60_000;
+    const before = { ...so.snap(), sent: merges(so) };
+    await tick(so);
+    check('H11 the old root holds its OWN subscription, renewed a moment ago at a 60 s interval: the completion is NOT held back by that backoff. It goes out at the next 5 s tick and the successor takes the root (until r5: at +60 s, after a publisher has given up)',
+      before.aRoot === false && before.bRoot === false && so.snap().aRoot === true && merges(so) >= 2, JSON.stringify({ before, after: so.snap(), sent: merges(so) }));
+  }
+  {
+    // MERGE_CLOSED is lost every time: the old root keeps sending the completion, harmlessly, and STOPS at retention.
+    const lc2 = await mk('trow-h-sched-closed', (j) => j.type === 'pubsub:mergeclosed');
+    await lc2.trigger();
+    const start = { ...lc2.snap(), completing: !!lc2.bRole()?.merge?.completing, sent: merges(lc2) };
+    await tick(lc2, 4);
+    const during = { ...lc2.snap(), completing: !!lc2.bRole()?.merge?.completing, sent: merges(lc2), aEpoch: lc2.aRole().epoch };
+    lc2.fab.clock += 800_000; lc2.B.am._mergeSweep(lc2.fab.clock); await lc2.fab.settle();   // past the record's retention (194.5 s + 600 s + 5 s)
+    const sentAtStop = merges(lc2);
+    await tick(lc2, 3);
+    check('H12 MERGE_CLOSED is lost every time: the successor is root from the first completion and stays root at one epoch while the old root repeats the completion at each tick (4 more in 20 s). At the record\'s retention the old root stops: no completion in three further ticks',
+      start.aRoot === true && start.completing === true && during.aRoot === true && during.sent === start.sent + 4 && during.completing === true && lc2.aRole().epoch === during.aEpoch && !lc2.bRole()?.merge?.completing && merges(lc2) === sentAtStop && lc2.snap().aRoot === true && lc2.snap().bRoot === false,
+      JSON.stringify({ start, during, sentAtStop, end: merges(lc2), completing: !!lc2.bRole()?.merge?.completing }));
+  }
   // THE LEGACY FALLBACK, separately: cutover OFF on the root, an offer that is never answered.
   const lf = await splitScene('trow-h-legacy', { wOpts: {}, lOpts: {} });
   lf.lRole.epoch = 6; lf.W.am.axonRoles.delete(lf.Lt.topicId); lf.W.am.saturated = () => false; lf.Ln.am.saturated = () => false;

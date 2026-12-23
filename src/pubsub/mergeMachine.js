@@ -1354,6 +1354,7 @@ export const mergeMachineMethods = {
     if (gateCorr === corr) this._mergeGateClear(role, 'completed');
     m.state = 'completed';
     role.merge.stall = null;                                   // the round completed: no stall backoff is owed
+    role.merge.unanswered = null;                              // and no offer of this root's is unanswered: it is root no longer (Orion 8cc0855d)
     m.completedAt = stepAt;                                   // 4.159.0 (MC-1): the sweep bounds how long a completion waits for MERGE_CLOSED
     // THE CANDIDATE IS SPENT (4.159.0): the claim is W's. Every abort, refusal
     // and timeout already cleared the record; the completed merge did not, and
@@ -1400,6 +1401,7 @@ export const mergeMachineMethods = {
     // has passed: moving a settled root nearer is a later, separate decision.
     if (role.merge) {
       this._mergeNoteYield(role, subHex);
+      if (role.merge.unanswered?.winner === subHex) role.merge.unanswered = null;   // that node has yielded to this root: nothing is owed an answer (Orion 8cc0855d)
       role.merge.claims?.set(subHex, { root: false, epoch: 0, at: this._now() });
       if (role.merge.candidate && lc(role.merge.candidate.id) === subHex) role.merge.candidate = null;
       for (const [c2, m2] of [...(role.sync.openMerges || [])]) if (m2.winner === subHex && m2.state === 'offered') { this._mergeCloseCorr(role, c2); this._log('info', 'merge-offer-void', { topic: idHex(role.topicId).slice(0, 12), corr: c2.slice(0, 8), winner: subHex.slice(0, 10), why: 'loser-yielded' }); }

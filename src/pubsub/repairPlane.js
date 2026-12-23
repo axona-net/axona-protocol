@@ -129,7 +129,16 @@ export const repairPlaneMethods = {
     // 1. Renew toward our upstream: app subscriptions + non-root relay roles
     //    (a root has no parent — its self-loop is a no-op, so we skip it).
     const toRenew = new Set(this.mySubscriptions.keys());
-    for (const [t, role] of this.axonRoles) if (!role.isRoot && role.subscribers.size > 0) toRenew.add(t);
+    // A ROLE THAT IS COMPLETING A HAND-OVER ALWAYS RENEWS (two-roots r5; Aster
+    // fe7fca07). Step 5 has stepped this node down; the winner promotes when a
+    // SUB carrying the round's completion reaches it, and every SUB sent while
+    // `completing` carries it. Until r5 that SUB was scheduled only for a role
+    // with subscribers: an old root with none sent the completion ONCE, and if
+    // that one frame was lost nobody was root until the record's retention ran
+    // out. With rule 7 an EMPTY root hands over this way too, so the case is
+    // the common one. The retry ends when MERGE_CLOSED clears `completing`, or
+    // at the record's retention.
+    for (const [t, role] of this.axonRoles) if (!role.isRoot && (role.subscribers.size > 0 || role.merge?.completing)) toRenew.add(t);
     for (const t of toRenew) {
       const role = this.axonRoles.get(t);
       if (role && role.isRoot) continue;
@@ -178,7 +187,10 @@ export const repairPlaneMethods = {
           }
         }
         const iv = attached ? (s.interval || this.renewFastMs) : this.renewFastMs;
-        if (now - s.lastRenewSent < iv) continue;
+        // ...and it is not held back by this node's own renewal backoff: an app
+        // subscription renewed a moment ago at a 60 s interval must not delay
+        // the completion past a publisher's retry horizon.
+        if (now - s.lastRenewSent < iv && !role?.merge?.completing) continue;
         s.lastRenewSent = now;
         s.interval = attached
           ? Math.min(this.renewMs, Math.round((s.interval || this.renewFastMs) * RENEW_BACKOFF))
