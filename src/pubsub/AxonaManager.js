@@ -1205,7 +1205,37 @@ export class AxonaManager {
     }
     const w = lc(winnerHex);
     if (w === lc(idHex(this.nodeId))) { this._candidateOutcome = 'self'; return false; }
-    const claim = { id: w, epoch: Number.isInteger(winnerEpoch) ? winnerEpoch : 0 };
+    // UNKNOWN IS NOT A VERDICT (Two Roots, One Winner; Aster 3b5f18d7).
+    // Four callers name a winner without its epoch (verify-closer,
+    // defer-terminal, defer-confirmed, handoff-better-heir). claimWins reads a
+    // missing epoch as 0 and ranks on distance alone, so a root at a HIGHER
+    // epoch offered itself to a closer root at a lower one, while that root,
+    // which knew both epochs, was yielding the other way. Two rules, two
+    // directions, and the root moved twice.
+    //   - If that node has TOLD this root its claim (an `outranked` answer, or
+    //     its own offer) within one hold, its epoch is the epoch used. One
+    //     relation on both ends.
+    //   - If that node YIELDED to this root within one hold (it stepped down
+    //     here, or answered that it is holding), it is not nominated on
+    //     distance: a settled root is moved nearer by a later decision, after
+    //     a full hold, never as the reply to the merge it just lost.
+    // With nothing learnt, the offer goes out as before, and the answer to it
+    // is how the claim is learnt.
+    let epochUsed = Number.isInteger(winnerEpoch) ? winnerEpoch : 0;
+    if (!(epochUsed > 0)) {
+      const holdMs = this._stepDownHoldMs | 0, nowMs = this._now();
+      const learnt = role.merge?.claims?.get(w);
+      if (learnt && learnt.root && learnt.epoch > 0 && nowMs - learnt.at < holdMs) epochUsed = learnt.epoch;
+      else {
+        const y = role.merge?.yielded?.get(w);
+        if (y != null && nowMs - y < holdMs) {
+          if (role.merge._unsettledLog !== w + '|' + y) { role.merge._unsettledLog = w + '|' + y; this._log('info', 'merge-candidate-unsettled', { topic: idHex(topicBig).slice(0, 12), id: w.slice(0, 10), source, sinceMs: nowMs - y, holdMs }); }
+          this._candidateOutcome = 'unsettled';
+          return false;
+        }
+      }
+    }
+    const claim = { id: w, epoch: epochUsed };
     if (!this._rootClaim.wins(topicBig, claim)) {
       this._log('info', 'merge-candidate-loses', { topic: idHex(topicBig).slice(0, 12), id: w.slice(0, 10), epoch: claim.epoch, source, myEpoch: role.epoch | 0 });
       this._candidateOutcome = 'loses';

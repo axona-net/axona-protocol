@@ -586,6 +586,21 @@ export const MERGE_TIMEOUT_MS       = Math.max(HANDOFF_ACK_MAX_MS, 2 * ((2 + 2 *
 export const MERGE_A_MIN_MS         = HANDOFF_ACK_MAX_MS;       // an offered A below this is refused-timing
 export const MERGE_A_MAX_MS         = 4 * MERGE_TIMEOUT_MS;     // …or above this
 export const MERGE_E_MAX_MS         = FUTURE_TOLERANCE_MS;      // E = the kernel's clock allowance; a larger E is refused
+// THE STALL CLOCK (Two Roots, One Winner; Aster 3b5f18d7, Orion
+// 6ec78fcd). MERGE_TIMEOUT_MS above is the OUTER bound of a round and is sized
+// for a full export. It says nothing about a round that has stopped moving,
+// and the machine never re-sends a frame: one PULLUP or REPLAYUP lost on a bad
+// link left a 14-body round waiting out the whole 194.5 s with the gate set
+// (#council, 2026-12-22, twice). A round with no VALIDATED FORWARD PROGRESS
+// for this long is ended: L keeps its root and its custody, a late completion
+// under the dead round is stale, and the next offer takes a fresh corr after a
+// backoff. A duplicate or invalid cursor is not progress and does not reset
+// the clock. 30 s is one first-hop channel open (15 s) plus one routed send
+// (5 s), with half as much again. It is NOT measured against frame-delay
+// tails on a lossy link; that measurement is owed.
+export const MERGE_IDLE_MS          = 30_000;
+export const MERGE_STALL_BACKOFF_MIN_MS = 15_000;               // after a stalled round the next offer to that winner waits this long,
+export const MERGE_STALL_BACKOFF_MAX_MS = 300_000;              // doubling per consecutive stall to this cap; a completed round clears it
 export const MERGE_TICK_MS          = 5_000;                    // P: one scheduler tick (refreshIntervalMs default)
 export const MERGE_RETENTION_MS     = MERGE_TIMEOUT_MS + 2 * FUTURE_TOLERANCE_MS + MERGE_TICK_MS;   // R = A + E_L + E_W + P at equal tolerances
 export const MERGE_OFFER_TIMEOUT_MS = 2 * HANDOFF_ACK_MAX_MS;   // an OFFER unanswered for this long: the winner is legacy or gone (fallback, d4)

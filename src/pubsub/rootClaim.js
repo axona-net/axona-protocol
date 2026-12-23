@@ -77,6 +77,11 @@ export function makeMergeState() {
     reserve: null,          // (d3, W) {entries, bytes} left for W's own writes during a round; null = no round
     completing: null,       // (d3, L) {corr, winner, winnerEpoch, loserEpoch, hash} after the committed flip until MERGE_CLOSED; rides every SUB
     acceptedWinner: null,   // (d4, L) {id, epoch, at, exp}: the hold toward W regardless of closeness
+    // Two Roots, One Winner ( axona-docs Two-Roots-One-Winner): what
+    // this root has been TOLD about another node's claim, and who yielded to it.
+    claims: new Map(),      // id -> {root, epoch, at}: a claim learnt from that node's own answer (outranked / not-root) or its offer
+    stall: null,            // {winner, n, until}: after a stalled round, no offer to that winner before `until`
+    yielded: new Map(),     // id -> at: a node that stepped down to this root, or said it is holding; not re-nominated on distance until the hold has passed
   };
 }
 
@@ -581,7 +586,10 @@ export class RootClaim {
       // `seen` (4.173.0): did this node hold an open channel to the held root
       // during this hold? Only such a hold may be released early (releaseIfDeparted).
       // The evidence is the transport's own (channelLive), never the neighbour list.
-      m._stepDownHold?.set(topicBig, { to: lc(toHex), at: m._now(), lastLog: 0, seen: this.channelLive(lc(toHex)) === true });
+      // `since` is the step-down itself and is never refreshed (`at` is, by W's
+      // beacons): the stage path reads it to tell a root handed straight back
+      // from a placement offered after a full hold (Two Roots, One Winner).
+      m._stepDownHold?.set(topicBig, { to: lc(toHex), at: m._now(), since: m._now(), lastLog: 0, seen: this.channelLive(lc(toHex)) === true });
     }
     m._sendSubscribe(topicBig);
     return true;

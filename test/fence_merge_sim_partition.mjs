@@ -32,7 +32,7 @@
 //
 // Mutant (red): MERGE_CAPABLE=0 (both scenes run unarmed) → P2 and H1 fail
 // (no offer; direct demotes); drop the not-root answer in _onMergeOffer →
-// H2 fails (the fork's offer times out into the legacy fallback).
+// H2 (two-roots): the fork makes no offer back to the root that just yielded.
 // Run: node test/fence_merge_sim_partition.mjs
 // =====================================================================
 import { AxonaPeer }                from '../src/dht/AxonaPeer.js';
@@ -144,8 +144,14 @@ const all = [...A, ...B];
   // the fork now names the (closer, non-root) true root through the one candidate entry — what its verify does on the next cadence
   const offersBefore = log(forked, 'merge-offer').length;
   forked.am._mergeCandidate(T, B[0].hex, null, 'verify-closer');
-  const refused = await until(() => log(forked, 'merge-refused').some((l) => l.ctx.why === 'not-root'), 8000);
-  check('H2 the fork\'s offer to the non-root true root is answered not-root; the fork keeps its claim with the candidate cleared, no legacy fallback; one root remains', log(forked, 'merge-offer').length > offersBefore && refused && !roleOf(forked, T).merge?.candidate && rootsFor(all, T).length === 1 && rootsFor(all, T)[0] === forked && log(forked, 'merge-legacy-fallback').length === 0, JSON.stringify({ roots: rootsFor(all, T).map((p) => hx(p.big)), offers: log(forked, 'merge-offer').length, refused: log(forked, 'merge-refused').map((l) => l.ctx.why), cand: roleOf(forked, T)?.merge?.candidate }));
+  // Two Roots, One Winner: the true root has just YIELDED to the fork. Until this change the fork
+  // offered itself back to it on distance and was answered not-root (H2 pinned that). Now the fork does not
+  // offer at all inside one hold: a settled root is moved nearer by a later decision, never as the reply to
+  // the merge it just won. A real kernel over the sim transport, the incident's own shape.
+  await new Promise((res) => setTimeout(res, 300));
+  check('H2 the fork does NOT offer the root back to the true root that just yielded to it: no new offer, the candidate is called unsettled, the fork keeps its claim, no legacy fallback, one root remains',
+    log(forked, 'merge-offer').length === offersBefore && log(forked, 'merge-candidate-unsettled').length === 1 && !roleOf(forked, T).merge?.candidate && rootsFor(all, T).length === 1 && rootsFor(all, T)[0] === forked && log(forked, 'merge-legacy-fallback').length === 0,
+    JSON.stringify({ roots: rootsFor(all, T).map((p) => hx(p.big)), offers: log(forked, 'merge-offer').length - offersBefore, unsettled: log(forked, 'merge-candidate-unsettled').length, cand: roleOf(forked, T)?.merge?.candidate }));
   if (process.env.DEBUG_FORK) { const pick = (p) => p.logs.filter((l) => /merge|custody|root-transition|handoff|split-union|cut-refused|undeliverable/.test(l.ev)).map((l) => l.ev.slice(7) + ':' + JSON.stringify(l.ctx).slice(0, 110)); console.log('FORK', pick(forked).join('\n  ')); console.log('W', pick(B[0]).join('\n  ')); }
 }
 

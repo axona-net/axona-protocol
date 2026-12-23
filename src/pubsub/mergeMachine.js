@@ -79,7 +79,7 @@
 import { wireEntryBytes, utf8Bytes, WIRE_PACK_BODY } from '../transport/wire.js';
 import {
   T, REPLAY_CHUNK_BYTES, MERGE_FRAME_BYTES, FUTURE_TOLERANCE_MS,
-  MERGE_TIMEOUT_MS, MERGE_GATE_FWD_MAX, MERGE_GATE_REENTRY_MS,
+  MERGE_TIMEOUT_MS, MERGE_GATE_FWD_MAX, MERGE_GATE_REENTRY_MS, MERGE_IDLE_MS, MERGE_STALL_BACKOFF_MIN_MS, MERGE_STALL_BACKOFF_MAX_MS,
   MERGE_TIMING_VERSION, EXPORT_BYTES_MAX, MERGE_A_MIN_MS, MERGE_A_MAX_MS, MERGE_E_MAX_MS,
   MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, ADMIT_INDEX_MAX, admitKey, ADMIT_KEY_RE,
 } from './constants.js';
@@ -208,6 +208,17 @@ export const mergeMachineMethods = {
     for (const role of this.axonRoles.values()) {
       const g = role.merge?.gate;
       if (g && now - g.at >= MERGE_TIMEOUT_MS) this._mergeAbort(role, 'timeout', { boundMs: MERGE_TIMEOUT_MS });
+      else if (g && now - (g.progressAt ?? g.at) >= MERGE_IDLE_MS && !role.sync.openMerges?.get(g.corr)?.deferred) {
+        // STALLED: no validated forward progress for MERGE_IDLE_MS. The round
+        // ends as any abort does (root and custody kept, corr closed), and the
+        // winner is not offered to again until the backoff has passed. A round
+        // whose step 5 is DEFERRED (6b: waiting for a second holder) is not
+        // stalled; its own lease bounds it.
+        const prev = role.merge.stall && role.merge.stall.winner === g.winner ? role.merge.stall.n : 0;
+        const wait = Math.min(MERGE_STALL_BACKOFF_MAX_MS, MERGE_STALL_BACKOFF_MIN_MS * 2 ** prev);
+        role.merge.stall = { winner: g.winner, n: prev + 1, until: now + wait };
+        this._mergeAbort(role, 'stalled', { idleMs: now - (g.progressAt ?? g.at), boundMs: MERGE_IDLE_MS, retryInMs: wait, stalls: prev + 1 });
+      }
       for (const [corr, m] of role.sync.openMerges || []) {
         if (m.state === 'offered' && now - m.offeredAt >= MERGE_OFFER_TIMEOUT_MS) {
           this._mergeCloseCorr(role, corr);
@@ -261,6 +272,14 @@ export const mergeMachineMethods = {
           role.sync.openPulls.delete(corr);
           this._stageEnd(role, corr, 'retention-expired');
           this._log('warn', 'merge-retention-expired', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: p.loser.slice(0, 10), heldMs: now - p.tS });
+        } else if (p.state === 'pulling' && now - (p.progressAt ?? p.startedAt) >= MERGE_IDLE_MS && now - p.startedAt < MERGE_TIMEOUT_MS) {
+          // The W side of the stall clock: a pull that has received no valid
+          // frame for MERGE_IDLE_MS is dropped. Authority does not move (3e
+          // step 6): a stager stays a stager or is discarded, and L keeps root.
+          this._mergeReleasePins(role, p, 'pull-stalled');
+          role.sync.openPulls.delete(corr);
+          this._stageEnd(role, corr, 'pull-stalled');
+          this._log('warn', 'merge-pull-stalled', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: p.loser.slice(0, 10), idleMs: now - (p.progressAt ?? p.startedAt), framesIn: p.framesIn });
         } else if (p.state === 'pulling' && now - p.startedAt >= MERGE_TIMEOUT_MS) {
           this._mergeReleasePins(role, p, 'pull-timeout');
           role.sync.openPulls.delete(corr);
@@ -517,6 +536,14 @@ export const mergeMachineMethods = {
   _mergeOffer(topicBig, role) {
     const c = role.merge?.candidate;
     if (!this._mergeCapable || !role?.isRoot || !c || role.merge.gate || role.merge.completing) return false;
+    // What other nodes said about their claims is honoured for one hold and
+    // dropped after it, so the two records stay as small as the conflict.
+    { const cut = this._now() - (this._stepDownHoldMs | 0);
+      for (const [k, v] of role.merge.claims || []) if (v.at < cut) role.merge.claims.delete(k);
+      for (const [k, at] of role.merge.yielded || []) if (at < cut) role.merge.yielded.delete(k); }
+    // After a STALLED round the same winner is offered to again only once the
+    // backoff has passed; a different winner is not held back by it.
+    if (role.merge.stall && role.merge.stall.winner === c.id && this._now() < role.merge.stall.until) return false;
     for (const [corr, m] of role.sync.openMerges) {
       if (m.winner === c.id) {
         if (m.loserEpoch >= (role.epoch | 0)) return false;    // standing offer to this winner at this incarnation
@@ -601,6 +628,7 @@ export const mergeMachineMethods = {
       // were lost routes. The offerer keeps its claim; we offer. A lost answer
       // still falls back (the offer timeout); this closes the silent path only.
       this._route(idBig(loser), T.REPLAYACK, { topicId: payload.topicId, corr: payload.corr, winner: idHex(this.nodeId), winnerEpoch: role.epoch | 0, loser, loserEpoch, disposition: 'outranked' });
+      if (role.merge && loserEpoch > 0) role.merge.claims?.set(loser, { root: true, epoch: loserEpoch, at: this._now() });   // two-roots: its own word
       this._mergeCandidate(topicBig, loser, loserEpoch, 'offer');
       return 'consumed';
     }
@@ -637,6 +665,32 @@ export const mergeMachineMethods = {
     if (!custody) return false;
     let loserBig; try { loserBig = idBig(loser); } catch { return false; }
     if ((this.nodeId ^ topicBig) >= (loserBig ^ topicBig)) return false;
+    // THE STEP-DOWN HOLD BINDS THIS PATH TOO (Two Roots, One Winner;
+    // Aster 3b5f18d7). A node that stepped down holds toward its winner
+    // "whether or not W is closer" (demote, above): promote and claimReachable
+    // read that hold. This path did not, and it accepts on distance alone, so
+    // a root that had just yielded on epoch was handed the root straight back
+    // by the winner's crossing offer, one second later (#council, 2026-12-22:
+    // A, B, A, twice). While a hold stands, the offer is DECLINED with the
+    // claim this node holds toward. One case passes: the held winner itself
+    // offers the root, and the step-down is at least one full hold old. That
+    // is a placement decided after stability, not a reversal. A hold whose
+    // winner verifiably left is released first (4.173.0), as on every path.
+    {
+      try { this._rootClaim.releaseIfDeparted?.(topicBig); } catch { /* evidence only */ }
+      const hold = this._rootClaim.holdFor(topicBig);
+      if (hold) {
+        const heldMs = this._now() - (hold.since ?? hold.at);
+        const placement = lc(hold.to) === lc(loser) && heldMs >= (this._stepDownHoldMs | 0);
+        if (!placement) {
+          const aw = role?.merge?.acceptedWinner;
+          this._log('info', 'merge-stage-held', { topic: idHex(topicBig).slice(0, 12), corr: String(payload.corr).slice(0, 8), from: String(loser).slice(0, 10), to: hold.to.slice(0, 10), heldMs });
+          this._route(loserBig, T.REPLAYACK, { topicId: payload.topicId, corr: payload.corr, winner: idHex(this.nodeId), winnerEpoch: role?.epoch | 0, loser, loserEpoch: Number.isInteger(payload.loserEpoch) ? payload.loserEpoch : 0,
+            disposition: 'not-root', held: 1, claim: { id: hold.to, epoch: aw && lc(aw.id) === lc(hold.to) ? (aw.epoch | 0) : null } });
+          return true;
+        }
+      }
+    }
     const loserEpoch = Number.isInteger(payload.loserEpoch) ? payload.loserEpoch : 0;
     const refuse = (disposition) => this._route(loserBig, T.REPLAYACK, { topicId: payload.topicId, corr: payload.corr, winner: idHex(this.nodeId), winnerEpoch: role?.epoch | 0, loser, loserEpoch, disposition });
     if (!this._mergeTimingAccepted(payload.timing)) { this._log('warn', 'merge-refused-timing', { topic: idHex(topicBig).slice(0, 12), corr: payload.corr.slice(0, 8), staging: true }); refuse('refused-timing'); return true; }
@@ -775,6 +829,7 @@ export const mergeMachineMethods = {
       m.manifest = manifest; m.bytes = bytes;
       m.state = 'bound'; m.boundAt = this._now(); m.tB = this._mono(); m.tBWall = this._now();
       m.lastCursorSent = 'h';
+      if (role.merge?.gate?.corr === corr) role.merge.gate.progressAt = this._now();   // the bind is progress
       this._mergeManifestHash(manifest.bodies, manifest.dels).then((hash) => {
         m.hash = hash;
         // 4.175.0 (Region Map v0.12 open question 14; Aster 7a66b2fa and 8b4a564e,
@@ -848,6 +903,7 @@ export const mergeMachineMethods = {
     const more = i < items.length;
     const last = i > start ? cursorOf(items[i - 1].e) : want;
     m.lastCursorSent = last;
+    if (role.merge?.gate?.corr === corr) role.merge.gate.progressAt = this._now();   // a pull at the EXPECTED cursor was answered: forward progress. A duplicate or invalid cursor returned above and does not reach this line
     const frame = { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, cursor: want, lastCursor: last, more, msgs, dels, slice };
     if (!more) frame.manifest = { bodies: m.manifest.bodies.length, dels: m.manifest.dels.length, hash: m.hash };
     this._emitReplayUp(idBig(requester), frame);
@@ -912,6 +968,7 @@ export const mergeMachineMethods = {
       for (const id of p.baseline) role.merge.pins.add(id);            // pin the baseline
       role.merge.reserve = { entries: MERGE_WRITE_RESERVE_ENTRIES, bytes: MERGE_WRITE_RESERVE_BYTES };
       p.cursor = 'h';
+      p.progressAt = this._now();                                          // the admitted header is progress
       this._log('info', 'merge-admitted', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), bodies: h.bodies, shared, netBodies, dels: h.dels, bytes: h.bytes, baselineN });
       this._mergePull(topicBig, role, corr, 'h');
       return;
@@ -995,6 +1052,7 @@ export const mergeMachineMethods = {
     if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;
     for (const id of inserted) p.added.add(id);                          // rollback ownership: completed, round-owned insertions only
     p.framesIn++; p.held += tally.held; p.sent += tally.sent;
+    p.progressAt = this._now();                                            // a valid, applied frame is progress
     for (const s of tally.superseded || []) (p.superseded ||= new Map()).set(s.msgId, s.publishTs);   // 4.174.0: latest-only bodies covered, not cached
     if (!delsOk || tally.refused) { this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8) }); }
     p.cursor = payload.lastCursor == null ? p.cursor : String(payload.lastCursor);
@@ -1153,7 +1211,17 @@ export const mergeMachineMethods = {
     const three = lc(payload.winner) === m.winner && lc(payload.loser) === lc(idHex(this.nodeId)) && lc(payload.topicId) === idHex(topicBig);
     if (payload.disposition === 'refused-timing' || payload.disposition === 'refused-capacity' || payload.disposition === 'not-root' || payload.disposition === 'outranked' || (this._cutover && payload.disposition === 'busy')) {
       if (!three) { this._log('warn', 'merge-stale', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why: 'refusal-fields' }); return 'consumed'; }
-      this._log('warn', 'merge-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why: payload.disposition });
+      this._log('warn', 'merge-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why: payload.disposition, ...(payload.held === 1 ? { held: true } : {}) });
+      // WHAT THE OTHER NODE SAID ABOUT ITS OWN CLAIM is kept (two-roots). An
+      // `outranked` answer comes from a ROOT and carries its epoch: the next
+      // trigger that names it without an epoch (a verify walk) is ranked with
+      // that epoch, by the one relation, and not on distance. A `not-root`
+      // answer that says it is HOLDING marks a node that has yielded: it is not
+      // nominated on distance again until a hold has passed.
+      if (role.merge) {
+        if (payload.disposition === 'outranked' && Number.isInteger(payload.winnerEpoch) && payload.winnerEpoch > 0) role.merge.claims?.set(m.winner, { root: true, epoch: payload.winnerEpoch, at: this._now() });
+        else if (payload.disposition === 'not-root') { role.merge.claims?.set(m.winner, { root: false, epoch: 0, at: this._now() }); if (payload.held === 1) role.merge.yielded?.set(m.winner, this._now()); }
+      }
       this._mergeCloseCorr(role, corr);
       if (role.merge?.gate?.corr === corr) this._mergeGateClear(role, payload.disposition);
       // A winner that holds no claim is no candidate: drop the record so the
@@ -1232,11 +1300,16 @@ export const mergeMachineMethods = {
     }
     if (gateCorr === corr) this._mergeGateClear(role, 'completed');
     m.state = 'completed';
+    role.merge.stall = null;                                   // the round completed: no stall backoff is owed
     m.completedAt = stepAt;                                   // 4.159.0 (MC-1): the sweep bounds how long a completion waits for MERGE_CLOSED
     // THE CANDIDATE IS SPENT (4.159.0): the claim is W's. Every abort, refusal
     // and timeout already cleared the record; the completed merge did not, and
     // the record outlived the hold and the next promotion of this same role.
     role.merge.candidate = null;
+    // CROSSED OFFERS END AT THE ROLE CHANGE (two-roots): this node is no root
+    // now. An offer it made to any other winner is closed; a late answer under
+    // it is stale.
+    for (const [c2, m2] of [...(role.sync.openMerges || [])]) if (c2 !== corr && m2.state === 'offered') this._mergeCloseCorr(role, c2);
     // THE COMMIT GUARD (assumption 7): the synchronous run from the recheck to
     // the completed flip must not have been suspended past the lease. L cannot
     // prevent it and detects it only here, after the fact: the flip stands (the
@@ -1268,6 +1341,16 @@ export const mergeMachineMethods = {
     role.sync.openPulls.delete(corr);
     this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: role.epoch | 0 });
     this._log('info', 'merge-complete', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: subHex.slice(0, 10), held: p.held, sent: p.sent, sinceAckMs: this._now() - p.tS });
+    // THE LOSER HAS YIELDED (two-roots). It is no root now and it is holding
+    // toward this node. Any offer this node made to it in the other direction
+    // is void, and it is not nominated as a winner on distance until a hold
+    // has passed: moving a settled root nearer is a later, separate decision.
+    if (role.merge) {
+      role.merge.yielded?.set(subHex, this._now());
+      role.merge.claims?.set(subHex, { root: false, epoch: 0, at: this._now() });
+      if (role.merge.candidate && lc(role.merge.candidate.id) === subHex) role.merge.candidate = null;
+      for (const [c2, m2] of [...(role.sync.openMerges || [])]) if (m2.winner === subHex && m2.state === 'offered') { this._mergeCloseCorr(role, c2); this._log('info', 'merge-offer-void', { topic: idHex(role.topicId).slice(0, 12), corr: c2.slice(0, 8), winner: subHex.slice(0, 10), why: 'loser-yielded' }); }
+    }
     this._stagePromote(role, p, corr);   // 3b: no-op unless this round was staged
     return true;
   },
