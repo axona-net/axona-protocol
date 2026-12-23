@@ -505,6 +505,32 @@ console.log('\n[H] the last empty root gives up only to a successor that accepte
       start.aRoot === true && start.completing === true && during.aRoot === true && during.sent === start.sent + 4 && during.completing === true && lc2.aRole().epoch === during.aEpoch && !lc2.bRole()?.merge?.completing && merges(lc2) === sentAtStop && lc2.snap().aRoot === true && lc2.snap().bRoot === false,
       JSON.stringify({ start, during, sentAtStop, end: merges(lc2), completing: !!lc2.bRole()?.merge?.completing }));
   }
+  {
+    // ONE MERGE_CLOSED is lost (r6; Aster 3c399c68), distinct from losing every one.
+    let lostClosed = 0;
+    const oc = await mk('trow-h-sched-closed-once', (j) => j.type === 'pubsub:mergeclosed' && ++lostClosed === 1);
+    await oc.trigger();
+    const start = { ...oc.snap(), completing: !!oc.bRole()?.merge?.completing, sent: merges(oc), aEpoch: oc.aRole().epoch };
+    await tick(oc);
+    const one = { completing: !!oc.bRole()?.merge?.completing, sent: merges(oc), again: oc.rows(oc.A, 'merge-closed-again').length, stale: oc.rows(oc.A, 'merge-stale').length };
+    await tick(oc, 6);
+    check('H13 ONE MERGE_CLOSED is lost: the old root repeats its completion at the next tick; the successor recognises a round it already completed and answers MERGE_CLOSED again, applying nothing. The old root stops there: 2 completions in all, none in six further ticks (until r6: 159 stale repeats to the 800 s retention). Same root, same epoch',
+      lostClosed >= 1 && start.aRoot === true && start.completing === true && start.sent === 1 && one.completing === false && one.sent === 2 && one.again === 1 && one.stale === 0 && merges(oc) === 2 && oc.aRole().isRoot === true && oc.aRole().epoch === start.aEpoch && oc.A.am.axonRoles.get(oc.Lt.topicId).sync.closedRounds.size === 1,
+      JSON.stringify({ start, one, end: merges(oc) }));
+    // A repeat that is NOT exact (another node, another epoch) is still stale; and the memory is dropped at retention.
+    const corr = [...oc.aRole().sync.closedRounds.keys()][0];
+    const roundEpoch = oc.aRole().sync.closedRounds.get(corr).winnerEpoch;      // the epoch the round was completed under
+    const other = idHex(oc.lId ^ 0xffn).toLowerCase();
+    const r1 = oc.A.am._mergeCompleteOnSub(oc.aRole(), other, { via: [], merge: { corr, winner: oc.aHex, winnerEpoch: roundEpoch, loserEpoch: 6, hash: 'x' } });        // right round, WRONG node
+    const afterOther = oc.rows(oc.A, 'merge-closed-again').length;
+    const r2 = oc.A.am._mergeCompleteOnSub(oc.aRole(), oc.bHex, { via: [], merge: { corr, winner: oc.aHex, winnerEpoch: roundEpoch + 1, loserEpoch: 6, hash: 'x' } });   // right node, WRONG epoch
+    const afterEpoch = oc.rows(oc.A, 'merge-closed-again').length;
+    const r3 = oc.A.am._mergeCompleteOnSub(oc.aRole(), oc.bHex, { via: [], merge: { corr, winner: oc.aHex, winnerEpoch: roundEpoch, loserEpoch: 6, hash: 'x' } });       // control: the exact repeat
+    const againAfter = oc.rows(oc.A, 'merge-closed-again').length;
+    oc.fab.clock += 800_000; oc.A.am._mergeSweep(oc.fab.clock);
+    check('H14 the re-answer is exact and bounded: the round\'s id from ANOTHER node, or from the right node at another epoch, is stale and gets no answer, while the exact repeat is answered once more; the memory of the round is dropped at the record\'s retention',
+      r1 === false && afterOther === 1 && r2 === false && afterEpoch === 1 && r3 === false && againAfter === 2 && oc.aRole().sync.closedRounds.size === 0, JSON.stringify({ afterOther, afterEpoch, againAfter, left: oc.aRole().sync.closedRounds.size }));
+  }
   // THE LEGACY FALLBACK, separately: cutover OFF on the root, an offer that is never answered.
   const lf = await splitScene('trow-h-legacy', { wOpts: {}, lOpts: {} });
   lf.lRole.epoch = 6; lf.W.am.axonRoles.delete(lf.Lt.topicId); lf.W.am.saturated = () => false; lf.Ln.am.saturated = () => false;

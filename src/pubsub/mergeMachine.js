@@ -227,6 +227,7 @@ export const mergeMachineMethods = {
   _mergeSweep(now) {
     for (const role of this.axonRoles.values()) {
       this._mergePruneLearnt(role);
+      for (const [c, d] of role.sync?.closedRounds || []) if (now - d.at >= MERGE_RETENTION_MS) role.sync.closedRounds.delete(c);
       const g = role.merge?.gate;
       if (g && now - g.at >= MERGE_TIMEOUT_MS) this._mergeAbort(role, 'timeout', { boundMs: MERGE_TIMEOUT_MS });
       else if (g && now - (g.progressAt ?? g.at) >= MERGE_IDLE_MS && !role.sync.openMerges?.get(g.corr)?.deferred) {
@@ -1387,12 +1388,31 @@ export const mergeMachineMethods = {
     const corr = typeof b.corr === 'string' ? b.corr : null;
     const p = corr ? role.sync.openPulls.get(corr) : null;
     const selfHex = idHex(this.nodeId);
-    if (!p || p.state !== 'acked') { this._log('warn', 'merge-stale', { topic: idHex(role.topicId).slice(0, 12), corr: String(corr).slice(0, 8), why: p ? p.state : 'no-acked-record', from: subHex.slice(0, 10) }); return false; }
+    if (!p || p.state !== 'acked') {
+      // A ROUND THIS NODE ALREADY COMPLETED IS ANSWERED AGAIN, NOT APPLIED AGAIN
+      // (two-roots r6; Aster 3c399c68). MERGE_CLOSED was sent once, at the
+      // first completion, and the record was dropped with it. If that one
+      // frame was lost the loser kept repeating its completion, every copy
+      // read stale here and none was answered: 159 stale subscribes to the
+      // record's retention. The round's id and loser are kept for that
+      // retention, and an exact repeat gets MERGE_CLOSED again. Nothing else
+      // happens: no pins, no promotion, no yield recorded twice.
+      const done = corr ? role.sync.closedRounds?.get(corr) : null;
+      if (!p && done && done.loser === subHex && (b.winnerEpoch | 0) === done.winnerEpoch && lc(b.winner) === selfHex) {
+        done.again = (done.again | 0) + 1;
+        this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: done.winnerEpoch });
+        this._log('info', 'merge-closed-again', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: subHex.slice(0, 10), again: done.again });
+        return false;
+      }
+      this._log('warn', 'merge-stale', { topic: idHex(role.topicId).slice(0, 12), corr: String(corr).slice(0, 8), why: p ? p.state : 'no-acked-record', from: subHex.slice(0, 10) }); return false;
+    }
     const via = Array.isArray(payload.via) && payload.via.length ? lc(payload.via[0]) : null;
     const match = lc(b.winner) === selfHex && (b.winnerEpoch | 0) === (role.epoch | 0) && (b.loserEpoch | 0) === (p.loserEpoch | 0) && b.hash === p.hash && subHex === p.loser && (via === null || via === selfHex);
     if (!match || !p.full) { this._log('warn', 'merge-stale', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: p.full ? 'block-mismatch' : 'short-ack', from: subHex.slice(0, 10) }); return false; }
     this._mergeReleasePins(role, p, 'completed');                 // pinned entries become ordinary custody
     role.sync.openPulls.delete(corr);
+    // Bounded memory of completed rounds: at most 8, each for the record's retention (pruned in the sweep).
+    { const cr = (role.sync.closedRounds ||= new Map()); cr.set(corr, { loser: subHex, winnerEpoch: role.epoch | 0, at: this._now(), again: 0 }); while (cr.size > 8) cr.delete(cr.keys().next().value); }
     this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: role.epoch | 0 });
     this._log('info', 'merge-complete', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: subHex.slice(0, 10), held: p.held, sent: p.sent, sinceAckMs: this._now() - p.tS });
     // THE LOSER HAS YIELDED (two-roots). It is no root now and it is holding
