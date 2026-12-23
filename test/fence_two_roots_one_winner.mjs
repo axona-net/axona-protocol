@@ -528,7 +528,7 @@ console.log('\n[H] the last empty root gives up only to a successor that accepte
     const r3 = oc.A.am._mergeCompleteOnSub(oc.aRole(), oc.bHex, { via: [], merge: { corr, winner: oc.aHex, winnerEpoch: roundEpoch, loserEpoch: 6, hash: 'x' } });       // control: the exact repeat
     const againAfter = oc.rows(oc.A, 'merge-closed-again').length;
     oc.fab.clock += 800_000; oc.A.am._mergeSweep(oc.fab.clock);
-    check('H14 the re-answer is exact and bounded: the round\'s id from ANOTHER node, or from the right node at another epoch, is stale and gets no answer, while the exact repeat is answered once more; the memory of the round is dropped at the record\'s retention',
+    check('H14 the re-answer is a repeated CLOSURE REQUEST for a completed round, matched on round id, loser, winner and the winning epoch (the export hash and the loser epoch are NOT rechecked; it is not a claim of an identical export): the round\'s id from ANOTHER node, or from the right node at another epoch, is stale and gets no answer, while the matching repeat is answered once more; the memory of the round is dropped at the record\'s retention',
       r1 === false && afterOther === 1 && r2 === false && afterEpoch === 1 && r3 === false && againAfter === 2 && oc.aRole().sync.closedRounds.size === 0, JSON.stringify({ afterOther, afterEpoch, againAfter, left: oc.aRole().sync.closedRounds.size }));
   }
   // THE LEGACY FALLBACK, separately: cutover OFF on the root, an offer that is never answered.
@@ -773,6 +773,53 @@ const replay = (node, j) => node.handlers.get(j.type)({ ...j.payload }, { ...j.m
   const aged = { n: T2.aRole().merge.stall?.n, waitMs: T2.aRole().merge.stall.until - T2.fab.clock };
   check('T10 the stall backoff counts CONSECUTIVE stalls: an answer from that winner (here not-root) clears it, and a stall three hours after the last starts again at 15 s',
     one === 1 && cleared.stall === null && cleared.refused === 'not-root' && aged.n === 1 && aged.waitMs === 15_000, JSON.stringify({ one, cleared, aged }));
+}
+
+console.log('\n[M] what the measurement reads (r7; Aster 1e74603f, Orion 32c3799f)');
+{
+  // A several-frame hand-over, each pull delivered 7 s after the last, with a sweep every 5 s.
+  const S = await scene('trow-m-rows');
+  for (let k = 10; k < 16; k++) await S.stamp(S.W, k, 20_000);
+  const held = []; let through = false;
+  S.fab.tap = (j) => { if (j.type === 'pubsub:pullup' && !through) { held.push(j); return null; } return j; };
+  S.A.am._mergeCandidate(S.Lt.topicId, S.bHex, 6, 'beacon');
+  await S.fab.settle();
+  let steps = 0;
+  while (held.length && steps < 40) {
+    const j = held.shift(); steps++;
+    S.fab.clock += steps === 1 ? 1_000 : 7_000; S.A.am._mergeSweep(S.fab.clock); S.B.am._mergeSweep(S.fab.clock);
+    through = true; S.fab.queue.push(j); through = false;
+    await S.fab.settle();
+  }
+  const sent = S.rows(S.A, 'merge-frame'), applied = S.rows(S.B, 'merge-frame-applied'), sweepL = S.rows(S.A, 'merge-sweep'), sweepW = S.rows(S.B, 'merge-sweep');
+  const info = (n, ev) => n.logs.filter((l) => l.ev === `pubsub:${ev}`).every((l) => l.lvl === 'info');
+  check('M1 a several-frame hand-over leaves, at INFO level: one merge-frame row per frame at the sender and one merge-frame-applied row per frame at the winner, each with its own time and the wait before it; and one merge-sweep row per open round per sweep at EACH end, with the sweep\'s time, the last progress it read and the idle time it compared with the 30 s bound',
+    sent.length >= 3 && applied.length === sent.length && info(S.A, 'merge-frame') && info(S.B, 'merge-frame-applied') && info(S.A, 'merge-sweep') && info(S.B, 'merge-sweep')
+      && applied.every((l, i) => l.ctx.n === i + 1 && Number.isFinite(l.ctx.at) && Number.isFinite(l.ctx.sincePrevMs)) && applied.slice(1).every((l) => l.ctx.sincePrevMs === 7_000)
+      && sweepL.length >= 2 && sweepL.every((l) => l.ctx.side === 'loser' && l.ctx.boundMs === 30_000 && l.ctx.idleMs === l.ctx.at - l.ctx.progressAt)
+      && sweepW.length >= 2 && sweepW.every((l) => l.ctx.side === 'winner' && l.ctx.idleMs === l.ctx.at - l.ctx.progressAt) && applied.at(-1).ctx.more === false,
+    JSON.stringify({ sent: sent.length, applied: applied.map((l) => [l.ctx.n, l.ctx.sincePrevMs, l.ctx.more]), sweepL: sweepL.length, sweepW: sweepW.length }));
+  // THE SWEEP'S PHASE (Aster): the same 31 s gap is ended when a sweep falls at 30 s or later and survives when the sweeps fall at 29 s and 34 s.
+  const phase = async (name, sweepsAt) => {
+    const P = await scene(name);
+    for (let k = 10; k < 16; k++) await P.stamp(P.W, k, 20_000);
+    const hold = []; let pass = false;
+    P.fab.tap = (j) => { if (j.type === 'pubsub:pullup' && !pass) { hold.push(j); return null; } return j; };
+    P.A.am._mergeCandidate(P.Lt.topicId, P.bHex, 6, 'beacon'); await P.fab.settle();
+    const deliver = async () => { const j = hold.shift(); pass = true; P.fab.queue.push(j); pass = false; await P.fab.settle(); };
+    P.fab.clock += 1_000; await deliver();                         // the header pull
+    P.fab.clock += 1_000; await deliver();                         // data frame 1: the last progress before the gap
+    const t0 = P.fab.clock;
+    for (const s of sweepsAt) { P.fab.clock = t0 + s; P.A.am._mergeSweep(P.fab.clock); P.B.am._mergeSweep(P.fab.clock); await P.fab.settle(); }
+    P.fab.clock = t0 + 31_000;                                     // the next pull arrives 31 s after the last progress
+    while (hold.length) await deliver();
+    return { aRoot: P.aRole().isRoot, bRoot: P.bRole().isRoot, stalled: P.rows(P.A, 'merge-abort').filter((l) => l.ctx.why === 'stalled').length, steps: P.rows(P.A, 'merge-step5').length, lastIdle: P.rows(P.A, 'merge-sweep').at(-1)?.ctx.idleMs };
+  };
+  const cut = await phase('trow-m-phase-30', [30_000]);
+  const kept = await phase('trow-m-phase-29', [29_000]);
+  check('M2 the sweep\'s PHASE decides a 31 s gap: with a sweep at 30 s the round is ended as stalled and the old root keeps the root; with the sweep at 29 s (the next would fall at 34 s) the same gap completes and the root moves once. The merge-sweep row records the idle time each sweep saw (30,000 and 29,000 ms), which is what a measurement must report beside any gap',
+    cut.stalled === 1 && cut.aRoot === true && cut.steps === 0 && cut.lastIdle === 30_000 && kept.stalled === 0 && kept.aRoot === false && kept.bRoot === true && kept.steps === 1 && kept.lastIdle === 29_000,
+    JSON.stringify({ cut, kept }));
 }
 
 console.log(`\nfence_two_roots_one_winner: ${passed} passed, ${failed} failed`);

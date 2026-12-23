@@ -229,6 +229,12 @@ export const mergeMachineMethods = {
       this._mergePruneLearnt(role);
       for (const [c, d] of role.sync?.closedRounds || []) if (now - d.at >= MERGE_RETENTION_MS) role.sync.closedRounds.delete(c);
       const g = role.merge?.gate;
+      // WHAT THE SWEEP READ (two-roots r7, measurement; Aster 1e74603f). The
+      // bound is judged only here, once per tick, so a round's gap means
+      // nothing without the sweep times around it. One row per open round per
+      // sweep, at each end: this sweep's own time, the last progress it saw,
+      // and the idle time it compared with the bound.
+      if (g) this._log('info', 'merge-sweep', { topic: idHex(role.topicId).slice(0, 12), corr: String(g.corr).slice(0, 8), side: 'loser', at: now, progressAt: g.progressAt ?? g.at, idleMs: now - (g.progressAt ?? g.at), ageMs: now - g.at, boundMs: MERGE_IDLE_MS, deferred: !!role.sync.openMerges?.get(g.corr)?.deferred });
       if (g && now - g.at >= MERGE_TIMEOUT_MS) this._mergeAbort(role, 'timeout', { boundMs: MERGE_TIMEOUT_MS });
       else if (g && now - (g.progressAt ?? g.at) >= MERGE_IDLE_MS && !role.sync.openMerges?.get(g.corr)?.deferred) {
         // STALLED: no validated forward progress for MERGE_IDLE_MS. The round
@@ -299,6 +305,7 @@ export const mergeMachineMethods = {
         }
       }
       for (const [corr, p] of role.sync.openPulls || []) {
+        if (p.state === 'pulling') this._log('info', 'merge-sweep', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), side: 'winner', at: now, progressAt: p.progressAt ?? p.startedAt, idleMs: now - (p.progressAt ?? p.startedAt), ageMs: now - p.startedAt, boundMs: MERGE_IDLE_MS, framesIn: p.framesIn | 0 });
         if (p.state === 'acked' && now - p.tS >= MERGE_RETENTION_MS) {
           this._mergeReleasePins(role, p, 'retention-expired');
           role.sync.openPulls.delete(corr);
@@ -945,11 +952,12 @@ export const mergeMachineMethods = {
     const last = i > start ? cursorOf(items[i - 1].e) : want;
     m.lastCursorSent = last;
     if (!more) m.exportDone = true;
+    const sincePrevMs = role.merge?.gate?.corr === corr ? this._now() - (role.merge.gate.progressAt ?? role.merge.gate.at) : null;   // the wait this pull ended, read before the clock is reset
     if (role.merge?.gate?.corr === corr) role.merge.gate.progressAt = this._now();   // a pull at the EXPECTED cursor was answered: forward progress. A duplicate or invalid cursor returned above and does not reach this line
     const frame = { topicId: payload.topicId, corr, loserEpoch: role.epoch | 0, cursor: want, lastCursor: last, more, msgs, dels, slice };
     if (!more) frame.manifest = { bodies: m.manifest.bodies.length, dels: m.manifest.dels.length, hash: m.hash };
     this._emitReplayUp(idBig(requester), frame);
-    this._log('debug', 'merge-frame', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), msgs: msgs.length, dels: dels.length, more });
+    this._log('info', 'merge-frame', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), msgs: msgs.length, dels: dels.length, more, at: this._now(), sincePrevMs });   // info since r7: the measurement reads it
   },
 
   // ── step 3 (W): ingest a frame under corr; header admission; pins ──────
@@ -1104,6 +1112,9 @@ export const mergeMachineMethods = {
     if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;
     for (const id of inserted) p.added.add(id);                          // rollback ownership: completed, round-owned insertions only
     p.framesIn++; p.held += tally.held; p.sent += tally.sent;
+    // THE WINNER'S SIDE OF EVERY INTERVAL (r7, measurement): until r7 this clock
+    // moved with no row at all, so only the sender's half of a gap was visible.
+    this._log('info', 'merge-frame-applied', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), n: p.framesIn, more: !!payload.more, at: this._now(), sincePrevMs: this._now() - (p.progressAt ?? p.startedAt), msgs: Array.isArray(payload.msgs) ? payload.msgs.length : 0 });
     p.progressAt = this._now();                                            // a valid, applied frame is progress
     for (const s of tally.superseded || []) (p.superseded ||= new Map()).set(s.msgId, s.publishTs);   // 4.174.0: latest-only bodies covered, not cached
     if (!delsOk || tally.refused) { this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8) }); }
