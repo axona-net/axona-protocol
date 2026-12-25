@@ -54,7 +54,9 @@ async function offerAndTimeOut(ctx, epoch) {
 async function run(N) {
   const ctx = makeManagerAt(L.self, { extra: { cutover: true } });
   const { role } = await rootWithBodies(ctx, L, 2);
+  const offeredAt = ctx.clock.t;
   const first = await offerAndTimeOut(ctx, 3);
+  const closedAt = ctx.clock.t;                                        // the sweep that timed the FIRST offer out closed its round here
   for (let i = 0; i < N; i++) await offerAndTimeOut(ctx, 3);
   const corr = first.payload.corr;
   const before = { stale: log(ctx, 'merge-stale').length, cut: log(ctx, 'merge-cut').length };
@@ -63,7 +65,7 @@ async function run(N) {
   const stale = log(ctx, 'merge-stale').slice(before.stale);
   return { N, offersMade: offers(ctx).length, timeouts: log(ctx, 'merge-offer-timeout').length, closed: role.merge?.closedCorrs?.size ?? 0, stillKnownClosed: role.merge?.closedCorrs?.has(corr) === true,
     staleWhy: stale.map((l) => l.ctx.why), cut: log(ctx, 'merge-cut').length - before.cut, bound: role.sync.openMerges.get(corr)?.state ?? null, gated: !!role.merge?.gate, isRoot: role.isRoot === true,
-    ageMs: ctx.clock.t - 1_000_000 };
+    sinceOfferMs: ctx.clock.t - offeredAt, sinceCloseMs: ctx.clock.t - closedAt };
 }
 const refused = (r) => r.cut === 0 && r.gated === false && r.staleWhy.includes('closed-corr') && r.isRoot;
 for (const [i, N] of [[1, 0], [2, 63]]) {
@@ -72,7 +74,7 @@ for (const [i, N] of [[1, 0], [2, 63]]) {
 }
 for (const [i, N] of [[3, 64], [4, 65]]) {
   const r = await run(N);
-  check(`${i} N = ${N}: WANTED refused. TODAY (the defect) the round id has left the 64-entry memory, the pull is taken as a fresh one, and L cuts, binds and gates on a round it closed ${Math.round(r.ageMs / 1000)} s of fixture clock ago`, r.offersMade === N + 1 && refused(r),
+  check(`${i} N = ${N}: WANTED refused. TODAY (the defect) the round id has left the 64-entry memory, the pull is taken as a fresh one, and L cuts, binds and gates on a round it offered ${Math.round(r.sinceOfferMs / 1000)} s and CLOSED ${Math.round(r.sinceCloseMs / 1000)} s of fixture clock ago`, r.offersMade === N + 1 && refused(r),
     'observed: ' + JSON.stringify({ stillKnownClosed: r.stillKnownClosed, closed: r.closed, staleWhy: r.staleWhy, cut: r.cut, bound: r.bound, gated: r.gated }));
 }
 { // 5: the case that must stay as it is
