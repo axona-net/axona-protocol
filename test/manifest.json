@@ -1577,6 +1577,11 @@
       "note": "dual-root 4(d) d3: nothing stale moves a claim or opens a record — an ack under another corr, a stale loserEpoch, another winner or another winnerEpoch is merge-stale with L still root and the round still bound; a PULLUP under an unknown corr from a non-winning claim opens no record; one from a winning claim opens a record without an offer and binds. Mutant: drop the six-field match -> 1-4 fail."
     },
     {
+      "file": "fence_merge_stale_pull_age.mjs",
+      "class": "default",
+      "note": "2026-12-24 #council: a pull for a round the loser offered and closed long ago is stale however many rounds came since. The round id carries its offer's millisecond on the offerer's clock; with no record, an id older than MERGE_OFFER_TIMEOUT_MS (or ahead of the clock by more than the allowance) is merge-stale closed-corr by age. 0 and 63 later rounds: refused from the 64-entry set; 64 and 65: refused by age; an id with no time still binds from a winning claim; forgotten-but-inside-the-window binds, one ms past it does not. Mutant: delete the issuedAt block in _mergeAnswerPull -> 3, 4, 6, 7 fail."
+    },
+    {
       "file": "fence_merge_cursor_invalid.mjs",
       "class": "default",
       "note": "dual-root 4(d) d3, the cursor: a PULLUP whose cursor is not lastCursorSent is merge-cursor-invalid and answered with no frame; the correct cursor is answered; an entry the TTL expired out of the live cache mid-merge is still in the frame (the export is the snapshot fixed at the cut); the frame's lastCursor is the (publishTs, msgId) pair of the last entry sent. Mutant: answer a wrong cursor anyway -> 1; export from the live cache -> 3."
