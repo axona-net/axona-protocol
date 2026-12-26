@@ -76,7 +76,7 @@ function pair({ tId = SELF, bId = NODE(2), withhold = null, silent = false, neig
 const FRAME = { discovery: ['pullup', 'T', 'B'], receipt: ['replayup', 'B', 'T'], reappointment: ['replicate', 'T', 'B'], notice: ['topicterminated', 'T', 'B'] };
 const is = (w, [type, from, to]) => w.type === type && w.from === from && w.to === to;
 
-async function scene(name, { topic, tId, bId, rOld, tomb = false, msgs = [], without = null, lose = Infinity, silent = false, neighbors = true }) {
+async function scene(name, { topic, tId, bId, rOld, tomb = false, msgs = [], without = null, lose = Infinity, silent = false, neighbors = true, inject = null }) {
   const th = idHex(topic), mine = (x) => x.payload?.topicId === th;
   // `lose`: only the FIRST n matching frames are withheld, and every later one is delivered (Aster d8f1d580)
   let lost = 0;
@@ -91,10 +91,11 @@ async function scene(name, { topic, tId, bId, rOld, tomb = false, msgs = [], wit
   // after it. A loop of awaits that never reaches the event loop leaves that queue unrun, and an answer that was sent then
   // reads as an answer that was ignored. After each node's tick: a macrotask, then both ingest queues run dry.
   const settle = async () => { for (let i = 0; i < 3; i++) { await new Promise((r) => setImmediate(r)); await B.am._ingestIdle(); await T.am._ingestIdle(); } };
-  const tHex = lc(idHex(T.self)), births = [], first = {}, gaps = [], deadGaps = []; let wasRoot = false, endAt = null, tombKeys = null;
+  const tHex = lc(idHex(T.self)), births = [], first = {}, gaps = [], deadGaps = []; let wasRoot = false, endAt = null, tombKeys = null, newSeen = false, newAtRoot = false, newLostAt = null;
   const mark = (k, at) => { if (first[k] === undefined) first[k] = at / 1000; };
   for (let at = 0; at <= END; at += TICK) {
     clock.t = T0 + at;
+    if (inject && at === inject.atS * 1000) await inject.fn({ B, T, topic, rOld, clock });   // a late delivery to the backup, before this tick
     await B.tick(); await settle(); await T.tick(); await settle();
     const tr = T.role(topic), br = B.role(topic), isRoot = tr?.isRoot === true;
     if (isRoot && !wasRoot) births.push(at / 1000);
@@ -108,10 +109,13 @@ async function scene(name, { topic, tId, bId, rOld, tomb = false, msgs = [], wit
     // THE SPECIFIC LIVE DELETION (Aster d8f1d580): the record of 'dead', not yet expired, at T or at B. Any other cache entry does not count.
     const live = (r) => { const tb = r?.tombstones.get('dead'); const exp = tb ? (tb.expiresAt ?? tb.exp ?? tb.expires ?? null) : null; if (tb && tombKeys === null) tombKeys = Object.keys(tb).join(','); return !!tb && (exp === null || exp > clock.t); };
     if (tomb && endAt === null && !live(tr) && !live(br)) deadGaps.push(at / 1000);
+    // a SECOND deletion, 'new', from the tick it exists: is it held live by anyone, and by the root?
+    const liveNew = (r) => { const tb = r?.tombstones.get('new'); return !!tb && (tb.exp == null || tb.exp > clock.t); };
+    if (liveNew(br) || liveNew(tr)) { newSeen = true; if (liveNew(tr)) newAtRoot = true; } else if (newSeen && newLostAt === null) newLostAt = at / 1000;
   }
   const frames = {}; for (const [k, f] of Object.entries(FRAME)) { const all = w.wire.filter((x) => mine(x) && is(x, f)); frames[k] = { sent: all.length, withheld: all.filter((x) => x.withheld).length, firstS: all.length ? (all[0].at - T0) / 1000 : null }; }
   const end = B.role(topic), te = T.role(topic);
-  const out = { start, frames, first, rootBornAtS: births, bothGoneAtS: endAt, recordHeldByNobodyAtS: gaps.slice(0, 6), gapTicks: gaps.length, deadGapTicks: deadGaps.length, tombKeys,
+  const out = { start, frames, first, rootBornAtS: births, bothGoneAtS: endAt, recordHeldByNobodyAtS: gaps.slice(0, 6), gapTicks: gaps.length, deadGapTicks: deadGaps.length, tombKeys, newSeen, newAtRoot, newLostAtS: newLostAt, endBtombs: [...(B.role(topic)?.tombstones.keys() ?? [])],
     delivered: Object.fromEntries(Object.entries(FRAME).map(([k, f]) => { const x = w.wire.find((y) => mine(y) && is(y, f) && !y.withheld); return [k, x ? (x.at - T0) / 1000 : null]; })),
     subsFromB: w.wire.filter((x) => mine(x) && x.type === 'sub' && x.from === 'B').length,
     ignoredAtB: B.log('terminated-ignored').map((r) => r.ctx.why).reduce((m, k) => (m[k] = (m[k] || 0) + 1, m), {}),
@@ -179,6 +183,18 @@ check('T4 SILENT LOSS IS ITS OWN CASE AND GIVES THE SAME ANSWERS HERE: a notice 
 const everyDel = [ALL, noDisc, noRcpt, noAppt, noNote, quiet, quiet1, alone, ...Object.values(lossy)];
 check(`T5 THE SPECIFIC LIVE DELETION (must stay true under any fix): in all ${everyDel.length} deletion scenes, at every tick before both roles are gone, the record of the one killed message, not yet expired, is held by the root or by the backup. Counted by that record, not by any cache entry`,
   everyDel.length === 20 && everyDel.every((o) => o.deadGapTicks === 0 && o.tombKeys !== null && o.tombKeys.split(',').includes('exp')), J(everyDel.map((o) => o.deadGapTicks)));
+
+// ── REVISION 2 (Aster 28cb2a70): a deletion the new root never held must not be dropped on that root's notice ──
+const lateDel = (issuedAt) => async ({ B, topic, rOld }) => { await replicate({ am: B.am, self: B.self }, topic, rOld, { gen: gen(rOld, 1), issuedAt, dels: [{ del: true, msgId: 'new', killTs: T0 + 1, signer: null, seq: 2, publishTs: T0 }] }); };
+const late170 = await scene('L170 a second deletion reaches the backup at 170 s, after its answer', { ...base(tk++), neighbors: false, inject: { atS: 170, fn: lateDel(T0 + 170_000) } });
+const late30 = await scene('L30 a second deletion reaches the backup at 30 s, same appointment', { ...base(tk++), neighbors: false, inject: { atS: 30, fn: lateDel(T0 + 30_000) } });
+const falseRcpt = await scene('FR every answer reported consumed and never delivered', { ...base(tk++), neighbors: false, without: 'receipt', silent: true });
+check('G1 [A] A DELETION THE ROOT NEVER HELD IS NOT DROPPED ON ITS NOTICE: the backup answers with \'dead\', then receives a second deletion \'new\' at 170 s. The root that ends at 185 s held only \'dead\'. \'new\' is never without a holder: it stays at the backup when the first root ends, a SECOND root takes it, and it goes with that one. (\'dead\' ended with the first root, which held it: one record, one generation.)',
+  late170.newSeen === true && late170.newAtRoot === true && (late170.newLostAtS === null || (late170.bothGoneAtS !== null && late170.newLostAtS >= late170.bothGoneAtS - 15)) && late170.rootBornAtS.length === 2 && late170.endB.held === false, J([late170.newAtRoot, late170.newLostAtS, late170.rootBornAtS, late170.bothGoneAtS, late170.endBtombs]));
+check('G2 [A] THE SAME FOR A DELETION THAT ARRIVES EARLY, UNDER THE SAME APPOINTMENT: \'new\' reaches the backup at 30 s, after the root stopped asking. It is at a root before it is dropped anywhere',
+  late30.newSeen === true && late30.newAtRoot === true && (late30.newLostAtS === null || (late30.bothGoneAtS !== null && late30.newLostAtS >= late30.bothGoneAtS - 15)), J([late30.newAtRoot, late30.newLostAtS, late30.rootBornAtS, late30.bothGoneAtS, late30.endBtombs]));
+check('G3 [A] A FALSE RECEIPT MOVES NOTHING: every answer is reported consumed and none is delivered. The root never holds \'dead\', its notice covers nothing, and the backup keeps \'dead\' at every tick for ten minutes',
+  falseRcpt.first.TholdsRecord === undefined && falseRcpt.deadGapTicks === 0 && falseRcpt.endB.tombs === 1, tail(falseRcpt));
 
 // ── THE FIX (fix/obligation-loop): what must now END ──
 const ends = (o) => o.rootBornAtS.length === 1 && o.bothGoneAtS !== null && o.bothGoneAtS <= 205 && o.endB.held === false && o.endT.held === false;

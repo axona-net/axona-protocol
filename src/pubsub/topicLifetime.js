@@ -67,7 +67,7 @@
 // =====================================================================
 
 import {
-  T, STANDBY_LEASE_MS, APPOINTMENT_DELAY_MS, APPOINTMENT_SKEW_MS, LEFT_RECORD_MAX,
+  T, STANDBY_LEASE_MS, APPOINTMENT_DELAY_MS, APPOINTMENT_SKEW_MS, LEFT_RECORD_MAX, TERMINATE_COVERS_MAX,
   TOPIC_TERMINATE_TRIES, APP_DEDUP_MAX,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
@@ -241,7 +241,7 @@ export const topicLifetimeMethods = {
       const principal = role.backupOf;
       this._leftWrite(t, { rootId: role.standbyGen?.root ?? principal, epoch: role.standbyGen?.epoch ?? 0, upstream: principal, why: 'lease-lapsed' });
       this._rootClaim.retireBackup(t, role, 'lease-lapsed');
-      role.standbyGen = null;
+      role.standbyGen = null; role.handedTo = null;
       this._standbyLapsed++;
       this._log('info', 'standby-lapsed', { topic: idHex(t).slice(0, 12), ageMs: age, seats: role.subscribers.size, reader: this.mySubscriptions.has(t) });
       // The role now stands or falls on what it still is (a reader seat, a
@@ -292,7 +292,11 @@ export const topicLifetimeMethods = {
       this._log('info', 'topic-terminated', { topic: idHex(t).slice(0, 12), sends: d.sends, tombstonesDropped: tombs, heldMs: now - d.at });
       return;
     }
-    const payload = { topicId: idHex(t), from: idHex(this.nodeId), gen: this._genOf(role) };
+    // COVERAGE (obligation hand-over, revision 2; Aster 28cb2a70). The notice LISTS the deletion records this generation
+    // holds as it ends: [msgId, killTs]. A backup that handed its records to this generation ends only the ones listed
+    // here. Consumed is not installed, and what reached the backup after its answer was never here at all.
+    const covers = []; for (const [id, tb] of role.tombstones) { if (covers.length >= TERMINATE_COVERS_MAX) break; covers.push([id, Number.isFinite(tb?.killTs) ? tb.killTs : 0]); }
+    const payload = { topicId: idHex(t), from: idHex(this.nodeId), gen: this._genOf(role), covers };
     for (const h of targets) { try { this._route(idBig(h), T.TOPIC_TERMINATED, { ...payload }); } catch { /* best-effort; the seat lease bounds a miss */ } }
     d.sends++;
     this._log('info', 'topic-terminated-sent', { topic: idHex(t).slice(0, 12), round: d.sends, targets: targets.size });
@@ -329,8 +333,19 @@ export const topicLifetimeMethods = {
     const attachmentMatch = att ? this._sameGen(att, gen) : ((up !== null && (up === gen.root || up === from)) || (!role && up === null));
     // The hand-over: no body here, and the generation that is ending is the one that took this backup's whole answer.
     const handedOver = hasAppointment && !appointmentMatch && role.cache.length === 0 && !!role.handedTo && this._sameGen(role.handedTo, gen) && from === gen.root;
-    if (handedOver) this._log('info', 'obligation-ended-with-heir', { topic, heir: gen.root.slice(0, 10), epoch: gen.epoch, tombstones: role.tombstones.size });
-    if (!appointmentMatch && !attachmentMatch && !handedOver) { this._log('info', 'terminated-ignored', { topic, why: 'foreign-generation', from: from ? from.slice(0, 10) : null, gen: gen.root.slice(0, 10) }); return 'consumed'; }
+    let endsWithHeir = false;
+    if (handedOver) {
+      // Only what the heir LISTS, and only at a kill time not older than the one held here. Everything else stays, with
+      // the appointment and its election duty. The mark is spent either way: a later root must ask again.
+      const cov = new Map(); for (const c of (Array.isArray(payload.covers) ? payload.covers : [])) { if (Array.isArray(c) && typeof c[0] === 'string' && Number.isFinite(c[1])) cov.set(c[0], Math.max(cov.get(c[0]) ?? -Infinity, c[1])); }
+      let ended = 0, kept = 0;
+      for (const [id, tb] of [...role.tombstones]) { const k = Number.isFinite(tb?.killTs) ? tb.killTs : 0; if (cov.has(id) && cov.get(id) >= k) { role.tombstones.delete(id); ended++; } else kept++; }
+      role.handedTo = null;
+      endsWithHeir = kept === 0 && ended > 0;
+      this._log('info', endsWithHeir ? 'obligation-ended-with-heir' : 'obligation-partly-covered', { topic, heir: gen.root.slice(0, 10), epoch: gen.epoch, ended, kept, listed: cov.size });
+      if (!endsWithHeir && !appointmentMatch && !attachmentMatch) return 'consumed';
+    }
+    if (!appointmentMatch && !attachmentMatch && !endsWithHeir) { this._log('info', 'terminated-ignored', { topic, why: 'foreign-generation', from: from ? from.slice(0, 10) : null, gen: gen.root.slice(0, 10) }); return 'consumed'; }
     // 4.5: a backup holding a body the root lacks does NOT obey — the root's
     // cache was empty, so any body here is one it lacks — and elects by 4.4(1).
     if (appointmentMatch && role.cache.length > 0) { this._log('info', 'terminated-ignored', { topic, why: 'holds-body', bodies: role.cache.length }); return 'consumed'; }
@@ -353,10 +368,10 @@ export const topicLifetimeMethods = {
       }
       return n;
     };
-    if (appointmentMatch || handedOver) {
+    if (appointmentMatch || endsWithHeir) {
       const ownerGen = role.standbyGen ? { ...role.standbyGen } : null;
       this._rootClaim.retireBackup(t, role, 'terminated');
-      role.standbyGen = null;
+      role.standbyGen = null; role.handedTo = null;
       tombs += dropOwned(ownerGen);
     }
     if (attachmentMatch) {

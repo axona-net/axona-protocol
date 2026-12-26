@@ -1777,6 +1777,11 @@
       "note": "Topic Lifetime 4.3/4.5 (axona-docs 11288d7; David 'Build' 2026-10-20): demand counted once (standby 0, child n, bare 1; only demand stamps lastDemandAt); a root with no body and no demand dismantles after one DROP window — dismantling installed before the first TOPIC_TERMINATED, three rounds to seats ∪ replicas, the role goes on the tick after, tombstones with it; what holds it open (a renewing seat, a body, local intent, a lease, open custody) and what does not (tombstones); a write before the install cancels, after it is refused at the cut; a dismantling root refuses seats and the next renewal forms epoch+1; receipt at a backup (drops; holds-body does not obey), a child (forwards then retires), a reader (one terminated row, subscription ENDS); generation binding; unarmed = consumed without effect. 48 checks; 4.117.0."
     },
     {
+      "file": "fence_obligation_handover.mjs",
+      "class": "default",
+      "note": "Obligation hand-over (David 'Fix obligation loop now' 2026-12-26; Aster 28cb2a70, b126d662; Orion 7fc8d456): a deletion-only backup ends its records on a TOPIC_TERMINATED from the ONE generation whose pull it answered, and only the records that notice lists at a kill time not older than its own; anything else stays with the appointment; the mark is spent by any notice from that generation and by a new appointment."
+    },
+    {
       "file": "fence_standby_lease.mjs",
       "class": "default",
       "note": "Topic Lifetime 4.1/4.2/4.4: a standby appointment is a lease on the root's REPLICATE (L = DROP_MS); the backup's own SUB never moves lastReplicaAt; an empty backup lapses with no election and no further SUB; a lapse ends the appointment and nothing else (a body or tombstone keeps the 4.94.0 election path, a reader keeps its seat); the grant rule (apparent age ≤ D + S = 75 s; Aster's 181 s traces perfect and skewed); LEFT record refuses only the generation it names; a wall-clock jump beyond S holds grants for one D; a generation-less grant renews only from the current principal and never creates a role; armed REPLICATE carries gen + issuedAt, unarmed carries neither and never lapses. 38 checks."

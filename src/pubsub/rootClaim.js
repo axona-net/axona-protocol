@@ -458,7 +458,7 @@ export class RootClaim {
     role.lastReplicaAt = m._now();
     // Topic Lifetime 4.1: the appointment names its generation when the grant
     // carried one; a legacy grant leaves the last known generation in place.
-    if (gen && typeof gen.root === 'string') role.standbyGen = { root: lc(gen.root), epoch: Number.isInteger(gen.epoch) ? gen.epoch : 0 };
+    if (gen && typeof gen.root === 'string') { const nx = { root: lc(gen.root), epoch: Number.isInteger(gen.epoch) ? gen.epoch : 0 }; if (!role.standbyGen || role.standbyGen.root !== nx.root || role.standbyGen.epoch !== nx.epoch) role.handedTo = null; role.standbyGen = nx; }   // a NEW appointment spends any hand-over mark (Orion 7fc8d456)
     if (Number.isFinite(issuedAt)) role.standbyIssuedAt = issuedAt;   // the grant's own stamp: a later grant must not be older (TL-B10)
     m._backupTopics.add(topicBig);
     if (entering || rePrincipaled) {
