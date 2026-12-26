@@ -732,7 +732,10 @@ export const mergeMachineMethods = {
       const issuedAt = corrIssuedAt(corr);
       if (issuedAt !== null) {
         const ageMs = this._now() - issuedAt;
-        if (ageMs > MERGE_OFFER_TIMEOUT_MS || ageMs < -FUTURE_TOLERANCE_MS) { this._log('warn', 'merge-stale', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why: 'closed-corr', by: 'age', ageMs, from: requester.slice(0, 10) }); return; }
+        // >= : the sweep closes an offer AT the timeout (its test is >=), so an id of exactly that age is closed too
+        // (Aster 53673362). This bounds a round's age on THIS node's own clock, the offerer's. It is not proof that an
+        // offer is open, and a backward step of this clock can make a forgotten round look young.
+        if (ageMs >= MERGE_OFFER_TIMEOUT_MS || ageMs < -FUTURE_TOLERANCE_MS) { this._log('warn', 'merge-stale', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8), why: 'closed-corr', by: 'age', ageMs, from: requester.slice(0, 10) }); return; }
       }
       // No offer of ours: open the record only when the requester's claim wins
       // over L's own under the relation; anything else is stale.

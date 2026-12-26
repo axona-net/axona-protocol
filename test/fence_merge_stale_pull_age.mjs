@@ -111,10 +111,10 @@ async function forgotten(dt) {
   return { dt, stamp: corrIssuedAt(corr), at, corr, cut: log(ctx, 'merge-cut').length, state: role.sync.openMerges.get(corr)?.state ?? null, why: stale.map((l) => l.ctx.why), byAge: stale.some((l) => l.ctx.by === 'age'), ageMs: stale.find((l) => l.ctx.by === 'age')?.ctx.ageMs ?? null, isRoot: role.isRoot === true };
 }
 { // 6: the boundary
-  const at = await forgotten(MERGE_OFFER_TIMEOUT_MS), past = await forgotten(MERGE_OFFER_TIMEOUT_MS + 1), prompt = await forgotten(200);
-  check(`6 THE BOUNDARY, WITH THE ROUND FORGOTTEN: L holds no record of its offer and nothing in the closed set. A pull 200 ms after the offer binds, and so does one at exactly ${MERGE_OFFER_TIMEOUT_MS} ms (forgotten is not expired). One millisecond later it is stale as closed-corr by age, with the age in the row, no cut, no record, L still root`,
-    prompt.cut === 1 && prompt.state === 'bound' && at.cut === 1 && at.state === 'bound' && past.cut === 0 && past.state === null && past.byAge === true && past.ageMs === MERGE_OFFER_TIMEOUT_MS + 1 && past.why.includes('closed-corr') && past.isRoot,
-    JSON.stringify({ prompt: [prompt.cut, prompt.state, prompt.why], at: [at.cut, at.state, at.why], past: [past.cut, past.state, past.why, past.ageMs] }));
+  const before = await forgotten(MERGE_OFFER_TIMEOUT_MS - 1), past = await forgotten(MERGE_OFFER_TIMEOUT_MS), prompt = await forgotten(200);
+  check(`6 THE BOUNDARY, WITH THE ROUND FORGOTTEN: L holds no record of its offer and nothing in the closed set. A pull 200 ms after the offer binds, and so does one at ${MERGE_OFFER_TIMEOUT_MS - 1} ms (forgotten is not expired). At exactly ${MERGE_OFFER_TIMEOUT_MS} ms, the age at which the sweep closes an offer, it is stale as closed-corr by age, with the age in the row, no cut, no record, L still root`,
+    prompt.cut === 1 && prompt.state === 'bound' && before.cut === 1 && before.state === 'bound' && past.cut === 0 && past.state === null && past.byAge === true && past.ageMs === MERGE_OFFER_TIMEOUT_MS && past.why.includes('closed-corr') && past.isRoot,
+    JSON.stringify({ prompt: [prompt.cut, prompt.state, prompt.why], before: [before.cut, before.state, before.why], past: [past.cut, past.state, past.why, past.ageMs] }));
 }
 { // 7: the clock went back
   const far = await forgotten(-(FUTURE_TOLERANCE_MS + 1)), near = await forgotten(-FUTURE_TOLERANCE_MS);
