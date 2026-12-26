@@ -72,10 +72,13 @@ async function scene(name, topic, { tomb = false, body = false, replicaNeighbors
   if (body) { r0.cache.push({ msgId: 'b1', publishTs: T0, json: '{}', bytes: 80 }); r0.cacheIds.add('b1'); }
   const start = { lastTs: r0?.lastTs ?? null, backupOf: r0?.backupOf ? String(r0.backupOf).slice(0, 10) : null, cache: r0?.cache.length ?? null, tombs: r0?.tombstones.size ?? null };
   w.wire.length = 0;
+  // The world yields (found 2026-12-26 with probe_renewal_stages): the kernel ingests inline only inside a short slice of real
+  // time, then queues, and a queue needs the event loop. After each node's tick: a macrotask, then both ingest queues run dry.
+  const settle = async () => { for (let i = 0; i < 3; i++) { await new Promise((r) => setImmediate(r)); await B.am._ingestIdle(); await T.am._ingestIdle(); } };
   const births = [], snap = {}; let wasRoot = false;
   for (let at = 0; at <= END; at += TICK) {
     clock.t = T0 + at;
-    await B.tick(); await T.tick();
+    await B.tick(); await settle(); await T.tick(); await settle();
     const isRoot = T.role(topic)?.isRoot === true;
     if (isRoot && !wasRoot) births.push(at / 1000);
     wasRoot = isRoot;
@@ -113,7 +116,7 @@ check('E CONTROL: a backup holding nothing lapses, stops asking, and its role is
 check('D1 THE LOOP, WITH EVERY REPLY PROMPT (the defect shown): the terminal node roots the deletion-only topic MORE THAN ONCE in ten minutes, each root empty, each terminating; the backup is still asking at the end', D.rootBornAtS.length >= 2 && D.subsFromB > E.subsFromB && D.endB.held === true, JSON.stringify({ births: D.rootBornAtS, subs: D.subsFromB }));
 check('D2 DELETION CUSTODY IS KEPT THROUGHOUT (must stay true under any fix): at 600 s the backup still holds its deletion record and has not been made to drop the role by a new root\'s notice', D.endB.held === true && D.endB.tombs === 1, JSON.stringify(D.endB));
 check('D3 NO PULL IS TRIGGERED for a deletion-only holder: the terminal root sends no PULLUP and the backup sends no REPLAYUP, so the root never learns of the deletion', D.pullupFromT === 0 && D.replayupFromB === 0, JSON.stringify({ pullup: D.pullupFromT, replayup: D.replayupFromB }));
-check('Dr WHEN THE TERMINAL ROOT MAY TAKE THE BACKUP AS ITS REPLICA, THERE IS NO LOOP AND NO DELETION RECORD LEFT (observed; whether intended is NOT read): the root replicates to the backup, the backup re-principals to it, the root pulls and holds the deletion record (1 at 100 s and at 180 s), terminates the topic at 185 s with that record in hand, the backup obeys, and at 300 s neither node holds the topic or the record. One birth', Dr.rootBornAtS.length === 1 && Dr.replicateTtoB >= 1 && Dr.snap['180s'].Ttombs === 1 && Dr.snap['300s'].Ttombs === null && Dr.snap['300s'].Btombs === null && Dr.endB.held === false && Dr.endT.held === false, JSON.stringify({ births: Dr.rootBornAtS, snap: Dr.snap, endB: Dr.endB, endT: Dr.endT }));
+check('Dr WHEN THE TERMINAL ROOT MAY TAKE THE BACKUP AS ITS REPLICA, THERE IS NO LOOP AND NO DELETION RECORD LEFT (the designed end: topicLifetime rule 4.5, a deletion record does not hold a topic open; the root pulls through its empty-root probe, not through replica adoption): the root replicates to the backup, the backup re-principals to it, the root pulls and holds the deletion record (1 at 100 s and at 180 s), terminates the topic at 185 s with that record in hand, the backup obeys, and at 300 s neither node holds the topic or the record. One birth', Dr.rootBornAtS.length === 1 && Dr.replicateTtoB >= 1 && Dr.snap['180s'].Ttombs === 1 && Dr.snap['300s'].Ttombs === null && Dr.snap['300s'].Btombs === null && Dr.endB.held === false && Dr.endT.held === false, JSON.stringify({ births: Dr.rootBornAtS, snap: Dr.snap, endB: Dr.endB, endT: Dr.endT }));
 check('M IS NOT ASTER\'S BODY CASE: the body here is unsigned, the root refuses every answer (drop-bad-replayup), and so it shows something else: a backup holding a body the root will not take makes the same loop, with a pull and an answer on every tick. Births more than one, the root empty at the end, the backup still holding its body', M.rootBornAtS.length >= 2 && M.pullupFromT > 100 && M.replayupFromB > 100 && M.endT.cache === 0 && M.endB.cache === 1, JSON.stringify({ pullup: M.pullupFromT, replayup: M.replayupFromB, endT: M.endT, endB: M.endB, births: M.rootBornAtS }));
 console.log(`\nprobe_renewal_wired: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
