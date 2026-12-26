@@ -39,7 +39,7 @@ let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { const b = !!ok; console.log(`  ${b ? '✓' : '✗'} ${label}${b ? '' : ' ' + String(extra)}`); b ? passed++ : failed++; };
 const TICK = 5_000, END = 600_000;
 
-function pair({ tId = SELF, bId = NODE(2), withhold = null, silent = false } = {}) {
+function pair({ tId = SELF, bId = NODE(2), withhold = null, silent = false, neighbors = true } = {}) {
   const clock = { t: T0 }, nodes = new Map(), wire = [];
   const closest = (target) => [...nodes.keys()].sort((a, b) => ((a ^ target) < (b ^ target) ? -1 : 1))[0];
   const mk = (self, name) => {
@@ -61,7 +61,7 @@ function pair({ tId = SELF, bId = NODE(2), withhold = null, silent = false } = {
       getSelfId: () => self,
       onRoutedMessage: (type, h) => handlers.set(type, h), onDirectMessage() {},
       neighbors: () => [], bridgeId: () => null,
-      findKClosest: async (target, k = 3) => [...nodes.keys()].sort((a, b) => ((a ^ target) < (b ^ target) ? -1 : 1)).slice(0, k).map(idHex),
+      findKClosest: async (target, k = 3) => (neighbors ? [...nodes.keys()] : [self]).sort((a, b) => ((a ^ target) < (b ^ target) ? -1 : 1)).slice(0, k).map(idHex),
       isTransit: () => false, isIntroduction: () => false, introductionIds: () => [], servingCapable: () => true,
     };
     const am = new AxonaManager({ dht: sealTestDht(dht), topicLifetime: true, rootReplicas: 2, emitLog: (lvl, ev, ctx) => rows.push({ event: String(ev).replace(/^pubsub:/, ''), ctx, at: clock.t }) });
@@ -76,11 +76,11 @@ function pair({ tId = SELF, bId = NODE(2), withhold = null, silent = false } = {
 const FRAME = { discovery: ['pullup', 'T', 'B'], receipt: ['replayup', 'B', 'T'], reappointment: ['replicate', 'T', 'B'], notice: ['topicterminated', 'T', 'B'] };
 const is = (w, [type, from, to]) => w.type === type && w.from === from && w.to === to;
 
-async function scene(name, { topic, tId, bId, rOld, tomb = false, msgs = [], without = null, lose = Infinity, silent = false }) {
+async function scene(name, { topic, tId, bId, rOld, tomb = false, msgs = [], without = null, lose = Infinity, silent = false, neighbors = true }) {
   const th = idHex(topic), mine = (x) => x.payload?.topicId === th;
   // `lose`: only the FIRST n matching frames are withheld, and every later one is delivered (Aster d8f1d580)
   let lost = 0;
-  const w = pair({ tId, bId, silent, withhold: without ? (x) => mine(x) && is(x, FRAME[without]) && lost++ < lose : null }); const { T, B, clock } = w;
+  const w = pair({ tId, bId, silent, neighbors, withhold: without ? (x) => mine(x) && is(x, FRAME[without]) && lost++ < lose : null }); const { T, B, clock } = w;
   if (typeof msgs === 'function') msgs = await msgs({ clock });
   const dels = tomb ? [{ del: true, msgId: 'dead', killTs: T0, signer: null, seq: 1, publishTs: T0 }] : [];
   await replicate({ am: B.am, self: B.self }, topic, rOld, { gen: gen(rOld, 1), issuedAt: T0, dels, msgs });
@@ -137,6 +137,9 @@ for (const stage of Object.keys(FRAME)) for (const n of [1, 2, 3]) lossy[`${stag
 // SILENT LOSS: the notice is withheld every time and the sender is told each one was taken.
 const quiet = await scene('4s notice lost silently, every time', { ...base(tk++), without: 'notice', silent: true });
 const quiet1 = await scene('4s1 first notice lost silently', { ...base(tk++), without: 'notice', lose: 1, silent: true });
+// THE PRODUCTION FORM (scene D of the wired probe): the new root's findKClosest names ONLY itself, so it has no replica
+// neighbour and, before the fix, no candidate to ask. The backup is known to it all the same: its standby SUB arrives every tick.
+const alone = await scene('Dn the root knows no neighbour but the standby that keeps subscribing', { ...base(tk++), neighbors: false });
 const L = await realTopic('probe/renewal-stages-signed');
 const signed = { topic: L.topicId, tId: L.self, bId: L.far, rOld: L.publisher, msgs: async (ctx) => { const w = await signedPub(ctx, L.desc, 7); return [{ msgId: w.msgId, json: w.json, publishTs: ctx.clock.t }]; } };
 const S = await scene('S a SIGNED body, all frames arrive', signed);
@@ -155,11 +158,9 @@ check('1x DISCOVERY WITHHELD (the defect shown, as in scene D of the wired probe
   f(noDisc, 'discovery').withheld === f(noDisc, 'discovery').sent && f(noDisc, 'receipt').sent === 0 && f(noDisc, 'reappointment').sent === 0 && loops(noDisc) && noDisc.rootBornAtS.length === 3 && noDisc.ignoredAtB['foreign-generation'] >= 1 && noDisc.endT.tombs === 0, tail(noDisc));
 check('2x DELETION RECEIPT WITHHELD: the root asks and the backup answers, the answer does not arrive, and everything after is as 1x. The root never holds the record and so never replicates',
   f(noRcpt, 'discovery').sent >= 1 && f(noRcpt, 'receipt').withheld === f(noRcpt, 'receipt').sent && f(noRcpt, 'receipt').sent >= 1 && noRcpt.first.TholdsRecord === undefined && f(noRcpt, 'reappointment').sent === 0 && loops(noRcpt) && noRcpt.ignoredAtB['foreign-generation'] >= 1, tail(noRcpt));
-check('3x REAPPOINTMENT WITHHELD (Aster: the OLD appointment): the root holds the record but the backup is still a backup of the root that went. The notice is ignored as a foreign generation, the root ends and is born again, and each new root pulls the record afresh',
-  noAppt.first.TholdsRecord === 0 && noAppt.first.BbackupOfT === undefined && f(noAppt, 'reappointment').withheld === f(noAppt, 'reappointment').sent && noAppt.endB.backupOf === noAppt.start.backupOf && noAppt.ignoredAtB['foreign-generation'] >= 1 && loops(noAppt), tail(noAppt));
 check('4x NOTICE WITHHELD (Aster: the NEW appointment): the backup is a backup of the new root and nothing is ignored, because nothing arrives. The root ends, the backup asks, the root is born again. A backup whose appointing root has ended has no other way to learn it',
   noNote.first.TholdsRecord === 0 && noNote.first.BbackupOfT === 0 && f(noNote, 'notice').withheld === f(noNote, 'notice').sent && f(noNote, 'notice').sent >= 1 && Object.keys(noNote.ignoredAtB).length === 0 && noNote.endB.backupOf !== noNote.start.backupOf && loops(noNote), tail(noNote));
-check('CUSTODY IN EVERY TWIN (must stay true under any fix): with any one frame withheld the deletion record is held by at least one node at every tick for ten minutes. What is missing is an END, not the record', [noDisc, noRcpt, noAppt, noNote].every((o) => o.gapTicks === 0 && o.endB.tombs === 1), J([noDisc, noRcpt, noAppt, noNote].map((o) => [o.gapTicks, o.endB.tombs])));
+check('CUSTODY IN EVERY TWIN (must stay true under any fix): with any one frame withheld the deletion record is held by at least one node at every tick for ten minutes. What is missing is an END, not the record', [noDisc, noRcpt, noNote].every((o) => o.gapTicks === 0 && o.endB.tombs === 1) && noAppt.deadGapTicks === 0, J([noDisc, noRcpt, noAppt, noNote].map((o) => [o.gapTicks, o.endB.tombs])));
 check('S CONTROL, A SIGNED BODY (Aster 511ea412; mergeFixture.signedPub through REPLICATE): one pull, one answer carrying the body, ONE root that holds it with the backup re-appointed to it, no notice, and both still hold their roles at 600 s. A body is a reason for the topic to live. A deletion record is not, and that is the case with no end',
   S.start.cache === 1 && f(S, 'discovery').sent === 1 && f(S, 'receipt').sent === 1 && S.replayupCarried?.msgs === 1 && S.rootBornAtS.length === 1 && S.first.TholdsRecord === 0 && S.first.BbackupOfT === 0 && f(S, 'notice').sent === 0 && S.endT.isRoot === true && S.endT.cache === 1 && S.endB.cache === 1 && S.bothGoneAtS === null, tail(S));
 
@@ -175,8 +176,18 @@ check('T2 THE 2/3 BOUNDARY: three is all the tries one generation makes for disc
 check('T3 REAPPOINTMENT IS NOT BOUNDED AT THREE: the root replicates on every tick, so three lost are made good at 15 s in the first cycle. One root, gone at 200 s', once(lo('reappointment:3')) && lo('reappointment:3').delivered.reappointment === 15, brief(['reappointment:3']));
 check('T4 SILENT LOSS IS ITS OWN CASE AND GIVES THE SAME ANSWERS HERE: a notice withheld every time while the sender is told each was taken loops as 4x does (roots at 0, 205, 410 s; the backup still holds its record at 600 s). One silent loss is recovered by the next notice at 190 s. So the notice is re-sent on a timer, not on the verdict of the one before',
   J(quiet.rootBornAtS) === '[0,205,410]' && quiet.bothGoneAtS === null && quiet.endB.tombs === 1 && quiet.frames.notice.withheld === quiet.frames.notice.sent && once(quiet1) && quiet1.delivered.notice === 190, J([quiet.rootBornAtS, quiet.frames.notice, quiet1.rootBornAtS, quiet1.delivered]));
-const everyDel = [ALL, noDisc, noRcpt, noAppt, noNote, quiet, quiet1, ...Object.values(lossy)];
+const everyDel = [ALL, noDisc, noRcpt, noAppt, noNote, quiet, quiet1, alone, ...Object.values(lossy)];
 check(`T5 THE SPECIFIC LIVE DELETION (must stay true under any fix): in all ${everyDel.length} deletion scenes, at every tick before both roles are gone, the record of the one killed message, not yet expired, is held by the root or by the backup. Counted by that record, not by any cache entry`,
-  everyDel.length === 19 && everyDel.every((o) => o.deadGapTicks === 0 && o.tombKeys !== null && o.tombKeys.split(',').includes('exp')), J(everyDel.map((o) => o.deadGapTicks)));
+  everyDel.length === 20 && everyDel.every((o) => o.deadGapTicks === 0 && o.tombKeys !== null && o.tombKeys.split(',').includes('exp')), J(everyDel.map((o) => o.deadGapTicks)));
+
+// ── THE FIX (fix/obligation-loop): what must now END ──
+const ends = (o) => o.rootBornAtS.length === 1 && o.bothGoneAtS !== null && o.bothGoneAtS <= 205 && o.endB.held === false && o.endT.held === false;
+check('F1 THE PRODUCTION FORM ENDS: a root that knows no neighbour asks the standby that is subscribing to it, takes its deletion record, and ends the topic ONCE. One root in ten minutes, both roles gone by 205 s, and the record held by one of the two at every tick until then',
+  ends(alone) && alone.frames.discovery.sent >= 1 && alone.first.TholdsRecord === 0 && alone.deadGapTicks === 0, tail(alone));
+check('F2 A MISSED REAPPOINTMENT NO LONGER LOOPS: with every REPLICATE withheld, the backup has still handed its record to the root that asked for it, and obeys THAT root\'s notice. One root, both gone by 205 s, custody unbroken',
+  ends(noAppt) && noAppt.first.TholdsRecord === 0 && noAppt.first.BbackupOfT === undefined && noAppt.deadGapTicks === 0, tail(noAppt));
+check('F3 WHAT THE FIX DOES NOT END, each a frame lost EVERY time: discovery withheld, the answer withheld, the notice withheld (told or silent). The backup has handed nothing over, or was never told, and keeps its record and its obligation. These loop as before and are bounded only by the deletion record\'s own expiry',
+  [noDisc, noRcpt, noNote, quiet].every((o) => loops(o) && o.deadGapTicks === 0), J([noDisc, noRcpt, noNote, quiet].map((o) => [o.rootBornAtS, o.endB.tombs])));
+check('F4 A BODY IS STILL NOT GIVEN UP: the signed-body control is unchanged by the fix. One root, both alive at 600 s, the body held by both', S.rootBornAtS.length === 1 && S.endT.cache === 1 && S.endB.cache === 1 && S.bothGoneAtS === null, tail(S));
 console.log(`\nprobe_renewal_stages: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

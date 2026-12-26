@@ -211,6 +211,22 @@ export const topicLifetimeMethods = {
     return false;
   },
 
+  // ── the hand-over of a deletion-only obligation (David 2026-12-26) ─────
+  // A backup whose root has gone keeps its deletion records and keeps electing (4.4(1)). The root it elects is empty,
+  // and by 4.5 a deletion record does not hold a topic open, so that root ends. Its notice names ITS generation, not
+  // the dead one this backup was appointed by, and was ignored as foreign: the backup elected again, for as long as
+  // the record lived. THE RULE: when this backup has answered a pull from a root, the WHOLE answer was taken, and that
+  // same generation then ends the topic, the obligation has been handed to it and ends with it. Only a role that holds
+  // no body: a backup holding a body never obeys (4.5), handed over or not.
+  _noteHandedOver(role, pull) {
+    if (!this._topicLifetime || !role || role.isRoot || role.backupOf === null) return;
+    if (!this._genValid(pull?.gen)) return;                             // an older kernel's pull names no generation: nothing is recorded
+    const g = this._genNorm(pull.gen);
+    if (typeof pull.parentId !== 'string' || lc(pull.parentId) !== g.root) return;   // the generation must be the asker's own
+    role.handedTo = { root: g.root, epoch: g.epoch, at: this._now() };
+    this._log('info', 'obligation-handed-over', { topic: idHex(role.topicId).slice(0, 12), to: g.root.slice(0, 10), epoch: g.epoch, tombstones: role.tombstones.size });
+  },
+
   // ── 4.4 the standby lease ─────────────────────────────────────────────
   _standbyLeaseSweep(now) {
     for (const t of [...this._backupTopics]) {
@@ -311,7 +327,10 @@ export const topicLifetimeMethods = {
     const hasAppointment = !!(role && role.backupOf !== null);
     const appointmentMatch = hasAppointment && (role.standbyGen ? this._sameGen(role.standbyGen, gen) : role.backupOf === gen.root);
     const attachmentMatch = att ? this._sameGen(att, gen) : ((up !== null && (up === gen.root || up === from)) || (!role && up === null));
-    if (!appointmentMatch && !attachmentMatch) { this._log('info', 'terminated-ignored', { topic, why: 'foreign-generation', from: from ? from.slice(0, 10) : null, gen: gen.root.slice(0, 10) }); return 'consumed'; }
+    // The hand-over: no body here, and the generation that is ending is the one that took this backup's whole answer.
+    const handedOver = hasAppointment && !appointmentMatch && role.cache.length === 0 && !!role.handedTo && this._sameGen(role.handedTo, gen) && from === gen.root;
+    if (handedOver) this._log('info', 'obligation-ended-with-heir', { topic, heir: gen.root.slice(0, 10), epoch: gen.epoch, tombstones: role.tombstones.size });
+    if (!appointmentMatch && !attachmentMatch && !handedOver) { this._log('info', 'terminated-ignored', { topic, why: 'foreign-generation', from: from ? from.slice(0, 10) : null, gen: gen.root.slice(0, 10) }); return 'consumed'; }
     // 4.5: a backup holding a body the root lacks does NOT obey — the root's
     // cache was empty, so any body here is one it lacks — and elects by 4.4(1).
     if (appointmentMatch && role.cache.length > 0) { this._log('info', 'terminated-ignored', { topic, why: 'holds-body', bodies: role.cache.length }); return 'consumed'; }
@@ -334,7 +353,7 @@ export const topicLifetimeMethods = {
       }
       return n;
     };
-    if (appointmentMatch) {
+    if (appointmentMatch || handedOver) {
       const ownerGen = role.standbyGen ? { ...role.standbyGen } : null;
       this._rootClaim.retireBackup(t, role, 'terminated');
       role.standbyGen = null;
