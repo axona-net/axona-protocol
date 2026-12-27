@@ -45,7 +45,7 @@ console.log('fence_obligation_handover: one generation, and only the records it 
 }
 { // 4 shared custody (Aster bcd7513f case 1): a record the live reader also owns is not the heir's to end
   const R = NODE(5), body = (id) => ({ msgId: id, publishTs: T0, json: '{}', seq: 2 });
-  const key = (n, e) => `${lc(idHex(n))}:${e}`;
+  const key = (n, e, duty = 'attach') => `${duty}|${lc(idHex(n))}:${e}`;
   // 4a the SAME deletion K through both duties
   const ctx = manager(); const t = TP(47);
   await replicate(ctx, t, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('k')] });
@@ -75,6 +75,37 @@ console.log('fence_obligation_handover: one generation, and only the records it 
   await answered(c4, t4, 7); await notice(c4, t4, 7, [['ka', T0]]);
   check('4d THE READER\'S RECORD DOES NOT HOLD THE APPOINTMENT OPEN: the heir lists the appointment\'s one record and not the reader\'s. The appointment ends; the reader and its record stay',
     held(c4, t4, 'ka') === false && held(c4, t4, 'kr') === true && c4.role(t4).backupOf === null && c4.am.mySubscriptions.has(t4), JSON.stringify({ ka: held(c4, t4, 'ka'), kr: held(c4, t4, 'kr'), backupOf: c4.role(t4)?.backupOf ? 'set' : null }));
+  // 4e-4g THE SAME GENERATION ON BOTH DUTIES (Aster e10f68a7): the reader is attached to A/1, the generation that also appointed this backup.
+  const attached = (c, t) => { const g = c.am._attachedGenOf(t); return !!g && g.root === lc(idHex(A)) && g.epoch === 1; };
+  const e = manager(); const te = TP(57);
+  await replicate(e, te, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('k')] });
+  e.am.pubsubSubscribe(te);
+  await deliver(e, te, A, { gen: gen(A, 1), msgs: [del('k')] });
+  await answered(e, te, 7); await notice(e, te, 7, [['k', T0]]);
+  await deliver(e, te, A, { msgs: [body('k')], gen: gen(A, 1), authorized: false });
+  const re = e.role(te), eMid = { reader: e.am.mySubscriptions.has(te), att: attached(e, te), k: held(e, te, 'k'), body: re?.cacheIds.has('k') === true, backup: (re?.backupOf ?? null) !== null };
+  await terminated(e, te, A, gen(A, 1));
+  check('4e ONE GENERATION, TWO DUTIES, SHARED RECORD: the backup of A/1 also reads from A/1 and holds K through both. H/7 took its answer and lists K. The appointment ends; the reader stays attached to A/1; K STAYS for the attachment and the body arriving late from A/1 is still suppressed. When A/1 itself ends, the subscription ends and K goes',
+    eMid.reader && eMid.att && eMid.k && !eMid.body && !eMid.backup && !e.am.mySubscriptions.has(te) && (e.role(te)?.tombstones.size ?? 0) === 0, JSON.stringify({ ...eMid, after: { reader: e.am.mySubscriptions.has(te), tombs: e.role(te)?.tombstones.size ?? 'role gone' } }));
+  const f = manager(); const tf = TP(58);
+  await replicate(f, tf, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('ka')] });
+  f.am.pubsubSubscribe(tf);
+  await deliver(f, tf, A, { gen: gen(A, 1), msgs: [del('kr')] });
+  await answered(f, tf, 7); await notice(f, tf, 7, [['ka', T0], ['kr', T0]]);
+  await deliver(f, tf, A, { msgs: [body('kr')], gen: gen(A, 1), authorized: false });
+  const rf = f.role(tf);
+  check('4f ONE GENERATION, A RECORD ONLY THE READER HOLDS: the appointment\'s own record goes with it; the record that came down the attachment from the same A/1 stays, listed or not, and still suppresses its body',
+    held(f, tf, 'ka') === false && held(f, tf, 'kr') === true && rf.backupOf === null && attached(f, tf) && !rf.cacheIds.has('kr'), JSON.stringify({ ka: held(f, tf, 'ka'), kr: held(f, tf, 'kr'), backup: (rf?.backupOf ?? null) !== null, att: attached(f, tf), body: rf?.cacheIds.has('kr') }));
+  const g7 = manager(); const tg = TP(59);
+  await replicate(g7, tg, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('k'), del('late', T0 + 1)] });
+  g7.am.pubsubSubscribe(tg);
+  await deliver(g7, tg, A, { gen: gen(A, 1), msgs: [del('k')] });
+  await answered(g7, tg, 7); await notice(g7, tg, 7, [['k', T0]]);
+  await deliver(g7, tg, A, { msgs: [body('k')], gen: gen(A, 1), authorized: false });
+  const rg = g7.role(tg), gMid = { k: held(g7, tg, 'k'), late: held(g7, tg, 'late'), backup: (rg?.backupOf ?? null) !== null, body: rg?.cacheIds.has('k') === true, att: attached(g7, tg) };
+  await terminated(g7, tg, A, gen(A, 1));
+  check('4g ONE GENERATION, PART COVERED: the heir lists K and not \'late\'. K stays for the attachment and its body stays suppressed; \'late\' stays with the appointment, which stands. When A/1 ends, both duties end and both records go',
+    gMid.k && gMid.late && gMid.backup && !gMid.body && gMid.att && (g7.role(tg)?.tombstones.size ?? 0) === 0 && (g7.role(tg)?.backupOf ?? null) === null, JSON.stringify({ ...gMid, after: g7.role(tg)?.tombstones.size ?? 'role gone' }));
   // 4c partial coverage beside a shared record: the appointment keeps what was not listed, and its duty
   const c3 = manager(); const t3 = TP(49);
   await replicate(c3, t3, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('k'), del('late', T0 + 1)] });
@@ -83,7 +114,7 @@ console.log('fence_obligation_handover: one generation, and only the records it 
   await answered(c3, t3, 7); await notice(c3, t3, 7, [['k', T0]]);
   const rc = c3.role(t3), ok = rc?.tombstones.get('k')?.owners;
   check('4c PART COVERED, PART NOT: the heir lists K and not \'late\'. K loses the appointment as an owner and stays for the reader; \'late\' stays with the appointment, and the appointment and its duty stand',
-    held(c3, t3, 'k') && ok?.size === 1 && ok.has(key(R, 1)) && held(c3, t3, 'late') && rc.backupOf !== null && rc.tombstones.get('late')?.owners?.has(key(A, 1)) === true, JSON.stringify({ k: held(c3, t3, 'k'), owners: ok ? [...ok].map((x) => x.slice(-8)) : null, late: held(c3, t3, 'late'), backupOf: rc?.backupOf ? 'set' : null }));
+    held(c3, t3, 'k') && ok?.size === 1 && ok.has(key(R, 1)) && held(c3, t3, 'late') && rc.backupOf !== null && rc.tombstones.get('late')?.owners?.has(key(A, 1, 'backup')) === true, JSON.stringify({ k: held(c3, t3, 'k'), owners: ok ? [...ok].map((x) => x.slice(-8)) : null, late: held(c3, t3, 'late'), backupOf: rc?.backupOf ? 'set' : null }));
 }
 { // 5 a spent mark is not rearmed by an answer that began before it was spent (Aster bcd7513f case 2)
   // hold(ctx) makes the NEXT replay-up wait; the returned function lets it finish as consumed

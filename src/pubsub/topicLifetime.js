@@ -357,7 +357,7 @@ export const topicLifetimeMethods = {
       // set names the appointment's generation, or, for a legacy appointment, when it is untagged. A covered record
       // loses THAT owner and goes only when no owner remains: the same deletion held through a live reader stays and
       // keeps suppressing its body. A record the appointment does not own is not looked at, listed or not.
-      const apKey = role.standbyGen ? `${role.standbyGen.root}:${role.standbyGen.epoch | 0}` : null;
+      const apKey = role.standbyGen ? `backup|${role.standbyGen.root}:${role.standbyGen.epoch | 0}` : null;
       let ended = 0, kept = 0;
       for (const [id, tb] of [...role.tombstones]) {
         const tagged = !!(tb.owners && tb.owners.size);
@@ -385,8 +385,10 @@ export const topicLifetimeMethods = {
     // drops the record only when no owner remains (Aster ef073745: the same
     // deletion delivered through two live duties stays while either lives).
     // An untagged record (no owners) belongs to a legacy appointment.
-    const dropOwned = (owner) => {
-      const key = owner ? `${owner.root}:${owner.epoch | 0}` : null;
+    // The owner key names the DUTY with the generation (revision 4): ending the appointment by A/1 leaves what the
+    // attachment to the same A/1 delivered, and the other way round.
+    const dropOwned = (owner, duty) => {
+      const key = owner ? `${duty}|${owner.root}:${owner.epoch | 0}` : null;
       let n = 0;
       for (const [id, tb] of role.tombstones) {
         if (tb.owners && tb.owners.size) {
@@ -399,7 +401,7 @@ export const topicLifetimeMethods = {
       const ownerGen = role.standbyGen ? { ...role.standbyGen } : null;
       this._rootClaim.retireBackup(t, role, 'terminated');
       role.standbyGen = null; this._spendHandOver(role);
-      tombs += dropOwned(ownerGen);
+      tombs += dropOwned(ownerGen, 'backup');
     }
     if (attachmentMatch) {
       if (role) {
@@ -411,7 +413,7 @@ export const topicLifetimeMethods = {
         if (fwd) this._log('info', 'terminated-forwarded', { topic, seats: fwd });
         role.subscribers.clear(); role.children.clear();
         role.upstreamHeld = new Set(); role.upstreamHeldFrom = null;
-        tombs += dropOwned(att);                                              // the attachment's deletions go with it (X1)
+        tombs += dropOwned(att, 'attach');                                    // the attachment's deletions go with it (X1)
       }
       this._attach.delete(t);
       this._upstream.delete(t);

@@ -509,7 +509,8 @@ export const syncEngineMethods = {
       if (!role) { role = makeRole(topicBig, false, this._now()); this.axonRoles.set(topicBig, role); }
       this._rootClaim.becomeBackup(topicBig, role, from, gen, this._topicLifetime && Number.isFinite(payload.issuedAt) ? payload.issuedAt : null);   // nature transition (I-10)
       const cut = this._cutCapture(role);
-      if (await this._applyDels(role, topicBig, payload.dels, cut, this._topicLifetime ? (gen || role.standbyGen || null) : null)) {
+      const ownerGen = this._topicLifetime ? (gen || role.standbyGen || null) : null;
+      if (await this._applyDels(role, topicBig, payload.dels, cut, ownerGen ? { root: ownerGen.root, epoch: ownerGen.epoch, duty: 'backup' } : null)) {
         const tally = await this._ingestStampedBatch(role, payload.msgs, cut);
         // 4.174.0 (Orion 2febed42 C, Aster eefe84db): the bodies THIS push carried that
         // ingest VERIFIED and found superseded on a latest-only role, keyed to this

@@ -1443,7 +1443,7 @@ export const wireHandlersMethods = {
         if (this._killProofs && m.kill && !(await this._verifyKillProof(role, topicBig, m))) { const { kill, ...rest } = m; mm = rest; }
         else if (!this._killProofs && m.kill) { const { kill, ...rest } = m; mm = rest; }
         if (mm.claims) { const { claims, ...rest } = mm; mm = this._killProofs ? { ...rest, claims: await this._verifyKillClaims(role, topicBig, mm) } : rest; }
-        this._applyKill(role, topicBig, mm, null, (deliverAccepted && decision) ? decision.g : null);
+        this._applyKill(role, topicBig, mm, null, (deliverAccepted && decision && decision.g) ? { root: decision.g.root, epoch: decision.g.epoch, duty: 'attach' } : null);
         continue;
       }
       // 4.131.0 (Aster 61bad8a8 R2): DELIVER bodies are not verified on this
@@ -1630,7 +1630,9 @@ export const wireHandlersMethods = {
     // several live obligations, and each one that delivered it owns it; the
     // record goes only when its last owner ends. Armed only; untagged means
     // the carrier named no generation (a root's own, a legacy grant).
-    const ownerKey = genTag ? `${genTag.root}:${genTag.epoch | 0}` : null;
+    // AN OWNER IS A DUTY OF A GENERATION, not a generation (revision 4; Aster e10f68a7): the backup appointment by
+    // A/1 and the reader's attachment to the same A/1 are two owners. The end of one leaves the other's share.
+    const ownerKey = genTag ? `${genTag.duty === 'attach' ? 'attach' : 'backup'}|${genTag.root}:${genTag.epoch | 0}` : null;
     const own = (tomb) => { if (ownerKey && tomb) { (tomb.owners ??= new Set()).add(ownerKey); } };
     if (role && !this._cutHolds(role, cut)) {
       this._log('info', 'cut-refused', { topic: idHex(topicBig).slice(0, 12), at: 'applyKill', msgId: String(target).slice(0, 12), gated: !!role.merge?.gate, gen: role.gen | 0, gen0: cut ? cut.gen0 : null });
