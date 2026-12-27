@@ -175,5 +175,50 @@ console.log('fence_obligation_handover: one generation, and only the records it 
   check(`7 THE ${N}TH RECORD WAITS FOR THE NEXT ROOT: an empty root holding ${N} records lists ${TERMINATE_COVERS_MAX} in its notice (the cap is 256). The backup that handed it all ${N} ends those ${TERMINATE_COVERS_MAX} and KEEPS ONE, with its appointment, mark spent. The next root asks, lists that one, and the obligation ends`,
     TERMINATE_COVERS_MAX === 256 && Array.isArray(listed) && listed.length === TERMINATE_COVERS_MAX && left.length === 1 && !listed.some(([id]) => id === left[0]) && stands && spent && (ctx.role(t)?.tombstones.size ?? 0) === 0 && (ctx.role(t)?.backupOf ?? null) === null, JSON.stringify({ cap: TERMINATE_COVERS_MAX, listed: listed?.length, left: left.length, stands, spent, after: ctx.role(t)?.tombstones.size ?? 'role gone' }));
 }
+{ // 8 across a renewal (revision 5; Aster 41100146): the appointment is one duty, and a newer grant does not end what an older one delivered
+  const bkey = (n, e) => `backup|${lc(idHex(n))}:${e}`, owners = (ctx, t, id) => [...(ctx.role(t)?.tombstones.get(id)?.owners ?? [])];
+  // 8a K at A/1, then N ALONE at A/2 (the comparison: N alone at A/1). H/7 took the answer and lists only N.
+  const run8a = async (k, second) => { const ctx = manager(); const t = TP(k);
+    await replicate(ctx, t, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('K')] });
+    await replicate(ctx, t, A, { gen: gen(A, second), issuedAt: T0 + 1000, dels: [del('N', T0 + 1)] });
+    const own = owners(ctx, t, 'K'); await answered(ctx, t, 7); await notice(ctx, t, 7, [['N', T0 + 1]]);
+    const mid = { K: held(ctx, t, 'K'), N: held(ctx, t, 'N'), stands: (ctx.role(t)?.backupOf ?? null) !== null, own };
+    await answered(ctx, t, 8); await notice(ctx, t, 8, [['K', T0]]);
+    return { ...mid, endK: held(ctx, t, 'K'), endRole: ctx.held(t), carried: ctx.log('obligation-carried').length }; };
+  const cross = await run8a(60, 2), same = await run8a(61, 1);
+  check('8a A RECORD OF THE EARLIER GENERATION IS STILL OWED AFTER THE RENEWAL: A/1 granted K; A/2 renewed the appointment and sent N alone. K\'s one backup owner is now A/2. H/7 took the answer and lists only N: N goes, K STAYS, and the appointment stands. The next root, H/8, asks, lists K, and only then does K go and the role with it. With both grants at A/1 the result is the same',
+    cross.K === true && cross.N === false && cross.stands === true && cross.own.length === 1 && cross.own[0] === bkey(A, 2) && cross.endK === false && cross.endRole === false && cross.carried === 1
+      && same.K === true && same.N === false && same.stands === true && same.own.length === 1 && same.own[0] === bkey(A, 1) && same.endK === false && same.endRole === false && same.carried === 0, JSON.stringify({ cross: { ...cross, own: cross.own.map((x) => x.slice(-6)) }, same: { ...same, own: same.own.map((x) => x.slice(-6)) } }));
+  // 8b her second form: 257 records at A/1, A/2 refreshes 256 of them; the heir lists those 256
+  const N8 = TERMINATE_COVERS_MAX + 1, ids8 = Array.from({ length: N8 }, (_, i) => 'q' + String(i).padStart(4, '0'));
+  const b = manager(); const tb = TP(62);
+  for (let i = 0; i < N8; i += 50) await replicate(b, tb, A, { gen: gen(A, 1), issuedAt: T0, dels: ids8.slice(i, i + 50).map((id) => del(id)) });
+  for (let i = 0; i < N8 - 1; i += 50) await replicate(b, tb, A, { gen: gen(A, 2), issuedAt: T0 + 1, dels: ids8.slice(i, Math.min(i + 50, N8 - 1)).map((id) => del(id)) });
+  const oneKey = ids8.every((id) => { const o = owners(b, tb, id); return o.length === 1 && o[0] === bkey(A, 2); });
+  await answered(b, tb, 7); await notice(b, tb, 7, ids8.slice(0, N8 - 1).map((id) => [id, T0]));
+  const left8 = [...(b.role(tb)?.tombstones.keys() ?? [])], stands8 = (b.role(tb)?.backupOf ?? null) !== null;
+  await answered(b, tb, 8); await notice(b, tb, 8, [[ids8[N8 - 1], T0]]);
+  check(`8b ${N8} AT ONE EPOCH, ${N8 - 1} REFRESHED AT THE NEXT: after the renewal every record has ONE backup owner, A/2, the unrefreshed one included. The heir lists the ${N8 - 1} refreshed records: they go, the ${N8}th STAYS with the appointment. The notice from the next root that names it ends it, and the role`,
+    oneKey && left8.length === 1 && left8[0] === ids8[N8 - 1] && stands8 && !b.held(tb), JSON.stringify({ oneKey, left: left8.length, first: left8[0] ?? null, stands8, roleAfter: b.held(tb) }));
+  // 8c the attachment's share is not carried and not ended: the backup also reads from R/1 and holds K through both
+  const R = NODE(5), body = (id) => ({ msgId: id, publishTs: T0, json: '{}', seq: 2 });
+  const c = manager(); const tc = TP(63);
+  await replicate(c, tc, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('K')] });
+  c.am.pubsubSubscribe(tc); await deliver(c, tc, R, { gen: gen(R, 1), msgs: [del('K')] });
+  await replicate(c, tc, A, { gen: gen(A, 2), issuedAt: T0 + 1000, dels: [del('N', T0 + 1)] });
+  const ownC = owners(c, tc, 'K').sort();
+  await answered(c, tc, 7); await notice(c, tc, 7, [['K', T0], ['N', T0 + 1]]);
+  await deliver(c, tc, R, { msgs: [body('K')], gen: gen(R, 1), authorized: false });
+  const rc8 = c.role(tc), ownAfter = owners(c, tc, 'K');
+  check('8c THE READER\'S SHARE IS NOT CARRIED AND NOT ENDED: K is held through the appointment by A/1 and through the attachment to R/1. After A/2\'s renewal K has two owners, the attachment to R/1 unchanged and the backup of A/2. The heir lists K and N: the appointment ends, K STAYS for the reader alone, and its body arriving late is still suppressed',
+    ownC.length === 2 && ownC.includes(`attach|${lc(idHex(R))}:1`) && ownC.includes(bkey(A, 2)) && rc8.backupOf === null && held(c, tc, 'K') && ownAfter.length === 1 && ownAfter[0] === `attach|${lc(idHex(R))}:1` && !held(c, tc, 'N') && c.am.mySubscriptions.has(tc) && !rc8.cacheIds.has('K'), JSON.stringify({ ownC: ownC.map((x) => x.slice(0, 7) + x.slice(-6)), backupOf: rc8.backupOf ? 'set' : null, K: held(c, tc, 'K'), ownAfter: ownAfter.map((x) => x.slice(0, 7) + x.slice(-6)), N: held(c, tc, 'N'), body: rc8.cacheIds.has('K') }));
+  // 8d forward only: a late grant of A/1 after A/2 is refused and moves nothing back
+  const d = manager(); const td = TP(64);
+  await replicate(d, td, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('K')] });
+  await replicate(d, td, A, { gen: gen(A, 2), issuedAt: T0 + 1000, dels: [del('N', T0 + 1)] });
+  await replicate(d, td, A, { gen: gen(A, 1), issuedAt: T0 + 2000, dels: [del('late', T0 + 2)] });
+  check('8d A LATE GRANT OF THE EARLIER GENERATION MOVES NOTHING BACK: after A/2, a grant naming A/1 is refused as obsolete; K and N stay owned by the backup of A/2, the record it carried is not installed, and the appointment still names A/2',
+    d.log('grant-refused').some((r) => r.ctx?.why === 'obsolete-generation') && owners(d, td, 'K')[0] === bkey(A, 2) && owners(d, td, 'N')[0] === bkey(A, 2) && !held(d, td, 'late') && d.role(td).standbyGen?.epoch === 2 && d.log('obligation-carried').length === 1, JSON.stringify({ refused: d.log('grant-refused').map((r) => r.ctx?.why), K: owners(d, td, 'K').map((x) => x.slice(-6)), late: held(d, td, 'late'), epoch: d.role(td).standbyGen?.epoch }));
+}
 console.log(`\nfence_obligation_handover: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
