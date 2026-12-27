@@ -218,12 +218,27 @@ export const topicLifetimeMethods = {
   // the record lived. THE RULE: when this backup has answered a pull from a root, the WHOLE answer was taken, and that
   // same generation then ends the topic, the obligation has been handed to it and ends with it. Only a role that holds
   // no body: a backup holding a body never obeys (4.5), handed over or not.
-  _noteHandedOver(role, pull) {
+  // THE TICKET (revision 3; Aster bcd7513f case 2, 1f121db7). An answer takes it before its snapshot: the role object,
+  // the role's hand-over revision, the appointment it answered under, and its own place in the order of answers. The
+  // revision moves whenever the mark is spent or the appointment changes (_spendHandOver). A completion records only
+  // on the same live role, at the same revision, under the same appointment, still a backup; and an answer that began
+  // EARLIER than the one whose mark stands never overwrites it.
+  _handOverTicket(role) {
+    if (!role) return null;
+    role.handSeq = (role.handSeq | 0) + 1;
+    return { role, rev: role.handRev | 0, seq: role.handSeq, backupOf: role.backupOf, gen: role.standbyGen ? `${role.standbyGen.root}:${role.standbyGen.epoch | 0}` : null };
+  },
+  _spendHandOver(role) { if (!role) return; role.handedTo = null; role.handRev = (role.handRev | 0) + 1; },
+  _noteHandedOver(role, pull, ticket) {
     if (!this._topicLifetime || !role || role.isRoot || role.backupOf === null) return;
     if (!this._genValid(pull?.gen)) return;                             // an older kernel's pull names no generation: nothing is recorded
     const g = this._genNorm(pull.gen);
     if (typeof pull.parentId !== 'string' || lc(pull.parentId) !== g.root) return;   // the generation must be the asker's own
-    role.handedTo = { root: g.root, epoch: g.epoch, at: this._now() };
+    const nowGen = role.standbyGen ? `${role.standbyGen.root}:${role.standbyGen.epoch | 0}` : null;
+    if (!ticket || ticket.role !== role || this.axonRoles.get(role.topicId) !== role || (role.handRev | 0) !== ticket.rev || role.backupOf !== ticket.backupOf || nowGen !== ticket.gen) {
+      this._log('info', 'hand-over-not-recorded', { topic: idHex(role.topicId).slice(0, 12), why: 'the appointment or its mark changed while the answer was on its way' }); return; }
+    if (role.handedTo && (role.handedTo.seq | 0) > ticket.seq) return;   // a later answer's mark stands
+    role.handedTo = { root: g.root, epoch: g.epoch, at: this._now(), seq: ticket.seq };
     this._log('info', 'obligation-handed-over', { topic: idHex(role.topicId).slice(0, 12), to: g.root.slice(0, 10), epoch: g.epoch, tombstones: role.tombstones.size });
   },
 
@@ -241,7 +256,7 @@ export const topicLifetimeMethods = {
       const principal = role.backupOf;
       this._leftWrite(t, { rootId: role.standbyGen?.root ?? principal, epoch: role.standbyGen?.epoch ?? 0, upstream: principal, why: 'lease-lapsed' });
       this._rootClaim.retireBackup(t, role, 'lease-lapsed');
-      role.standbyGen = null; role.handedTo = null;
+      role.standbyGen = null; this._spendHandOver(role);
       this._standbyLapsed++;
       this._log('info', 'standby-lapsed', { topic: idHex(t).slice(0, 12), ageMs: age, seats: role.subscribers.size, reader: this.mySubscriptions.has(t) });
       // The role now stands or falls on what it still is (a reader seat, a
@@ -338,9 +353,21 @@ export const topicLifetimeMethods = {
       // Only what the heir LISTS, and only at a kill time not older than the one held here. Everything else stays, with
       // the appointment and its election duty. The mark is spent either way: a later root must ask again.
       const cov = new Map(); for (const c of (Array.isArray(payload.covers) ? payload.covers : [])) { if (Array.isArray(c) && typeof c[0] === 'string' && Number.isFinite(c[1])) cov.set(c[0], Math.max(cov.get(c[0]) ?? -Infinity, c[1])); }
+      // ONLY THE APPOINTMENT'S SHARE (revision 3; Aster bcd7513f case 1). A record is the appointment's when its owner
+      // set names the appointment's generation, or, for a legacy appointment, when it is untagged. A covered record
+      // loses THAT owner and goes only when no owner remains: the same deletion held through a live reader stays and
+      // keeps suppressing its body. A record the appointment does not own is not looked at, listed or not.
+      const apKey = role.standbyGen ? `${role.standbyGen.root}:${role.standbyGen.epoch | 0}` : null;
       let ended = 0, kept = 0;
-      for (const [id, tb] of [...role.tombstones]) { const k = Number.isFinite(tb?.killTs) ? tb.killTs : 0; if (cov.has(id) && cov.get(id) >= k) { role.tombstones.delete(id); ended++; } else kept++; }
-      role.handedTo = null;
+      for (const [id, tb] of [...role.tombstones]) {
+        const tagged = !!(tb.owners && tb.owners.size);
+        if (tagged ? !(apKey !== null && tb.owners.has(apKey)) : apKey !== null) continue;
+        const k = Number.isFinite(tb?.killTs) ? tb.killTs : 0;
+        if (!(cov.has(id) && cov.get(id) >= k)) { kept++; continue; }
+        if (tagged) { tb.owners.delete(apKey); if (tb.owners.size === 0) role.tombstones.delete(id); } else role.tombstones.delete(id);
+        ended++;
+      }
+      this._spendHandOver(role);
       endsWithHeir = kept === 0 && ended > 0;
       this._log('info', endsWithHeir ? 'obligation-ended-with-heir' : 'obligation-partly-covered', { topic, heir: gen.root.slice(0, 10), epoch: gen.epoch, ended, kept, listed: cov.size });
       if (!endsWithHeir && !appointmentMatch && !attachmentMatch) return 'consumed';
@@ -371,7 +398,7 @@ export const topicLifetimeMethods = {
     if (appointmentMatch || endsWithHeir) {
       const ownerGen = role.standbyGen ? { ...role.standbyGen } : null;
       this._rootClaim.retireBackup(t, role, 'terminated');
-      role.standbyGen = null; role.handedTo = null;
+      role.standbyGen = null; this._spendHandOver(role);
       tombs += dropOwned(ownerGen);
     }
     if (attachmentMatch) {

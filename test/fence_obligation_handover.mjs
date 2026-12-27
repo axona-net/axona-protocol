@@ -4,7 +4,8 @@
 // (Aster b126d662, 28cb2a70; Orion 7fc8d456.) One manager, the backup, on the lifetime fixture: every route is consumed.
 // Run: TOPIC_LIFETIME=1 node test/fence_obligation_handover.mjs
 // =====================================================================
-import { manager, replicate, terminated, gen, idHex, TP, NODE, T0 } from './lib/lifetimeFixture.mjs';
+import { manager, seed, sub, replicate, terminated, deliver, gen, idHex, lc, TP, NODE, SELF, T0, MIN, T } from './lib/lifetimeFixture.mjs';
+import { DROP_MS, TTL_MS, TERMINATE_COVERS_MAX } from '../src/pubsub/constants.js';
 
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { const b = !!ok; console.log(`  ${b ? '✓' : '✗'} ${label}${b ? '' : ' ' + String(extra)}`); b ? passed++ : failed++; };
@@ -41,6 +42,107 @@ console.log('fence_obligation_handover: one generation, and only the records it 
   const c = await mk(45); await notice(c.ctx, c.t, 2, [['dead', T0 + 49]]);
   const d = await mk(46); await notice(d.ctx, d.t, 2, [['dead', T0 + 50]]);
   check('3 COVERAGE IS POSITIVE AND NOT OLDER THAN WHAT IS HELD: a notice that lists nothing (an older kernel\'s), one with an empty list (a root that installed nothing), and one that lists the record with an EARLIER kill time each leave the record at the backup. The same record with the same kill time ends it', held(a.ctx, a.t, 'dead') && held(b.ctx, b.t, 'dead') && held(c.ctx, c.t, 'dead') && !held(d.ctx, d.t, 'dead'), JSON.stringify([held(a.ctx, a.t, 'dead'), held(b.ctx, b.t, 'dead'), held(c.ctx, c.t, 'dead'), held(d.ctx, d.t, 'dead')]));
+}
+{ // 4 shared custody (Aster bcd7513f case 1): a record the live reader also owns is not the heir's to end
+  const R = NODE(5), body = (id) => ({ msgId: id, publishTs: T0, json: '{}', seq: 2 });
+  const key = (n, e) => `${lc(idHex(n))}:${e}`;
+  // 4a the SAME deletion K through both duties
+  const ctx = manager(); const t = TP(47);
+  await replicate(ctx, t, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('k')] });
+  ctx.am.pubsubSubscribe(t);
+  await deliver(ctx, t, R, { gen: gen(R, 1), msgs: [del('k')] });
+  const two = ctx.role(t).tombstones.get('k')?.owners?.size === 2;
+  await answered(ctx, t, 7); await notice(ctx, t, 7, [['k', T0]]);
+  await deliver(ctx, t, R, { msgs: [body('k')], gen: gen(R, 1), authorized: false });
+  const ra = ctx.role(t), own = ra?.tombstones.get('k')?.owners;
+  check('4a ONE DELETION, TWO OWNERS, AND THE HEIR ENDS ONLY THE APPOINTMENT\'S SHARE: the backup of A/1 also reads from R/1 and holds K through both. H/7 took its answer and lists K. The appointment ends; the reader stays; K STAYS, owned by the reader alone; and the body arriving late from R is still suppressed',
+    two && ctx.am.mySubscriptions.has(t) && held(ctx, t, 'k') && own?.size === 1 && own.has(key(R, 1)) && ra.backupOf === null && !ra.cacheIds.has('k') && ra.cache.length === 0, JSON.stringify({ two, reader: ctx.am.mySubscriptions.has(t), k: held(ctx, t, 'k'), owners: own ? [...own].map((x) => x.slice(-8)) : null, backupOf: ra?.backupOf ? 'set' : null, cache: ra?.cache.length }));
+  // 4b separate records: one the appointment's, one the reader's. The heir lists both.
+  const c2 = manager(); const t2 = TP(48);
+  await replicate(c2, t2, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('ka')] });
+  c2.am.pubsubSubscribe(t2);
+  await deliver(c2, t2, R, { gen: gen(R, 1), msgs: [del('kr')] });
+  await answered(c2, t2, 7); await notice(c2, t2, 7, [['ka', T0], ['kr', T0]]);
+  await deliver(c2, t2, R, { msgs: [body('kr')], gen: gen(R, 1), authorized: false });
+  const rb = c2.role(t2);
+  check('4b A RECORD ONLY THE READER OWNS IS NOT TOUCHED, LISTED OR NOT: the appointment\'s record goes with the appointment; the reader\'s record stays and still suppresses its body',
+    held(c2, t2, 'ka') === false && held(c2, t2, 'kr') === true && rb.backupOf === null && c2.am.mySubscriptions.has(t2) && !rb.cacheIds.has('kr'), JSON.stringify({ ka: held(c2, t2, 'ka'), kr: held(c2, t2, 'kr'), backupOf: rb?.backupOf ? 'set' : null, body: rb?.cacheIds.has('kr') }));
+  // 4d the reader's own record is NOT listed: it is no part of the appointment's count, so the appointment still ends
+  const c4 = manager(); const t4 = TP(56);
+  await replicate(c4, t4, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('ka')] });
+  c4.am.pubsubSubscribe(t4);
+  await deliver(c4, t4, R, { gen: gen(R, 1), msgs: [del('kr')] });
+  await answered(c4, t4, 7); await notice(c4, t4, 7, [['ka', T0]]);
+  check('4d THE READER\'S RECORD DOES NOT HOLD THE APPOINTMENT OPEN: the heir lists the appointment\'s one record and not the reader\'s. The appointment ends; the reader and its record stay',
+    held(c4, t4, 'ka') === false && held(c4, t4, 'kr') === true && c4.role(t4).backupOf === null && c4.am.mySubscriptions.has(t4), JSON.stringify({ ka: held(c4, t4, 'ka'), kr: held(c4, t4, 'kr'), backupOf: c4.role(t4)?.backupOf ? 'set' : null }));
+  // 4c partial coverage beside a shared record: the appointment keeps what was not listed, and its duty
+  const c3 = manager(); const t3 = TP(49);
+  await replicate(c3, t3, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('k'), del('late', T0 + 1)] });
+  c3.am.pubsubSubscribe(t3);
+  await deliver(c3, t3, R, { gen: gen(R, 1), msgs: [del('k')] });
+  await answered(c3, t3, 7); await notice(c3, t3, 7, [['k', T0]]);
+  const rc = c3.role(t3), ok = rc?.tombstones.get('k')?.owners;
+  check('4c PART COVERED, PART NOT: the heir lists K and not \'late\'. K loses the appointment as an owner and stays for the reader; \'late\' stays with the appointment, and the appointment and its duty stand',
+    held(c3, t3, 'k') && ok?.size === 1 && ok.has(key(R, 1)) && held(c3, t3, 'late') && rc.backupOf !== null && rc.tombstones.get('late')?.owners?.has(key(A, 1)) === true, JSON.stringify({ k: held(c3, t3, 'k'), owners: ok ? [...ok].map((x) => x.slice(-8)) : null, late: held(c3, t3, 'late'), backupOf: rc?.backupOf ? 'set' : null }));
+}
+{ // 5 a spent mark is not rearmed by an answer that began before it was spent (Aster bcd7513f case 2)
+  // hold(ctx) makes the NEXT replay-up wait; the returned function lets it finish as consumed
+  const hold = (ctx) => { const orig = ctx.am._emitReplayUp; let go; const p = new Promise((r) => { go = r; }); ctx.am._emitReplayUp = function () { ctx.am._emitReplayUp = orig; return p; }; return async () => { go({ consumed: true }); await settle(ctx); }; };
+  const mk = async (k) => { const ctx = manager(); const t = TP(k); await replicate(ctx, t, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('dead')] }); await answered(ctx, t, 7); return { ctx, t }; };
+  // 5a spent by a notice that listed nothing
+  const a = await mk(50); const armed = a.ctx.role(a.t).handedTo?.epoch === 7;
+  const finishA = hold(a.ctx); await answered(a.ctx, a.t, 7);
+  await notice(a.ctx, a.t, 7, []); const spent = a.ctx.role(a.t).handedTo === null;
+  await finishA(); const rearmed = a.ctx.role(a.t).handedTo !== null;
+  await notice(a.ctx, a.t, 7, [['dead', T0]]);
+  check('5a AN ANSWER THAT BEGAN BEFORE THE MARK WAS SPENT CANNOT SET IT AGAIN: the backup answered H/7, began a second answer that was held, and H/7\'s notice listing nothing spent the mark. The held answer then completes. The mark stays spent, and a second notice listing the record does not end it: H/7 has not asked since',
+    armed && spent && rearmed === false && held(a.ctx, a.t, 'dead') === true && a.ctx.role(a.t).backupOf !== null, JSON.stringify({ armed, spent, rearmed, dead: held(a.ctx, a.t, 'dead') }));
+  // 5b spent by a new appointment
+  const b = await mk(51); const finishB = hold(b.ctx); await answered(b.ctx, b.t, 7);
+  await replicate(b.ctx, b.t, A, { gen: gen(A, 2), issuedAt: T0 + 1000, dels: [del('dead')] });
+  await finishB(); const rearmedB = (b.ctx.role(b.t)?.handedTo ?? null) !== null;
+  await notice(b.ctx, b.t, 7, [['dead', T0]]);
+  check('5b NOR ACROSS A NEW APPOINTMENT: with the old answer held, A appoints the backup again at epoch 2. The old answer completes and records nothing; H/7\'s covering notice does not retire the appointment by A/2',
+    rearmedB === false && held(b.ctx, b.t, 'dead') === true && b.ctx.role(b.t)?.standbyGen?.epoch === 2 && (b.ctx.role(b.t)?.backupOf ?? null) !== null, JSON.stringify({ rearmedB, dead: held(b.ctx, b.t, 'dead'), epoch: b.ctx.role(b.t)?.standbyGen?.epoch }));
+  // 5c a NEW pull after the spend may arm it again
+  const c = await mk(52); const finishC = hold(c.ctx); await answered(c.ctx, c.t, 7);
+  await notice(c.ctx, c.t, 7, []); await finishC();
+  await answered(c.ctx, c.t, 7); const again = c.ctx.role(c.t).handedTo?.epoch === 7;
+  await notice(c.ctx, c.t, 7, [['dead', T0]]);
+  check('5c A PULL MADE AFTER THE SPEND DOES ARM IT: H/7 asks again, the whole answer is taken, the mark is set, and its covering notice ends the record', again && held(c.ctx, c.t, 'dead') === false, JSON.stringify({ again, dead: held(c.ctx, c.t, 'dead') }));
+}
+{ // 6 overlapping answers (Aster 1f121db7): a late OLD answer never overwrites a newer valid mark
+  const H2 = NODE(7);
+  const ctx = manager(); const t = TP(53);
+  await replicate(ctx, t, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('dead')] });
+  const orig = ctx.am._emitReplayUp; let go; const p = new Promise((r) => { go = r; }); ctx.am._emitReplayUp = function () { ctx.am._emitReplayUp = orig; return p; };
+  await answered(ctx, t, 7);                                                                                   // the OLDER answer, to H/7, held
+  ctx.am._syncAnswerPull({ topicId: idHex(t), sinceHw: 0, parentId: idHex(H2), gen: gen(H2, 9) }); await settle(ctx);   // the NEWER answer, to H2/9, taken
+  const newer = ctx.role(t).handedTo?.root === lc(idHex(H2)) && ctx.role(t).handedTo?.epoch === 9;
+  go({ consumed: true }); await settle(ctx);
+  const stands = ctx.role(t).handedTo?.root === lc(idHex(H2)) && ctx.role(t).handedTo?.epoch === 9;
+  await notice(ctx, t, 7, [['dead', T0]]); const afterOld = held(ctx, t, 'dead');
+  await ctx.am._onTopicTerminated({ topicId: idHex(t), from: idHex(H2), gen: gen(H2, 9), covers: [['dead', T0]] }, { targetId: ctx.self, isTerminal: true, hopCount: 1, fromId: idHex(H2) });
+  check('6 TWO ANSWERS ON THEIR WAY AT ONCE: the answer to H/7 began first and is held; the answer to H2/9 began later and was taken, so the mark names H2/9. When the older answer completes the mark STILL names H2/9. H/7\'s covering notice ends nothing; H2/9\'s ends the record',
+    newer && stands && afterOld === true && held(ctx, t, 'dead') === false, JSON.stringify({ newer, stands, afterOld, dead: held(ctx, t, 'dead') }));
+}
+{ // 7 one record more than a notice lists (Orion c3177e3b, Aster 1f121db7): the cap is 256 and the 257th waits for the next root
+  const N = TERMINATE_COVERS_MAX + 1, ids = Array.from({ length: N }, (_, i) => 'k' + String(i).padStart(4, '0'));
+  // the ROOT side: an empty root holding 257 records lists 256 of them and no more
+  const rx = manager(); const tr = TP(54), B = NODE(8);
+  const rrole = seed(rx, tr); for (const id of ids) rrole.tombstones.set(id, { exp: T0 + TTL_MS, killTs: T0, signer: null, seq: 1 });
+  rrole.replicas.set(lc(idHex(B)), { at: T0, via: 'consumed' });
+  for (let at = T0; at <= T0 + DROP_MS + 2 * MIN && rx.sent(T.TOPIC_TERMINATED).length === 0; at += MIN) { await sub(rx, tr, B, { standby: true, gen: gen(SELF) }); await rx.tick(at); }
+  const listed = rx.sent(T.TOPIC_TERMINATED)[0]?.payload.covers ?? null;
+  // the BACKUP side: it holds all 257, the heir lists the 256 it carried
+  const ctx = manager(); const t = TP(55);
+  await replicate(ctx, t, A, { gen: gen(A, 1), issuedAt: T0, dels: ids.map((id) => del(id)) });
+  await answered(ctx, t, 7);
+  await notice(ctx, t, 7, (listed ?? []).map(([id, k]) => [id, k]));
+  const left = [...ctx.role(t).tombstones.keys()], stands = ctx.role(t).backupOf !== null, spent = ctx.role(t).handedTo === null;
+  await answered(ctx, t, 8); await notice(ctx, t, 8, left.map((id) => [id, T0]));
+  check(`7 THE ${N}TH RECORD WAITS FOR THE NEXT ROOT: an empty root holding ${N} records lists ${TERMINATE_COVERS_MAX} in its notice (the cap is 256). The backup that handed it all ${N} ends those ${TERMINATE_COVERS_MAX} and KEEPS ONE, with its appointment, mark spent. The next root asks, lists that one, and the obligation ends`,
+    TERMINATE_COVERS_MAX === 256 && Array.isArray(listed) && listed.length === TERMINATE_COVERS_MAX && left.length === 1 && !listed.some(([id]) => id === left[0]) && stands && spent && (ctx.role(t)?.tombstones.size ?? 0) === 0 && (ctx.role(t)?.backupOf ?? null) === null, JSON.stringify({ cap: TERMINATE_COVERS_MAX, listed: listed?.length, left: left.length, stands, spent, after: ctx.role(t)?.tombstones.size ?? 'role gone' }));
 }
 console.log(`\nfence_obligation_handover: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

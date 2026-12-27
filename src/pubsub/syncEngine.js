@@ -159,6 +159,9 @@ export const syncEngineMethods = {
     // whole state is deletions, and a puller then resurrected the killed body.
     if (!role.cache.length && !this._activeDels(role).length) return;
     const sinceHw = Number.isFinite(payload.sinceHw) ? payload.sinceHw : 0;
+    // The hand-over ticket is taken BEFORE the answer's snapshot (revision 3; Aster bcd7513f case 2): the completion of
+    // THIS answer may record a hand-over only if nothing spent or replaced the appointment while it was on its way.
+    const ticket = this._handOverTicket(role);
     const { msgs, dels } = this._syncDelta(role, sinceHw);
     if ((msgs.length || dels.length) && isHexId(lc(payload.parentId))) {
       // 4.164.0: the answer is cut into frames under the wire ceiling, sent in
@@ -171,7 +174,7 @@ export const syncEngineMethods = {
       const sendFrom = (i) => {
         if (i >= parts.length) return;
         Promise.resolve(this._emitReplayUp(to, { ...head, msgs: parts[i].msgs, dels: parts[i].dels, ...(parts.length > 1 ? { part: i + 1, of: parts.length } : {}) }))
-          .then((r) => { if (i + 1 >= parts.length && r && r.consumed) this._noteHandedOver(role, payload); if (i + 1 < parts.length && r && r.consumed) sendFrom(i + 1); else if (i + 1 < parts.length) this._log('info', 'replayup-parts-stopped', { topic: head.topicId.slice(0, 12), sent: i + 1, of: parts.length }); }, () => {});
+          .then((r) => { if (i + 1 >= parts.length && r && r.consumed) this._noteHandedOver(role, payload, ticket); if (i + 1 < parts.length && r && r.consumed) sendFrom(i + 1); else if (i + 1 < parts.length) this._log('info', 'replayup-parts-stopped', { topic: head.topicId.slice(0, 12), sent: i + 1, of: parts.length }); }, () => {});
       };
       sendFrom(0);
     }

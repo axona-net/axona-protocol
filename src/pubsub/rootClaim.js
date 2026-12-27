@@ -458,7 +458,8 @@ export class RootClaim {
     role.lastReplicaAt = m._now();
     // Topic Lifetime 4.1: the appointment names its generation when the grant
     // carried one; a legacy grant leaves the last known generation in place.
-    if (gen && typeof gen.root === 'string') { const nx = { root: lc(gen.root), epoch: Number.isInteger(gen.epoch) ? gen.epoch : 0 }; if (!role.standbyGen || role.standbyGen.root !== nx.root || role.standbyGen.epoch !== nx.epoch) role.handedTo = null; role.standbyGen = nx; }   // a NEW appointment spends any hand-over mark (Orion 7fc8d456)
+    if (gen && typeof gen.root === 'string') { const nx = { root: lc(gen.root), epoch: Number.isInteger(gen.epoch) ? gen.epoch : 0 }; if (!role.standbyGen || role.standbyGen.root !== nx.root || role.standbyGen.epoch !== nx.epoch) m._spendHandOver(role); role.standbyGen = nx; }
+    if (rePrincipaled) m._spendHandOver(role);   // a legacy grant from another principal is another appointment too (Aster 1f121db7)   // a NEW appointment spends any hand-over mark (Orion 7fc8d456)
     if (Number.isFinite(issuedAt)) role.standbyIssuedAt = issuedAt;   // the grant's own stamp: a later grant must not be older (TL-B10)
     m._backupTopics.add(topicBig);
     if (entering || rePrincipaled) {
@@ -473,6 +474,7 @@ export class RootClaim {
   retireBackup(topicBig, role, why) {
     const m = this.m;
     if (role.backupOf === null && !m._backupTopics.has(topicBig)) return;
+    m._spendHandOver(role);   // every retirement ends whatever hand-over was marked or on its way
     role.backupOf = null;
     m._backupTopics.delete(topicBig);
     m._log('info', 'role-nature', {
