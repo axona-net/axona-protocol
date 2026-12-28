@@ -67,7 +67,7 @@
 // =====================================================================
 
 import {
-  T, STANDBY_LEASE_MS, APPOINTMENT_DELAY_MS, APPOINTMENT_SKEW_MS, LEFT_RECORD_MAX, TERMINATE_COVERS_MAX,
+  T, STANDBY_LEASE_MS, APPOINTMENT_DELAY_MS, APPOINTMENT_SKEW_MS, LEFT_RECORD_MAX, TERMINATE_COVERS_MAX, UNVERSIONED_ATTACH,
   TOPIC_TERMINATE_TRIES, APP_DEDUP_MAX,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
@@ -397,6 +397,7 @@ export const topicLifetimeMethods = {
       }
       return n;
     };
+    const dropKey = (key) => { let n = 0; for (const [id, tb] of role.tombstones) if (tb.owners && tb.owners.has(key)) { tb.owners.delete(key); if (tb.owners.size === 0) { role.tombstones.delete(id); n++; } } return n; };
     if (appointmentMatch || endsWithHeir) {
       const ownerGen = role.standbyGen ? { ...role.standbyGen } : null;
       this._rootClaim.retireBackup(t, role, 'terminated');
@@ -414,6 +415,7 @@ export const topicLifetimeMethods = {
         role.subscribers.clear(); role.children.clear();
         role.upstreamHeld = new Set(); role.upstreamHeldFrom = null;
         tombs += dropOwned(att, 'attach');                                    // the attachment's deletions go with it (X1)
+        tombs += dropKey(UNVERSIONED_ATTACH);                                 // and what it delivered without naming a generation (revision 6)
       }
       this._attach.delete(t);
       this._upstream.delete(t);

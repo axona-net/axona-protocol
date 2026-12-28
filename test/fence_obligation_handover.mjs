@@ -220,5 +220,45 @@ console.log('fence_obligation_handover: one generation, and only the records it 
   check('8d A LATE GRANT OF THE EARLIER GENERATION MOVES NOTHING BACK: after A/2, a grant naming A/1 is refused as obsolete; K and N stay owned by the backup of A/2, the record it carried is not installed, and the appointment still names A/2',
     d.log('grant-refused').some((r) => r.ctx?.why === 'obsolete-generation') && owners(d, td, 'K')[0] === bkey(A, 2) && owners(d, td, 'N')[0] === bkey(A, 2) && !held(d, td, 'late') && d.role(td).standbyGen?.epoch === 2 && d.log('obligation-carried').length === 1, JSON.stringify({ refused: d.log('grant-refused').map((r) => r.ctx?.why), K: owners(d, td, 'K').map((x) => x.slice(-6)), late: held(d, td, 'late'), epoch: d.role(td).standbyGen?.epoch }));
 }
+{ // 9 the reader's UNVERSIONED share (revision 6; Aster c1f576e9): a deletion delivered through an attachment that names no generation is that attachment's
+  const R = NODE(5), body = (id) => ({ msgId: id, publishTs: T0, json: '{}', seq: 2 }), UN = 'attach|unversioned', bkey = (n, e) => `backup|${lc(idHex(n))}:${e}`;
+  const owners = (ctx, t, id) => [...(ctx.role(t)?.tombstones.get(id)?.owners ?? [])].sort();
+  // A/1 grants N; the node subscribes; R delivers K's deletion naming NO generation; a grant lists K and N; the appointment ends; a late body of K arrives from R
+  const run9 = async (k, { order = 'reader-first', second = 2, end = 'heir', grantsK = true } = {}) => { const ctx = manager(); const t = TP(k);
+    await replicate(ctx, t, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('N')] });
+    ctx.am.pubsubSubscribe(t);
+    const rd = () => deliver(ctx, t, R, { msgs: [del('K')] }), gr = () => replicate(ctx, t, A, { gen: gen(A, second), issuedAt: T0 + 1000, dels: grantsK ? [del('K'), del('N')] : [del('N')] });
+    if (order === 'reader-first') { await rd(); await gr(); } else { await gr(); await rd(); }
+    const before = owners(ctx, t, 'K'), namesGen = ctx.role(t)?.tombstones.get('K')?.gen ?? null;
+    if (end === 'heir') { await answered(ctx, t, 7); await notice(ctx, t, 7, [['K', T0], ['N', T0]]); } else await terminated(ctx, t, A, gen(A, second));
+    const mid = { before, namesGen, K: held(ctx, t, 'K'), own: owners(ctx, t, 'K'), N: held(ctx, t, 'N'), reader: ctx.am.mySubscriptions.has(t), backup: (ctx.role(t)?.backupOf ?? null) !== null };
+    await deliver(ctx, t, R, { msgs: [body('K')], authorized: false });
+    mid.body = ctx.role(t)?.cacheIds.has('K') === true;
+    // the owning attachment ends: R, the upstream this reader is pinned to, ends its generation
+    ctx.am._upstream.set(t, [lc(idHex(R))]); await terminated(ctx, t, R, gen(R, 1));
+    return { ...mid, after: { reader: ctx.am.mySubscriptions.has(t), tombs: ctx.role(t)?.tombstones.size ?? 0 } }; };
+  const both = (x, e) => x.before.length === 2 && x.before.includes(UN) && x.before.includes(bkey(A, e));
+  const kept = (x) => x.K === true && x.own.length === 1 && x.own[0] === UN && x.N === false && x.reader === true && x.backup === false && x.body === false && x.after.reader === false && x.after.tombs === 0;
+  const hers = await run9(65), grantFirst = await run9(66, { order: 'grant-first' }), sameEpoch = await run9(67, { second: 1 }), direct = await run9(68, { end: 'direct' }), directGrantFirst = await run9(69, { order: 'grant-first', end: 'direct' });
+  check('9a A DELETION THE READER RECEIVED WITHOUT A GENERATION IS THE READER\'S, WHATEVER THE BACKUP LATER LEARNS: the backup of A/1 also reads from R, whose DELIVER of K\'s deletion names no generation. A grant from A/2 then lists K and N. K has TWO owners, the unversioned attachment and the backup of A/2. H/7 takes the answer and lists both: N goes, the appointment ends, K STAYS for the reader alone, and a late body of K from R is suppressed. When R ends, the subscription ends and K goes with it. The same with the grant arriving before the reader\'s copy',
+    both(hers, 2) && kept(hers) && both(grantFirst, 2) && kept(grantFirst), JSON.stringify({ hers, grantFirst }));
+  check('9b THE SAME UNDER A SAME-EPOCH RENEWAL AND UNDER A DIRECT END: with the second grant at A/1, and with A/2 itself ending the topic in place of an heir, in either arrival order, K stays for the reader, its late body is suppressed, and K goes when the attachment ends',
+    both(sameEpoch, 1) && kept(sameEpoch) && both(direct, 2) && kept(direct) && both(directGrantFirst, 2) && kept(directGrantFirst), JSON.stringify({ sameEpoch, direct, directGrantFirst }));
+  const readerOnly = await run9(70, { grantsK: false });
+  check('9c A RECORD ONLY THE READER HOLDS IS UNTOUCHED BY THE APPOINTMENT\'S END, AND NOTHING IS RELABELLED: when the grants never list K, K has one owner, the unversioned attachment, before and after the heir\'s notice (which lists K all the same); it names no generation; it goes when the attachment ends',
+    readerOnly.before.length === 1 && readerOnly.before[0] === UN && readerOnly.namesGen === null && readerOnly.K === true && readerOnly.own.length === 1 && readerOnly.own[0] === UN && readerOnly.body === false && readerOnly.after.tombs === 0, JSON.stringify(readerOnly));
+  // 9e the attachment ends while the APPOINTMENT stands: only the reader's share goes
+  const e9 = manager(); const te = TP(72);
+  await replicate(e9, te, A, { gen: gen(A, 1), issuedAt: T0, dels: [del('N')] });
+  e9.am.pubsubSubscribe(te); await deliver(e9, te, R, { msgs: [del('K')] }); await replicate(e9, te, A, { gen: gen(A, 1), issuedAt: T0 + 1000, dels: [del('K2')] }); await deliver(e9, te, R, { msgs: [del('K2')] });
+  const k2 = owners(e9, te, 'K2');
+  e9.am._upstream.set(te, [lc(idHex(R))]); await terminated(e9, te, R, gen(R, 1));
+  check('9e WHEN THE ATTACHMENT ENDS AND THE APPOINTMENT STANDS, ONLY THE READER\'S SHARE GOES: the backup of A/1 holds N for the appointment, K for the unversioned attachment alone, and K2 for both. R ends. K goes; K2 stays, owned by the backup alone; N stays; the appointment stands and the subscription has ended',
+    k2.length === 2 && held(e9, te, 'K') === false && held(e9, te, 'K2') === true && owners(e9, te, 'K2').length === 1 && owners(e9, te, 'K2')[0] === bkey(A, 1) && held(e9, te, 'N') === true && (e9.role(te)?.backupOf ?? null) !== null && !e9.am.mySubscriptions.has(te),
+    JSON.stringify({ k2, K: held(e9, te, 'K'), K2: owners(e9, te, 'K2').map((x) => x.slice(0, 7) + x.slice(-6)), N: held(e9, te, 'N'), backup: (e9.role(te)?.backupOf ?? null) !== null, reader: e9.am.mySubscriptions.has(te) }));
+  // 9d the root is attached to nothing: a deletion a ROOT applies from an unversioned DELIVER gets no attachment share
+  const rx = manager(); const tr = TP(71); seed(rx, tr); await deliver(rx, tr, R, { msgs: [del('K')] });
+  check('9d A ROOT RECORDS NO ATTACHMENT SHARE: a root that applies an unversioned deletion keeps it untagged, as before', held(rx, tr, 'K') === true && owners(rx, tr, 'K').length === 0, JSON.stringify(owners(rx, tr, 'K')));
+}
 console.log(`\nfence_obligation_handover: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
