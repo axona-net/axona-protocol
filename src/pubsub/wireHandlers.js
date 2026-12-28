@@ -822,7 +822,17 @@ export const wireHandlersMethods = {
     let refreshing = false;
     if (role.cacheIds.has(env.msgId)) {
       if (!(refresh && this._republishRefresh && v.signed && this._signedLater(role, env))) return { ok: true, msgId: env.msgId, dup: true };
-      if (this._replaceBlocked(role, env.msgId)) { this._log('info', 'refresh-refused-merge-round', { topic: idHex(role.topicId).slice(0, 12), msgId: String(env.msgId).slice(0, 12) }); return { ok: false, reason: 'refresh-merge-round', msgId: env.msgId }; }
+      // A ROUND IN PROGRESS: the refresh is NOT taken, and the root ANSWERS. It is
+      // acknowledged as settled (dup), marked deferred. Silence here was a defect
+      // (note v0.5): a refresh forwarded by a gated loser got no ack, and the
+      // loser's merge flight reads four seconds of silence as the winner gone
+      // and aborts the round ('winner-no-ack'). The publisher's own pending
+      // refresh is settled only by a copy at least as late as itself, so this ack
+      // leaves it pending and it is re-sent each tick. NOT FOR EVER: a pending
+      // publish lives PENDING_PUB_TTL_MS (30 s) or PENDING_PUB_MAX_TRIES. A round
+      // that outlasts that loses the refresh; the message keeps its older hold
+      // and the application asks again.
+      if (this._replaceBlocked(role, env.msgId)) { this._log('info', 'refresh-deferred-merge-round', { topic: idHex(role.topicId).slice(0, 12), msgId: String(env.msgId).slice(0, 12) }); return { ok: true, msgId: env.msgId, dup: true, refreshDeferred: true }; }
       refreshing = true;
     }
     const tv = this._tombstoneVerdict(role, env.msgId, json);           // 4.131.0: decide now, commit a supersede only after the cache write (Aster R1)

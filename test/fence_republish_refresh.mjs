@@ -131,15 +131,27 @@ async function partA() {
     const mg = R.role.merge || (R.role.merge = {}); const pins0 = mg.pins; mg.pins = new Set([id]);
     const r = await am._ingestPublish(R.role, JSON.stringify(env), null, true);
     mg.pins = pins0;
-    check('a refresh of an id PINNED by a merge round is refused, not acknowledged', r.ok === false && r.reason === 'refresh-merge-round', JSON.stringify(r));
+    check('a refresh of an id PINNED by a merge round is DEFERRED: acknowledged as settled, not refreshed', r.ok === true && r.dup === true && r.refreshDeferred === true, JSON.stringify(r));
     check('and nothing changed', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs === held[0].publishTs && of(id).length === 2); }
   // 4c. `completing` is a round too (Orion 7b015b48): between the gate closing and custody being filled.
   { const env = await kernel.buildEnvelope({ topic: JSON.parse(held[0].json).topic, message: body, seq: 98, identity: author, sign: true, ts: Date.now() + 6 });
     const mg = R.role.merge || (R.role.merge = {}); const c0 = mg.completing; mg.completing = { corr: 'x', winner: 'y', winnerEpoch: 1 };
     const r = await am._ingestPublish(R.role, JSON.stringify(env), null, true);
     mg.completing = c0;
-    check('a refresh while the merge is COMPLETING is refused, not acknowledged', r.ok === false && r.reason === 'refresh-merge-round', JSON.stringify(r));
+    check('a refresh while the merge is COMPLETING is DEFERRED: acknowledged as settled, not refreshed', r.ok === true && r.dup === true && r.refreshDeferred === true, JSON.stringify(r));
     check('and nothing changed', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs === held[0].publishTs && of(id).length === 2); }
+  // 4e. THE ROUND-ABORT DEFECT (note v0.5). A refresh forwarded to the winner during a round was refused
+  // with NO ack; the loser's merge flight reads four seconds of silence as the winner gone and aborts the
+  // round. Through the real PUB handler: the root must ANSWER, and must not refresh.
+  { const env = await kernel.buildEnvelope({ topic: JSON.parse(held[0].json).topic, message: body, seq: 97, identity: author, sign: true, ts: Date.now() + 7 });
+    const mg = R.role.merge || (R.role.merge = {}); const r0 = mg.reserve; mg.reserve = { entries: 8, bytes: 65536 };
+    const acks = []; const a0 = am._sendIngestAck.bind(am); am._sendIngestAck = (...a) => { acks.push(a); };
+    const tHex = R.tid.toString(16).padStart(66, '0');
+    const out = await am._onPub({ topicId: tHex, json: JSON.stringify(env), refresh: true, via: [] }, { fromId: hexOf(A), targetId: am.nodeId, isTerminal: true });
+    am._sendIngestAck = a0; mg.reserve = r0;
+    check('the PUB handler consumed it', out === 'consumed', String(out));
+    check('the root ANSWERED the refresh it would not take (no silence for a merge flight to read)', acks.length === 1 && acks[0][2] === id, JSON.stringify(acks.map((x) => x[2])));
+    check('and did not refresh: one entry, the same stamp, nothing delivered', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs === held[0].publishTs && of(id).length === 2); }
   // 4d. ONE delivery record per id at the subscriber (Orion 7b015b48): stamp and signed time evict and reset together.
   { const bam = B.peer._axonaManager; const rec = bam._appDelivered.get(R.tid.toString(16) + ':' + id);
     check('the subscriber keeps the root stamp and the signed time in ONE record', !!rec && typeof rec === 'object' && rec.ts === held[0].publishTs && rec.signed === JSON.parse(held[0].json).ts, JSON.stringify(rec));
