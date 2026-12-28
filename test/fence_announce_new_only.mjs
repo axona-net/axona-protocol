@@ -1,4 +1,4 @@
-// fence_announce_new_only.mjs — 4.150.0 ANNOUNCE_NEW_ONLY (default OFF).
+// fence_announce_new_only.mjs — 4.150.0 ANNOUNCE_NEW_ONLY. DEFAULT ON since 4.177.0 (David 2026-12-28).
 // A root claim announces the ONE topic it is about; the BEACON_MS timer still
 // sends the whole list. Off, every claim sends the whole list, as 4.149.0.
 import assert from 'node:assert/strict';
@@ -66,4 +66,18 @@ const rx = { _beaconSeen: new Map(), _rootBeacons: new Map(), axonRoles: new Map
   _rootTombstoned: () => false, _roleRegionOk: () => true, _mergeCandidate: () => {}, mySubscriptions: new Map(), _subTerminalVerify: false, dht: {}, _beaconFanout: 6, _cmpXor: P._cmpXor };
 P._onRootBeacon.call(rx, { ...b, layer: 1 }, {});
 check('receiver records the pointer and epoch from a one-topic beacon', rx._rootBeacons.get(T(3))?.root === hex(on.nodeId) && rx._rootBeacons.get(T(3)).epoch === 3 && rx._rootBeacons.size === 1);
+
+// THE DEFAULT (David 2026-12-28: "Yes, make ANNOUNCE_NEW_ONLY default-on"). It was armed by environment on
+// relays and bridges only; a browser, an app or anyone else's node ran with it off and sent its whole list
+// on every claim (GitHub issue 83). A real manager, no option given and no environment variable set.
+{ const { sealTestDht } = await import('./lib/testCapability.mjs');
+  const dht = () => sealTestDht({ verdictsSupported: true, getSelfId: () => '80' + 'ab'.repeat(32), findKClosest: async () => [], routeMessage: async () => false, sendDirect: async () => false, onRoutedMessage: () => {}, onDirectMessage: () => {} });
+  const saved = process.env.ANNOUNCE_NEW_ONLY; delete process.env.ANNOUNCE_NEW_ONLY;
+  check('default: a manager built with no option announces only the new topic', new AxonaManager({ dht: dht() })._announceNewOnly === true);
+  check('the option turns it off', new AxonaManager({ dht: dht(), announceNewOnly: false })._announceNewOnly === false);
+  process.env.ANNOUNCE_NEW_ONLY = '0';
+  check('ANNOUNCE_NEW_ONLY=0 in the environment turns it off', new AxonaManager({ dht: dht() })._announceNewOnly === false);
+  process.env.ANNOUNCE_NEW_ONLY = '1';
+  check('an explicit option outranks the environment', new AxonaManager({ dht: dht(), announceNewOnly: false })._announceNewOnly === false);
+  if (saved === undefined) delete process.env.ANNOUNCE_NEW_ONLY; else process.env.ANNOUNCE_NEW_ONLY = saved; }
 console.log(`fence_announce_new_only: ${n} passed, 0 failed`);
