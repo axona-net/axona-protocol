@@ -359,7 +359,7 @@ export class AxonaManager {
     this._beaconSeq       = 0;
     this._beaconFanout    = beaconFanout;   // tunable root-announce reach (see _emitRootBeacons)
     this._beaconLayers    = beaconLayers;
-    this._appDelivered    = new Map();  // "topicHex:msgId" -> true (exactly-once LRU)
+    this._appDelivered    = new Map();  // exactly-once LRU. "topicHex:msgId" -> { ts: root stamp | true, signed: publisher's signed ts | NaN }; "topicHex:kill:msgId" -> kill stamp | true
     this._deliveryCallback = null;
     this._hostKeyspace    = false;
     // Idle-role reap (David 2026-09-23). 0 disables. See ROLE_IDLE_TTL_MS.
@@ -437,7 +437,6 @@ export class AxonaManager {
     // refreshed copy, so a refresh is whole only once every node has this.
     // Off, pub(..., { refresh: true }) is a plain repeat: dup.
     this._republishRefresh = !!(republishRefresh ?? envNum('REPUBLISH_REFRESH', 0));
-    this._appSignedTs = new Map();   // topic:msgId -> the publisher's signed ts last delivered to the app (see _deliverToApp)
     // 6b SUCCESSOR GATE (successorGate.js): an 'app' process holding a root
     // reports degraded: no-successor while no replica is current, and re-seats.
     this._successorGate   = !!(successorGate ?? envNum('SUCCESSOR_GATE', 0));
@@ -1936,7 +1935,12 @@ export class AxonaManager {
     let pmsgId = null, psigned = NaN; try { const pe = JSON.parse(json); pmsgId = pe?.msgId ?? null; if (typeof pe?.ts === 'number') psigned = pe.ts; } catch { /* opaque body */ }
     const via = this._pubVia(topicId);
     const refresh = meta.refresh === true;           // rides in the frame, beside the envelope; every re-send of this publication carries it
-    if (pmsgId) this._pendingPub.set(pendingKey(topicId, pmsgId), { topicBig: topicId, msgId: pmsgId, json, at: this._now(), tries: 0, via: via[0] ?? null, ...(refresh ? { refresh: true, signedTs: psigned } : {}) });
+    // A PENDING REFRESH is replaced only by a LATER refresh (Aster 0592e99e): a plain
+    // repeat of the id, or an older refresh, would otherwise take its re-sends and let
+    // an echo of the old copy settle it.
+    const prevPend = pmsgId ? this._pendingPub.get(pendingKey(topicId, pmsgId)) : null;
+    const keepPrev = !!(prevPend && prevPend.refresh && !(refresh && Number.isFinite(psigned) && psigned > prevPend.signedTs));
+    if (pmsgId && !keepPrev) this._pendingPub.set(pendingKey(topicId, pmsgId), { topicBig: topicId, msgId: pmsgId, json, at: this._now(), tries: 0, via: via[0] ?? null, ...(refresh ? { refresh: true, signedTs: psigned } : {}) });
     this._send(T.PUB, { topicId: idHex(topicId), via, json, ...(refresh ? { refresh: true } : {}) });
     this._latStage(pmsgId, 'pub:send');
     // Early re-sends — ONE plan, ONE pump (v4.25.0, Phase 6): a cold publisher

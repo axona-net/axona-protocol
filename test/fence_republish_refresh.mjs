@@ -133,6 +133,23 @@ async function partA() {
     mg.pins = pins0;
     check('a refresh of an id PINNED by a merge round is refused, not acknowledged', r.ok === false && r.reason === 'refresh-merge-round', JSON.stringify(r));
     check('and nothing changed', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs === held[0].publishTs && of(id).length === 2); }
+  // 4c. `completing` is a round too (Orion 7b015b48): between the gate closing and custody being filled.
+  { const env = await kernel.buildEnvelope({ topic: JSON.parse(held[0].json).topic, message: body, seq: 98, identity: author, sign: true, ts: Date.now() + 6 });
+    const mg = R.role.merge || (R.role.merge = {}); const c0 = mg.completing; mg.completing = { corr: 'x', winner: 'y', winnerEpoch: 1 };
+    const r = await am._ingestPublish(R.role, JSON.stringify(env), null, true);
+    mg.completing = c0;
+    check('a refresh while the merge is COMPLETING is refused, not acknowledged', r.ok === false && r.reason === 'refresh-merge-round', JSON.stringify(r));
+    check('and nothing changed', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs === held[0].publishTs && of(id).length === 2); }
+  // 4d. ONE delivery record per id at the subscriber (Orion 7b015b48): stamp and signed time evict and reset together.
+  { const bam = B.peer._axonaManager; const rec = bam._appDelivered.get(R.tid.toString(16) + ':' + id);
+    check('the subscriber keeps the root stamp and the signed time in ONE record', !!rec && typeof rec === 'object' && rec.ts === held[0].publishTs && rec.signed === JSON.parse(held[0].json).ts, JSON.stringify(rec));
+    check('there is no second map to fall out of step', !('_appSignedTs' in bam));
+    const before = rows.length; bam.pubsubResetTopicConsumption(R.tid);
+    check('a consumption reset clears the record whole', bam._appDelivered.get(R.tid.toString(16) + ':' + id) === undefined);
+    bam._deliverToApp(R.tid, held[0].json, id, held[0].publishTs, held[0].seq);
+    check('after a reset the held copy is delivered once, as a first delivery', rows.length === before + 1);
+    bam._deliverToApp(R.tid, held[0].json, id, held[0].publishTs, held[0].seq);
+    check('and not twice', rows.length === before + 1); }
 
   // 5. UNSIGNED: no refresh.
   const anon = { v: 1, text: 'no author' };
@@ -215,7 +232,18 @@ async function partC() {
     check('a copy with a later time and a BAD signature does not replace the held body', took === false && heldOf(rr, id).length === 1 && heldOf(rr, id)[0].json === h.json, String(took));
     const other = JSON.parse(h.json); other.ts += 60_000; other.msgId = 'f'.repeat(64);
     check('nor does a copy whose body names another msgId', (await ram._refreshedCopy(rr, { json: JSON.stringify(other), msgId: id, publishTs: h.publishTs + 60_000, seq: h.seq + 1 })) === false && heldOf(rr, id)[0].json === h.json);
-    check('nor an authentic copy at the SAME root stamp', (await ram._refreshedCopy(rr, { json: h.json, msgId: id, publishTs: h.publishTs, seq: h.seq })) === false && heldOf(rr, id).length === 1); }
+    // the shared guard reaches the relay (Aster 45cff463): a pinned id is not replaced there either
+    { const nxt = await kernel.buildEnvelope({ topic: JSON.parse(h.json).topic, message: body, seq: 55, identity: author, sign: true, ts: JSON.parse(h.json).ts + 70 });
+      const mm = { json: JSON.stringify(nxt), msgId: id, publishTs: h.publishTs + 70_000, seq: h.seq + 1 };
+      const mg = rr.merge || (rr.merge = {}); const p0 = mg.pins; mg.pins = new Set([id]);
+      check('an AUTHENTIC later copy does not replace a relay\'s PINNED entry', (await ram._refreshedCopy(rr, mm)) === false && heldOf(rr, id)[0].json === h.json);
+      mg.pins = p0;
+      // A FORGED BASELINE (Aster 45cff463, my point d): the relay cached a copy that never verified, claiming a far-future time.
+      const real = heldOf(rr, id)[0]; const fake = JSON.parse(real.json); fake.ts += 86_400_000; const realJson = real.json; real.json = JSON.stringify(fake);
+      const took2 = await ram._refreshedCopy(rr, mm);
+      check('a forged held copy with a far-future time gives way to the authentic one', took2 === true && !rr.cacheIds.has(id), String(took2));
+      ram._cachePush(rr, { msgId: id, publishTs: real.publishTs, json: realJson, seq: real.seq }); }
+    { const hh = heldOf(rr, id)[0]; check('nor an authentic copy at the SAME root stamp', (await ram._refreshedCopy(rr, { json: hh.json, msgId: id, publishTs: hh.publishTs, seq: hh.seq })) === false && heldOf(rr, id).length === 1); } }
   // A REPLAYED copy at the same signed time is still dropped by the application filter.
   const before = rows[child].length;
   P[relay].peer._axonaManager._replayTo(rr, hexOf(P[child]), 0, false); await wait(300);
@@ -268,9 +296,28 @@ async function partD() {
   const r3 = await ham._ingestStamped(hr, { json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 });
   mg.pins = pins0;
   check('a later publication of a PINNED id is held, not replaced', r3 === 'held' && cur().json === h0.json, String(r3));
+  // THE HOLDER'S ANSWER (Aster 0592e99e): a pinned holder that kept the OLD copy has NOT retained the pushed
+  // publication. No ack, the chain withheld. After the pin goes and the copy lands, it has.
+  { const tHex = [...ham.axonRoles.entries()].find(([, r]) => r === hr)[0].toString(16).padStart(66, '0');
+    const push = { topicId: tHex, rd: { hw: h0.publishTs + 5000, since: null }, msgs: [{ json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 }], dels: [] };
+    const mg2 = hr.merge || (hr.merge = {}); const p2 = mg2.pins; mg2.pins = new Set([id]);
+    await ham._ingestStamped(hr, push.msgs[0]);
+    const ans = ham._replicaRetained(push, hexOf(R.p), 'inline');
+    check('a PINNED holder still holding the old copy does not answer retained', ans === false && cur().json === h0.json, String(ans));
+    check('and its replica chain is withheld', hr.replicaChain === null, JSON.stringify(hr.replicaChain));
+    check('the same envelope under a higher root stamp IS covered', ham._bodyCovers(hr, { json: h0.json, msgId: id, publishTs: h0.publishTs + 9000 }) === true);
+    mg2.pins = p2; }
+  // an OPEN merge offer or pull is a round too (Aster 45cff463): role.sync
+  { const sy = hr.sync || (hr.sync = {}); const om = sy.openMerges; sy.openMerges = new Map([['corr-x', { state: 'offered' }]]);
+    const r5 = await ham._ingestStamped(hr, { json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 });
+    sy.openMerges = om;
+    check('a later publication while a merge OFFER is open is held, not replaced', r5 === 'held' && cur().json === h0.json, String(r5)); }
   // and with all three satisfied it IS taken
   const r4 = await ham._ingestStamped(hr, { json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 });
   check('unpinned, later, at a higher stamp: taken, one entry', r4 === 'held' && heldOf(hr, id).length === 1 && cur().publishTs === h0.publishTs + 5000 && cur().json !== h0.json, String(r4));
+  { const tHex = [...ham.axonRoles.entries()].find(([, r]) => r === hr)[0].toString(16).padStart(66, '0');
+    const push = { topicId: tHex, rd: { hw: h0.publishTs + 5000, since: null }, msgs: [{ json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 }], dels: [] };
+    check('once the copy has landed the holder answers retained and stands its chain', ham._replicaRetained(push, hexOf(R.p), 'inline') === true && hr.replicaChain?.hw === h0.publishTs + 5000, JSON.stringify(hr.replicaChain)); }
 }
 
 async function partE() {
@@ -329,6 +376,42 @@ async function partE() {
   const ahead = probe({ ts: heldTs + 40 });
   check('a probe for a LATER publication than the one held is answered not-held', ahead.join() === 'not-held', ahead.join());
   ram._route = route0; ram._sendIngestAck = ack0;
+
+  // OVERLAP (Aster 0592e99e). One id, two publications in flight at once.
+  { const tHex = tid.toString(16).padStart(66, '0'); const rootHex = hexOf(R.p);
+    const plainJson = heldOf(R.role, id)[0].json, refJson = JSON.stringify(later);
+    const later2 = await kernel.buildEnvelope({ topic: JSON.parse(plainJson).topic, message: body, seq: 62, identity: author, sign: true, ts: heldTs + 90 });
+    const probeOf = () => { const out = []; const r0 = pam._route.bind(pam); for (const f of pam._writeFlights.values()) f.deadline = 0; pam._route = (to, type, payload) => { out.push({ type, payload }); return true; }; pam._flightSweep(); pam._route = r0; return out.find((x) => x.type === PT.RECEIPTPROBE)?.payload; };
+    const entries = () => [...pam._writeFlights.values()].flatMap((f) => [...f.entries.values()]);
+    // plain, then a refresh
+    pam._writeFlights = new Map();
+    const a1 = pam._flightOpen(tid, rootHex, PT.PUB, { topicId: tHex, json: plainJson });
+    const a2 = pam._flightOpen(tid, rootHex, PT.PUB, { topicId: tHex, json: refJson, refresh: true });
+    check('plain then refresh: one entry, now the REFRESH\'s payload', entries().length === 1 && entries()[0].payload.json === refJson && entries()[0].payload.refresh === true);
+    check('under a NEW attempt, so a late receipt for the plain publish no longer binds', a1.attemptId !== a2.attemptId && entries()[0].attemptId === a2.attemptId, JSON.stringify([a1.attemptId, a2.attemptId]));
+    check('and its probe names the refresh\'s signed time', probeOf()?.ts === heldTs + 40);
+    // a refresh, then a plain repeat
+    pam._writeFlights = new Map();
+    const b1 = pam._flightOpen(tid, rootHex, PT.PUB, { topicId: tHex, json: refJson, refresh: true });
+    const b2 = pam._flightOpen(tid, rootHex, PT.PUB, { topicId: tHex, json: plainJson });
+    check('refresh then plain repeat: the entry stays the refresh\'s, same attempt', entries().length === 1 && entries()[0].payload.json === refJson && b1.attemptId === b2.attemptId);
+    // two refreshes: the later takes over, the earlier never takes it back
+    pam._flightOpen(tid, rootHex, PT.PUB, { topicId: tHex, json: JSON.stringify(later2), refresh: true });
+    check('a LATER refresh takes the entry over', entries()[0].payload.json === JSON.stringify(later2));
+    pam._flightOpen(tid, rootHex, PT.PUB, { topicId: tHex, json: refJson, refresh: true });
+    check('an EARLIER refresh does not take it back', entries()[0].payload.json === JSON.stringify(later2));
+    pam._writeFlights = new Map();
+    // the pending entry
+    const pendOf = () => [...pam._pendingPub.values()].find((x) => x.msgId === id);
+    pam._pendingPub.clear(); pam.pubsubPublish(tid, refJson, { postHash: id, refresh: true }); pam.pubsubPublish(tid, plainJson, { postHash: id });
+    check('a plain repeat does not replace a PENDING refresh', pendOf()?.refresh === true && pendOf()?.signedTs === heldTs + 40, JSON.stringify(pendOf() && { r: pendOf().refresh, s: pendOf().signedTs }));
+    pam.pubsubPublish(tid, JSON.stringify(later2), { postHash: id, refresh: true });
+    check('a later refresh does', pendOf()?.signedTs === heldTs + 90);
+    pam.pubsubPublish(tid, refJson, { postHash: id, refresh: true });
+    check('an earlier refresh does not', pendOf()?.signedTs === heldTs + 90);
+    pam._pendingPub.clear(); pam.pubsubPublish(tid, plainJson, { postHash: id }); pam.pubsubPublish(tid, refJson, { postHash: id, refresh: true });
+    check('a refresh replaces a pending PLAIN publish', pendOf()?.refresh === true);
+    pam._pendingPub.clear(); pam._writeFlights = new Map(); }
 
   // THE FLIGHT'S SIDE: the probe it sends for a refresh names the signed time; for a plain publish it names none.
   for (const [refresh, label] of [[true, 'a refresh'], [false, 'a plain publish']]) {

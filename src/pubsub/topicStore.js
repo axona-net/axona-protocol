@@ -432,7 +432,11 @@ export const topicStoreMethods = {
     // is one publication.
     let signedTs = NaN;
     try { const t = JSON.parse(json)?.ts; if (typeof t === 'number') signedTs = t; } catch { /* opaque body: never a refresh */ }
-    const prevSigned = this._appSignedTs.get(key);
+    // ONE record per delivered id (Orion 7b015b48): the root stamp and the signed
+    // time sit in the same entry, so they are evicted and reset TOGETHER. Kept
+    // apart, the signed time could leave first and a refresh would then read as
+    // a duplicate and be dropped.
+    const prevSigned = this._appDelivered.get(key)?.signed;
     if (this._appDelivered.has(key)) {
       // A KILL STILL WINS (fence_kill_claims_state APPb): a later publication
       // whose root stamp is at or below a kill this app has seen is a delayed
@@ -445,9 +449,8 @@ export const topicStoreMethods = {
     }
     if (killedAt !== undefined) this._appDelivered.delete(killKey);   // Orion RAK-APP(a): a passing body is a new publication; its kill record goes
     this._appDelivered.delete(key);                    // re-insert at the LRU tail
-    this._appDelivered.set(key, Number.isFinite(publishTs) ? publishTs : true);
+    this._appDelivered.set(key, { ts: Number.isFinite(publishTs) ? publishTs : true, signed: signedTs });
     if (this._appDelivered.size > APP_DEDUP_MAX) this._appDelivered.delete(this._appDelivered.keys().next().value);
-    if (Number.isFinite(signedTs)) { this._appSignedTs.delete(key); this._appSignedTs.set(key, signedTs); if (this._appSignedTs.size > APP_DEDUP_MAX) this._appSignedTs.delete(this._appSignedTs.keys().next().value); }
     const prev = this._lastSeenTsByTopic.get(topicBig) || 0;
     if (publishTs > prev) this._lastSeenTsByTopic.set(topicBig, publishTs);
     this._confirmPending(topicBig, msgId, signedTs);   // a subscribed publisher saw its own msg → stop retrying (a pending refresh: only by a copy as late as itself)
@@ -475,7 +478,8 @@ export const topicStoreMethods = {
     }
     // 4.131.0 (Orion RAK-2): a kill stamped at or below the body this app holds
     // retracts an EARLIER publication of the same msgId, not this one.
-    const heldAt = this._appDelivered.get(topicBig.toString(16) + ':' + target);
+    const heldRec = this._appDelivered.get(topicBig.toString(16) + ':' + target);
+    const heldAt = (heldRec && typeof heldRec === 'object') ? heldRec.ts : heldRec;   // a body record is { ts, signed }
     if (Number.isFinite(heldAt) && Number.isFinite(killTs) && killTs <= heldAt) return;
     this._appDelivered.set(key, Number.isFinite(killTs) ? killTs : true);
     if (this._appDelivered.size > APP_DEDUP_MAX) this._appDelivered.delete(this._appDelivered.keys().next().value);

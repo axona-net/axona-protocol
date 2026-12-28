@@ -409,6 +409,24 @@ async function main() {
     }
     check(`E1. standalone evaluator: all ${n} non-variant wires observed registered+schemaOk, verdict preserved`, ok === n, `\n   ${miss.join('\n   ')}`);
 
+    // E1b — OPTIONAL declared paths (Republish v0.4; Aster fcd22fb2). `refresh` on PUB and `ts`, `ackTo`,
+    // `flightNonce`, `attemptId` on RECEIPTPROBE are declared and typed, NOT required. A frame without them, with
+    // them, and with one of the wrong type; the handler's verdict is preserved in every case.
+    {
+      const obs = (wire, frame) => { tr.length = 0; const v = wrapFor(wire, () => 'consumed').call({}, certFrame(frame), {}); return { r: tr[0], v }; };
+      const clean = (x) => x.r && x.r.registered === true && x.r.schemaOk === true && x.r.faults == null && x.v === 'consumed';
+      const pub = CERT[T.PUB], probe = CERT[T.RECEIPTPROBE];
+      check('E1b. PUB without refresh: clean', clean(obs(T.PUB, pub)));
+      check('E1b. PUB with refresh:true: clean', clean(obs(T.PUB, { ...pub, refresh: true })));
+      check('E1b. PUB with refresh:false: clean', clean(obs(T.PUB, { ...pub, refresh: false })));
+      { const x = obs(T.PUB, { ...pub, refresh: 'yes' }); check('E1b. PUB with refresh of the wrong type: schema fails as type-mismatch, verdict preserved', x.r.schemaOk === false && x.r.schemaCode === 'type-mismatch' && x.v === 'consumed', JSON.stringify(x.r)); }
+      check('E1b. RECEIPTPROBE with none of the optional four: clean', clean(obs(T.RECEIPTPROBE, probe)));
+      check('E1b. RECEIPTPROBE with ts alone: clean', clean(obs(T.RECEIPTPROBE, { ...probe, ts: 1798480000000 })));
+      check('E1b. RECEIPTPROBE with the routing tuple alone: clean', clean(obs(T.RECEIPTPROBE, { ...probe, ackTo: 'n0', flightNonce: 'fn', attemptId: 'x1' })));
+      check('E1b. RECEIPTPROBE with all four: clean', clean(obs(T.RECEIPTPROBE, { ...probe, ts: 1798480000000, ackTo: 'n0', flightNonce: 'fn', attemptId: 'x1' })));
+      { const x = obs(T.RECEIPTPROBE, { ...probe, ts: 'late' }); check('E1b. RECEIPTPROBE with ts of the wrong type: type-mismatch, verdict preserved', x.r.schemaOk === false && x.r.schemaCode === 'type-mismatch' && x.v === 'consumed', JSON.stringify(x.r)); }
+    }
+
     // E2 — INGESTACK variant discriminator: signed / legacy / numeric-sig → signed / legacy / legacy (F4).
     const drive = (frame) => { tr.length = 0; wrapFor(T.INGESTACK, () => undefined).call({}, certFrame(frame), {}); return tr[0]; };
     const rS = drive(IA_SIGNED), rL = drive(IA_LEGACY), rN = drive({ ...IA_SIGNED, sig: 123 });

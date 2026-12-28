@@ -133,6 +133,17 @@ export const writeFlightMethods = {
     if (!entry) {
       entry = { type, payload, msgId, op, attemptId: (attemptId ? lc(attemptId) : rand16hex()), promotions: 0, tried: [] };
       f.entries.set(ck, entry);
+    } else if (op === 'pub' && payload?.refresh === true && typeof payload.json === 'string' && payload.json !== entry.payload?.json && this._laterPublication(payload.json, entry.payload?.json)) {
+      // ONE ENTRY, ONE PUBLICATION (Aster 0592e99e). The key is (topic, msgId, op),
+      // so a refresh opened while a plain publish, or an earlier refresh, of the
+      // same id is still in flight found that entry and kept ITS payload: the
+      // probe then named no signed time and an ack for the first settled the
+      // second. A later refresh takes the entry over under a NEW attempt, so a
+      // late receipt for the earlier publication no longer binds. A plain repeat
+      // never takes a refresh's entry.
+      entry.type = type; entry.payload = payload;
+      entry.attemptId = attemptId ? lc(attemptId) : rand16hex();
+      entry.promotions = 0; entry.tried = [];
     }
     for (const c of [chain, this._flightChainGet(ck)]) {
       if (!c) continue;
@@ -141,6 +152,14 @@ export const writeFlightMethods = {
       for (const r of (c.tried || [])) { const h = lc(r); if (!entry.tried.includes(h)) entry.tried.push(h); }
     }
     return { ackTo: f.ackTo, flightNonce: f.flightNonce, attemptId: entry.attemptId };
+  },
+
+  // Is envelope json `a` a later publication (by signed time) than json `b`? An
+  // unreadable `b` is older than anything readable.
+  _laterPublication(a, b) {
+    const ts = (j) => { try { const t = JSON.parse(j)?.ts; return typeof t === 'number' ? t : NaN; } catch { return NaN; } };
+    const ta = ts(a), tb = ts(b);
+    return Number.isFinite(ta) && (!Number.isFinite(tb) || ta > tb);
   },
 
   // Called from _onIngestAck: a correlated receipt terminates the entry, and

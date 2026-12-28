@@ -707,6 +707,29 @@ export const wireHandlersMethods = {
     const held = this._heldSignedTs(role, env.msgId);
     return typeof env?.ts === 'number' && Number.isFinite(held) && env.ts > held;
   },
+  // MAY A HELD ENTRY BE REPLACED NOW (Orion 7b015b48, Aster 45cff463). One guard
+  // for the root, a replica and a relay. No while a merge round is in any of its
+  // states: the gate up, completing, a reserve held, an offer or a pull open
+  // (role.sync), or this id pinned or in custody. The merge state object outlives
+  // a round, so its mere presence says nothing. Callers re-ask after every await.
+  _replaceBlocked(role, msgId) {
+    const mg = role.merge, sy = role.sync;
+    if (mg && (mg.gate || mg.completing || mg.reserve || mg.pins?.has(msgId) || mg.custody?.has(msgId))) return true;
+    return !!(sy?.openMerges?.size || sy?.openPulls?.size);
+  },
+  // Does the copy HELD here cover the pushed one (Aster 0592e99e)? An id in the
+  // cache is not that: after a refresh the id is held at an OLDER publication.
+  // Covered: the pushed copy's root stamp is not above the held one's, or its
+  // signed time is not later (one envelope under two roots' stamps is one
+  // publication). A push that carries no body cannot be compared and is covered.
+  _bodyCovers(role, m) {
+    const h = role.cache.find((c) => c.msgId === m.msgId);
+    if (!h) return false;
+    if (!(Number.isFinite(m.publishTs) && m.publishTs > h.publishTs)) return true;
+    let pushed = NaN; try { const t = JSON.parse(m.json)?.ts; if (typeof t === 'number') pushed = t; } catch { /* no body to compare */ }
+    const held = this._heldSignedTs(role, m.msgId);
+    return !(Number.isFinite(pushed) && Number.isFinite(held) && pushed > held);
+  },
   // Remove one held entry by id, keeping the byte count and the id set in step.
   // As an eviction under the caps does: this node no longer vouches for the
   // prefix it replicated (4.160.0), and the shadow mirror is told.
@@ -729,12 +752,21 @@ export const wireHandlersMethods = {
   async _refreshedCopy(role, m) {
     if (!m || typeof m.json !== 'string' || !Number.isFinite(m.publishTs)) return false;
     const held = role.cache.find((c) => c.msgId === m.msgId);
-    if (!held || !(m.publishTs > held.publishTs)) return false;
+    if (!held || !(m.publishTs > held.publishTs) || this._replaceBlocked(role, m.msgId)) return false;
     let env; try { env = JSON.parse(m.json); } catch { return false; }
-    if (!env || env.msgId !== m.msgId || !this._signedLater(role, env)) return false;
+    if (!env || env.msgId !== m.msgId || typeof env.ts !== 'number') return false;
     const v = await verifyEnvelope(env);
     if (!v.ok || !v.signed) return false;
-    if (!role.cacheIds.has(m.msgId) || !this._signedLater(role, env)) return false;   // re-read after the await
+    // THE HELD BASELINE IS VERIFIED TOO (Aster 45cff463): this relay cached it
+    // unverified, so its `ts` is a claim. A held copy that verifies must be the
+    // older publication. One that does NOT verify was never the author's: it
+    // gives way to the authentic copy, where before it would have blocked every
+    // refresh behind a forged far-future time.
+    let heldEnv = null; try { heldEnv = JSON.parse(held.json); } catch { heldEnv = null; }
+    const hv = heldEnv ? await verifyEnvelope(heldEnv) : { ok: false };
+    if (hv.ok && !(hv.signed && typeof heldEnv.ts === 'number' && env.ts > heldEnv.ts)) return false;
+    // re-read after the awaits: the same entry, still replaceable
+    if (role.cache.find((c) => c.msgId === m.msgId) !== held || this._replaceBlocked(role, m.msgId)) return false;
     return this._cacheDrop(role, m.msgId);
   },
 
@@ -790,8 +822,7 @@ export const wireHandlersMethods = {
     let refreshing = false;
     if (role.cacheIds.has(env.msgId)) {
       if (!(refresh && this._republishRefresh && v.signed && this._signedLater(role, env))) return { ok: true, msgId: env.msgId, dup: true };
-      const mg = role.merge;   // the state object outlives a round: a round is its gate, its reserve, or a pin or custody on THIS id
-      if (mg && (mg.gate || mg.reserve || mg.pins?.has(env.msgId) || mg.custody?.has(env.msgId))) { this._log('info', 'refresh-refused-merge-round', { topic: idHex(role.topicId).slice(0, 12), msgId: String(env.msgId).slice(0, 12) }); return { ok: false, reason: 'refresh-merge-round', msgId: env.msgId }; }
+      if (this._replaceBlocked(role, env.msgId)) { this._log('info', 'refresh-refused-merge-round', { topic: idHex(role.topicId).slice(0, 12), msgId: String(env.msgId).slice(0, 12) }); return { ok: false, reason: 'refresh-merge-round', msgId: env.msgId }; }
       refreshing = true;
     }
     const tv = this._tombstoneVerdict(role, env.msgId, json);           // 4.131.0: decide now, commit a supersede only after the cache write (Aster R1)
@@ -1134,8 +1165,7 @@ export const wireHandlersMethods = {
     let replacing = false;
     if (role.cacheIds.has(m.msgId)) {
       const heldE = role.cache.find((c) => c.msgId === m.msgId);
-      const mg = role.merge;
-      const roundHolds = !!(mg && (mg.pins?.has(m.msgId) || mg.custody?.has(m.msgId)));
+      const roundHolds = this._replaceBlocked(role, m.msgId);      // the ONE guard root, replica and relay share (Aster 45cff463)
       if (!(v.signed && !roundHolds && heldE && Number.isFinite(m.publishTs) && m.publishTs > heldE.publishTs && this._signedLater(role, env))) return 'held';   // already have it
       replacing = true;
     }
@@ -1352,7 +1382,11 @@ export const wireHandlersMethods = {
       ? role.cache.reduce((t, e) => Math.max(t, e.publishTs ?? -Infinity), -Infinity) : -Infinity;
     for (const m of (Array.isArray(payload.msgs) ? payload.msgs : [])) {
       if (!m) return drop();
-      if (role.cacheIds.has(m.msgId) || role.tombstones.has(m.msgId)) continue;
+      // HELD means the held copy COVERS the pushed publication (Aster 0592e99e).
+      // A holder that kept an older copy (pinned through a round, say) has not
+      // retained this one: no ack, the chain is withheld, the root pushes again.
+      if (role.cacheIds.has(m.msgId)) { if (this._bodyCovers(role, m)) continue; return drop(); }
+      if (role.tombstones.has(m.msgId)) continue;
       if (sup && sup.has(m.msgId) && newestHeld >= sup.get(m.msgId)) continue;
       return drop();
     }
