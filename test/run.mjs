@@ -50,6 +50,7 @@ import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
+import { failureReport, keepOutput } from './lib/failureReport.mjs';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = dirname(TEST_DIR);
@@ -299,8 +300,19 @@ if (failed.length || timedOut.length) {
   console.log('\n──────── failures ────────');
   for (const r of [...failed, ...timedOut]) {
     console.log(`\n✗ ${r.file}  (${r.verdict}${r.code != null ? `, exit ${r.code}` : ''}${r.signal ? `, ${r.signal}` : ''})`);
-    const tail = r.output.trimEnd().split('\n').slice(-25);
-    for (const line of tail) console.log(`    ${line}`);
+    // Every line that marks a failure, wherever it sits, THEN the tail: a suite
+    // prints its ✗ where the check is and 60 passes after it (see lib/failureReport.mjs).
+    const rep = failureReport(r.output);
+    if (rep.marked.length) {
+      console.log('    failing lines above the tail:');
+      for (const m of rep.marked) console.log(`    ${String(m.line).padStart(5)}: ${m.text}`);
+      if (rep.omitted) console.log(`    … and ${rep.omitted} more`);
+      console.log('    last lines:');
+    }
+    for (const line of rep.tail) console.log(`    ${line}`);
+    // The whole output, kept. A write that fails must not hide the failure it reports.
+    try { console.log(`    whole output: ${keepOutput(r.file, r.output)}`); }
+    catch (e) { console.log(`    whole output NOT kept: ${e.message}`); }
   }
 }
 

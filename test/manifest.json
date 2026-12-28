@@ -826,6 +826,11 @@
       "class": "default"
     },
     {
+      "file": "smoke_runner_failure_report.mjs",
+      "class": "default",
+      "note": "run.mjs's report for a failed suite: every line that marks a failure, wherever it sits, then the tail, and the whole output kept on disk. Through 4.176.1 only the last 25 lines were printed and a 90-check suite's one failing check was never named (fence_bridge_return_peer, 2026-12-27 and 12-28; Orion 51e0ed71, Aster 7f6f235d)."
+    },
+    {
       "file": "smoke_std_message.mjs",
       "class": "default"
     },
