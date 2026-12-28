@@ -826,6 +826,11 @@
       "class": "default"
     },
     {
+      "file": "fence_verify_delivered_relay.mjs",
+      "class": "default",
+      "note": "The publisher pair through the kernel's COPY path (Aster a70d0016's reproduction, kept). Five fully connected sim peers, maxDirect 2, rootReplicas 0, all subscribed, one signed body. A subscribed non-root relay and a subscriber below it: both live rows verify. Both readers' consumption is cleared and the relay's _replayTo is driven for itself and the child: each receives exactly one row, ok and signed by the author, with msgId, publisherTs, publisherSeq, ts and seq equal to its live row. 11 checks."
+    },
+    {
       "file": "fence_verify_delivered.mjs",
       "class": "default",
       "note": "A subscriber verifies a DELIVERED signed message with no pull (David 2026-12-28: 'Doing a pull is expensive. Why can't a signed message be verified by the receiver?'). Delivery replaces a row's ts and seq with the root's stamp and both are under the signature, so verifyEnvelope(row) answers bad_signature for an authentic row (kept here as a control). The row now also carries the publisher pair, publisherTs and publisherSeq, captured together before either restamp; verifyDelivered(row) puts them back. Refused: a changed body, publisherTs, publisherSeq, topic or signer, and a row carrying one of the pair. Partial restamps (time only, sequence only) driven through the real dispatcher still carry the whole pair and verify. The root's stamp is not signed and does not affect the verdict. Unsigned is ok with signed:false; retraction and termination rows are not messages; a pulled copy verifies as it stands. 35 checks on real peers over the sim transport."
