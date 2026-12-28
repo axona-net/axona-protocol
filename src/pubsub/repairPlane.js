@@ -251,7 +251,7 @@ export const repairPlaneMethods = {
         const via = this._pubVia(tb);
         p.via = via[0] ?? null;
         if (isKill) this._send(T.KILL, { topicId: idHex(tb), via, kill: p.kill });
-        else        this._send(T.PUB,  { topicId: idHex(tb), via, json: p.json });
+        else        this._send(T.PUB,  { topicId: idHex(tb), via, json: p.json, ...(p.refresh ? { refresh: true } : {}) });
       }
     }
 
@@ -1358,7 +1358,7 @@ export const repairPlaneMethods = {
         if (!p) return;                                 // confirmed or aged out → quench
         const via = this._pubVia(topicBig);
         p.via = via[0] ?? null;
-        this._send(T.PUB, { topicId: idHex(topicBig), via, json: p.json });
+        this._send(T.PUB, { topicId: idHex(topicBig), via, json: p.json, ...(p.refresh ? { refresh: true } : {}) });
         i++; step();
       }, gaps[i]);
       if (typeof h.unref === 'function') h.unref();

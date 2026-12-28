@@ -131,6 +131,7 @@ export class AxonaManager {
     killProofs = null,             // 4.131.0: carry + retain the author's signed kill proof with every tombstone (DEFAULT-ON; null = env KILL_PROOFS, default 1)
     frameRegistry = false,         // REF-1.1 S2: DEFAULT-OFF Boundary-1 frame-contract registry (shadow-wraps the 19 routed handlers; observe-only; byte-identical flag-off)
     replicateDelta = null,         // 4.160.0 (David 2026-11-20): eager cohort replicate sends only messages newer than each replica's last credited push. DEFAULT OFF; null = env REPLICATE_DELTA
+    republishRefresh = null,       // David 2026-12-28: a refresh asked for by name renews a held message. OFF until the whole fleet carries it.
     regionRoles = null,            // David 2026-11-13: a role goes only to a node in the topic's region (regionRoles.js). DEFAULT ON since 4.165.0 (David 2026-12-08: "arm the rule in production and testnet"); regionRoles:false or REGION_ROLES=0 turns it off; null = env REGION_ROLES
     cutover = null,
     hintRefresh = null,            // Closer-Born v0.6 3d hint refresh (David 2026-11-03): DEFAULT OFF; null = env HINT_REFRESH
@@ -429,6 +430,14 @@ export class AxonaManager {
     // REGION ROLES (regionRoles.js; David 2026-11-13): a role goes only to a node
     // in the topic's region. Routing is untouched. Reverses I-16 for roles.
     this._regionRoles     = !!(regionRoles ?? envNum('REGION_ROLES', 1));
+    // REPUBLISH REFRESH (axona-docs Republish-Extends-The-Hold-v0.3). Read ONLY by
+    // a root, at ingest. DEFAULT OFF, an exception to default-on that David
+    // approved 2026-12-28 ("ship the refresh switch off until the fleet is
+    // updated"): a relay, replica or subscriber on an older kernel drops the
+    // refreshed copy, so a refresh is whole only once every node has this.
+    // Off, pub(..., { refresh: true }) is a plain repeat: dup.
+    this._republishRefresh = !!(republishRefresh ?? envNum('REPUBLISH_REFRESH', 0));
+    this._appSignedTs = new Map();   // topic:msgId -> the publisher's signed ts last delivered to the app (see _deliverToApp)
     // 6b SUCCESSOR GATE (successorGate.js): an 'app' process holding a root
     // reports degraded: no-successor while no replica is current, and re-seats.
     this._successorGate   = !!(successorGate ?? envNum('SUCCESSOR_GATE', 0));
@@ -1926,8 +1935,9 @@ export class AxonaManager {
     // one entry per topic. Each message on each topic is independently retried.
     let pmsgId = null; try { pmsgId = JSON.parse(json)?.msgId ?? null; } catch { /* opaque body */ }
     const via = this._pubVia(topicId);
-    if (pmsgId) this._pendingPub.set(pendingKey(topicId, pmsgId), { topicBig: topicId, msgId: pmsgId, json, at: this._now(), tries: 0, via: via[0] ?? null });
-    this._send(T.PUB, { topicId: idHex(topicId), via, json });
+    const refresh = meta.refresh === true;           // rides in the frame, beside the envelope; every re-send of this publication carries it
+    if (pmsgId) this._pendingPub.set(pendingKey(topicId, pmsgId), { topicBig: topicId, msgId: pmsgId, json, at: this._now(), tries: 0, via: via[0] ?? null, ...(refresh ? { refresh: true } : {}) });
+    this._send(T.PUB, { topicId: idHex(topicId), via, json, ...(refresh ? { refresh: true } : {}) });
     this._latStage(pmsgId, 'pub:send');
     // Early re-sends — ONE plan, ONE pump (v4.25.0, Phase 6): a cold publisher
     // (not yet integrated) front-loads burst waves while its table warms; a WARM

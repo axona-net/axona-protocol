@@ -1,0 +1,242 @@
+// =====================================================================
+// fence_republish_refresh.mjs — a refresh, asked for by name, gives a held
+// message a new hold and delivers it again. A plain repeat does neither.
+//
+// David 2026-12-28: "Re-publishing should extend a message's 24-hour lifetime."
+// then "Go with A for republish." then "Refresh by name." then "Yes, ship the
+// refresh switch off until the fleet is updated."
+// Design: axona-docs architecture/Republish-Extends-The-Hold-v0.3.md.
+//
+// peer.pub builds a new envelope, with a new signed time, on every call. An
+// application that lost an acknowledgement calls pub again with the same body
+// (axona-chat does). That must stay a duplicate (Aster e0ef5d8a). Only
+// pub(..., { refresh: true }) refreshes, and only while the root has
+// republishRefresh on (env REPUBLISH_REFRESH, default OFF).
+//
+// PART A: two peers, the switch ON at both. PART B: the switch OFF.
+// PART C: five peers, so the refresh crosses a RELAY to a subscriber below it.
+// Run: node test/fence_republish_refresh.mjs
+// =====================================================================
+import { AxonaPeer, AxonaDomain, NeuronNode, AxonaManager, Synapse,
+         SimNetwork, simTransport, createNodeIdentity, createAuthorIdentity, clz264,
+         verifyEnvelope, ANONYMOUS } from '../src/index.js';
+import * as kernel from '../src/index.js';
+import { readDispatchCapability } from '../src/registry/index.js';
+import { sealTestDht } from './lib/testCapability.mjs';
+
+let passed = 0, failed = 0;
+const check = (label, ok, x = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + x}`); ok ? passed++ : failed++; };
+const wait  = (ms) => new Promise(r => setTimeout(r, ms));
+const REGION = { lat: 38, lng: -77 };
+
+async function makePeer(network, mopts = {}) {
+  const id = await createNodeIdentity(REGION);
+  const transport = simTransport({ network, identity: id, heartbeatMs: 0 });
+  await transport.start(id.id);
+  const node = new NeuronNode({ id: BigInt('0x' + id.id), lat: REGION.lat, lng: REGION.lng });
+  node.transport = transport;
+  const peer = new AxonaPeer({ domain: new AxonaDomain({ k: 20 }), node, nodeIdentity: id, transport });
+  await peer.start();
+  const dht = {
+    getSelfId:       () => peer.getNodeId(),
+    findKClosest:    (...a) => peer.findKClosest(...a),
+    verdictsSupported: true,
+    routeMessage:    (...a) => peer.routeMessage(...a),
+    sendDirect:      async (pid, t, p) => {
+      if (pid === peer.getNodeId()) {
+        const h = peer._directHandlers?.get(t); if (!h) return false;
+        await h(p, { fromId: peer.getNodeId(), type: t }); return true;
+      }
+      return peer.sendDirect(pid, t, p);
+    },
+    onRoutedMessage: (t, h) => readDispatchCapability(peer).routed(t, h),
+    onDirectMessage: (t, h) => peer.onDirectMessage(t, h),
+  };
+  peer._axonaManager = new AxonaManager({ dht: sealTestDht(dht), ...mopts });
+  return { peer, id };
+}
+function admit(localPeer, remoteHex) {
+  const rb = BigInt('0x' + remoteHex);
+  const syn = new Synapse({ peerId: rb, latencyMs: 1, stratum: clz264(localPeer._node.id ^ rb) });
+  syn.weight = 0.5; syn.inertia = 0; syn._addedBy = 'test';
+  localPeer._node.synaptome.set(rb, syn);
+}
+
+const hexOf = (p) => p.id.id.toLowerCase();
+const rootOf = (P, id) => { for (const p of P) for (const [k, r] of p.peer._axonaManager.axonRoles) if (r.isRoot && r.cacheIds.has(id)) return { p, role: r, tid: k }; return null; };
+const heldOf = (role, id) => role.cache.filter((c) => c.msgId === id);
+
+async function mesh(n, mopts) {
+  const net = new SimNetwork(); const P = [];
+  for (let i = 0; i < n; i++) P.push(await makePeer(net, mopts));
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+    await P[i].peer._transport.openConnection(P[j].id.id);
+    admit(P[i].peer, P[j].id.id); admit(P[j].peer, P[i].id.id);
+  }
+  await wait(80);
+  return P;
+}
+
+async function partA() {
+  console.log('\nPART A — two peers, the switch ON');
+  const [A, B] = await mesh(2, { republishRefresh: true, rootReplicas: 0 });
+  const author = await createAuthorIdentity();
+  const topic = { region: 'useast', name: 'republish-refresh-a' };
+  const rows = []; await B.peer.sub(topic, (r) => rows.push(r), { since: 'all' }); await wait(120);
+  const body = { v: 1, text: 'held, then refreshed' };
+  const of = (id) => rows.filter((r) => r.msgId === id && !r.deleted);
+
+  const id = await A.peer.pub(topic, body, { signWith: author }); await wait(250);
+  check('the first publication is delivered once', of(id).length === 1, String(of(id).length));
+  const R = rootOf([A, B], id);
+  check('a root holds it', !!R); if (!R) return;
+  const first = heldOf(R.role, id)[0], row1 = of(id)[0];
+
+  // 1. A PLAIN REPEAT: a new envelope, a later signed time, the same id. A duplicate.
+  await wait(30);
+  const id2 = await A.peer.pub(topic, body, { signWith: author }); await wait(300);
+  check('a plain repeat has the same msgId', id2 === id);
+  check('a plain repeat is NOT delivered again', of(id).length === 1, String(of(id).length));
+  check('the root still holds ONE entry, at the FIRST stamp', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs === first.publishTs);
+
+  // 2. A REFRESH.
+  const seqBefore = R.role.seq;
+  const id3 = await A.peer.pub(topic, body, { signWith: author, refresh: true }); await wait(350);
+  check('a refresh has the same msgId', id3 === id);
+  check('a refresh IS delivered again: two rows, one msgId', of(id).length === 2, String(of(id).length));
+  const held = heldOf(R.role, id);
+  check('the root holds ONE entry for the id', held.length === 1, String(held.length));
+  check('at a LATER stamp: the hold was renewed', held[0] && held[0].publishTs > first.publishTs, JSON.stringify({ was: first.publishTs, now: held[0]?.publishTs }));
+  check('it took the NEXT seq', held[0] && held[0].seq === seqBefore + 1 && R.role.seq === seqBefore + 1, JSON.stringify({ before: seqBefore, held: held[0]?.seq }));
+  check('the cache byte count is that of the entries held', R.role.cacheBytes === R.role.cache.reduce((t, c) => t + c.bytes, 0));
+  const row2 = of(id)[1];
+  if (row2) {
+    check('the refreshed row carries the root\'s new ts and seq', row2.ts === held[0].publishTs && row2.seq === held[0].seq);
+    check('and a LATER publisher time than the first row', row2.publisherTs > row1.publisherTs, JSON.stringify({ a: row1.publisherTs, b: row2.publisherTs }));
+    for (const [n, r] of [['first', row1], ['refreshed', row2]]) { const v = await kernel.verifyDelivered(r); check(`verifyDelivered passes on the ${n} row`, v.ok === true && v.signed === true && v.signerPubkey === author.pubkeyHex, JSON.stringify(v)); }
+  }
+
+  // 3. THE SAME REFRESH ENVELOPE AGAIN (the write flight re-sending one envelope): a duplicate.
+  const am = R.p.peer._axonaManager;
+  const again = await am._ingestPublish(R.role, held[0].json, null, true);
+  check('the same refresh envelope arriving again is dup', again.ok === true && again.dup === true, JSON.stringify(again));
+  // 4. AN OLDER envelope asking for a refresh: a duplicate. It never undoes a newer one.
+  const older = await am._ingestPublish(R.role, first.json, null, true);
+  check('an EARLIER envelope asking for a refresh is dup', older.ok === true && older.dup === true, JSON.stringify(older));
+  check('and the held entry is unchanged', heldOf(R.role, id)[0].publishTs === held[0].publishTs && of(id).length === 2);
+
+  // 4b. DURING A MERGE ROUND a pinned entry is not replaced: refused, unacknowledged, nothing changed.
+  { const env = await kernel.buildEnvelope({ topic: JSON.parse(held[0].json).topic, message: body, seq: 99, identity: author, sign: true, ts: Date.now() + 5 });
+    const mg = R.role.merge || (R.role.merge = {}); const pins0 = mg.pins; mg.pins = new Set([id]);
+    const r = await am._ingestPublish(R.role, JSON.stringify(env), null, true);
+    mg.pins = pins0;
+    check('a refresh of an id PINNED by a merge round is refused, not acknowledged', r.ok === false && r.reason === 'refresh-merge-round', JSON.stringify(r));
+    check('and nothing changed', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs === held[0].publishTs && of(id).length === 2); }
+
+  // 5. UNSIGNED: no refresh.
+  const anon = { v: 1, text: 'no author' };
+  const u1 = await A.peer.pub(topic, anon, { signWith: ANONYMOUS }); await wait(250);
+  await wait(20); await A.peer.pub(topic, anon, { signWith: ANONYMOUS, refresh: true }); await wait(300);
+  check('an UNSIGNED message is not refreshed: delivered once', of(u1).length === 1, String(of(u1).length));
+
+  // 6. A KILLED message is not revived by a refresh.
+  const kb = { v: 1, text: 'to be killed' };
+  const k1 = await A.peer.pub(topic, kb, { signWith: author }); await wait(250);
+  await A.peer.kill(topic, k1, { signWith: author }); await wait(300);
+  const n0 = of(k1).length;
+  const heldBefore = R.role.cacheIds.has(k1);
+  check('the kill removed it from the root', heldBefore === false);
+  // 6b. A KILL STILL WINS at the subscriber (found by fence_kill_claims_state APPb on the first full run):
+  // a LATER-signed copy whose root stamp is at or below a kill the app has seen is not delivered.
+  { const killRow = rows.find((r) => r.msgId === k1 && r.deleted); const bam = B.peer._axonaManager;
+    check('the subscriber saw the kill', !!killRow && Number.isFinite(killRow.ts));
+    if (killRow) {
+      const late = await kernel.buildEnvelope({ topic: JSON.parse(first.json).topic, message: kb, seq: 77, identity: author, sign: true, ts: Date.now() + 9 });
+      const before = rows.length;
+      bam._deliverToApp(R.tid, JSON.stringify(late), k1, killRow.ts - 1, 500);
+      check('a later-signed copy stamped BELOW the seen kill is not delivered', rows.length === before, String(rows.length - before));
+      bam._deliverToApp(R.tid, JSON.stringify(late), k1, killRow.ts, 501);
+      check('nor one stamped AT the kill', rows.length === before, String(rows.length - before)); } }
+  return { A, B, author, topic, id, of, R, n0, k1, kb };
+}
+
+async function partB() {
+  console.log('\nPART B — the switch OFF (the default): a refresh is a plain repeat');
+  const [A, B] = await mesh(2, { rootReplicas: 0 });
+  const author = await createAuthorIdentity();
+  const topic = { region: 'useast', name: 'republish-refresh-b' };
+  const rows = []; await B.peer.sub(topic, (r) => rows.push(r), { since: 'all' }); await wait(120);
+  const body = { v: 1, text: 'switch off' };
+  const id = await A.peer.pub(topic, body, { signWith: author }); await wait(250);
+  const R = rootOf([A, B], id); check('a root holds it', !!R); if (!R) return;
+  check('the switch reads off by default', R.p.peer._axonaManager._republishRefresh === false);
+  const stamp = heldOf(R.role, id)[0].publishTs;
+  await wait(30); await A.peer.pub(topic, body, { signWith: author, refresh: true }); await wait(300);
+  check('refresh: true is NOT delivered again', rows.filter((r) => r.msgId === id).length === 1);
+  check('and the hold is NOT renewed', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs === stamp);
+}
+
+async function partC() {
+  console.log('\nPART C — five peers: the refresh crosses a relay to a subscriber below it');
+  const P = await mesh(5, { republishRefresh: true, rootReplicas: 0, maxDirect: 2 });
+  const author = await createAuthorIdentity();
+  const topic = { region: 'useast', name: 'republish-refresh-c' };
+  const rows = P.map(() => []);
+  for (let i = 0; i < P.length; i++) await P[i].peer.sub(topic, (r) => rows[i].push(r), { since: 'all' });
+  await wait(400);
+  const body = { v: 1, text: 'through a relay' };
+  const id = await P[0].peer.pub(topic, body, { signWith: author });
+  let relay = -1, child = -1;
+  for (let t = 0; t < 60 && relay < 0; t++) {
+    await wait(100);
+    for (let i = 0; i < P.length && relay < 0; i++) for (const [, r] of P[i].peer._axonaManager.axonRoles) {
+      if (r.isRoot || !r.cacheIds.has(id)) continue;
+      const c = P.findIndex((q, j) => j !== i && r.subscribers.has(hexOf(q)) && rows[j].some((x) => x.msgId === id));
+      if (c >= 0) { relay = i; child = c; }
+    }
+  }
+  check('a non-root relay holds the body and has a subscriber below it', relay >= 0 && child >= 0); if (relay < 0) return;
+  check('all five received it once', rows.every((r) => r.filter((x) => x.msgId === id).length === 1), JSON.stringify(rows.map((r) => r.filter((x) => x.msgId === id).length)));
+  await wait(30); await P[0].peer.pub(topic, body, { signWith: author }); await wait(500);
+  check('a plain repeat reaches nobody a second time', rows.every((r) => r.filter((x) => x.msgId === id).length === 1), JSON.stringify(rows.map((r) => r.filter((x) => x.msgId === id).length)));
+  await P[0].peer.pub(topic, body, { signWith: author, refresh: true }); await wait(900);
+  check('after the refresh ALL FIVE hold two rows, the child below the relay included', rows.every((r) => r.filter((x) => x.msgId === id).length === 2), JSON.stringify(rows.map((r) => r.filter((x) => x.msgId === id).length)));
+  const rr = [...P[relay].peer._axonaManager.axonRoles.values()].find((r) => r.cache.some((c) => c.msgId === id));
+  const R = rootOf(P, id);
+  check('the relay holds ONE entry for the id, at the root\'s new stamp', !!rr && !!R && heldOf(rr, id).length === 1 && heldOf(rr, id)[0].publishTs === heldOf(R.role, id)[0].publishTs,
+    JSON.stringify({ relay: rr && heldOf(rr, id).map((c) => c.publishTs), root: R && heldOf(R.role, id).map((c) => c.publishTs) }));
+  const c2 = rows[child].filter((x) => x.msgId === id)[1];
+  if (c2) { const v = await kernel.verifyDelivered(c2); check('the child\'s refreshed row verifies as the author\'s', v.ok === true && v.signed === true && v.signerPubkey === author.pubkeyHex, JSON.stringify(v)); }
+  // A FORGED replacement: this path is unverified, so a relay VERIFIES a copy before it replaces a held body.
+  { const ram = P[relay].peer._axonaManager; const h = heldOf(rr, id)[0];
+    const forged = JSON.parse(h.json); forged.ts += 60_000;                       // a later signed time, the signature no longer valid
+    const took = await ram._refreshedCopy(rr, { json: JSON.stringify(forged), msgId: id, publishTs: h.publishTs + 60_000, seq: h.seq + 1 });
+    check('a copy with a later time and a BAD signature does not replace the held body', took === false && heldOf(rr, id).length === 1 && heldOf(rr, id)[0].json === h.json, String(took));
+    const other = JSON.parse(h.json); other.ts += 60_000; other.msgId = 'f'.repeat(64);
+    check('nor does a copy whose body names another msgId', (await ram._refreshedCopy(rr, { json: JSON.stringify(other), msgId: id, publishTs: h.publishTs + 60_000, seq: h.seq + 1 })) === false && heldOf(rr, id)[0].json === h.json);
+    check('nor an authentic copy at the SAME root stamp', (await ram._refreshedCopy(rr, { json: h.json, msgId: id, publishTs: h.publishTs, seq: h.seq })) === false && heldOf(rr, id).length === 1); }
+  // A REPLAYED copy at the same signed time is still dropped by the application filter.
+  const before = rows[child].length;
+  P[relay].peer._axonaManager._replayTo(rr, hexOf(P[child]), 0, false); await wait(300);
+  check('a replay of what the child already has delivers nothing new', rows[child].length === before, String(rows[child].length - before));
+}
+
+async function main() {
+  console.log('fence_republish_refresh — refresh by name');
+  const a = await partA();
+  if (a) {
+    const { A, author, topic, of, R, n0, k1, kb } = a;
+    await A.peer.pub(topic, kb, { signWith: author, refresh: true }); await wait(300);
+    // 4.131.0 stands and is not changed here: an author may publish a killed body again, and a
+    // publish stamped after the kill is a new publication. A refresh of an id the root does not
+    // hold is an ordinary publication, so it does exactly that (fence_republish_after_kill*).
+    check('a refresh of a KILLED message is an ordinary publication after a kill: held again', R.role.cacheIds.has(k1) === true);
+    check('and delivered once more, as a plain publish after a kill is', of(k1).length === n0 + 1, JSON.stringify({ before: n0, after: of(k1).length }));
+    check('with ONE entry held', heldOf(R.role, k1).length === 1);
+  }
+  await partB();
+  await partC();
+  console.log(`\nResult: ${passed} passed, ${failed} failed`);
+  process.exit(failed === 0 ? 0 : 1);
+}
+main().catch((e) => { console.error('fence threw:', e); process.exit(2); });

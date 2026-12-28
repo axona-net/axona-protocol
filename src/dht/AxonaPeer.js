@@ -4795,7 +4795,7 @@ export class AxonaPeer extends DHT {
     // postHash = envelope.msgId makes the replay cache searchable by content hash
     // for peer.pull (A3). v0.3: no publisher anchor, no publishId — dedup is the
     // content-addressed msgId; placement is the topic id's region byte.
-    am.pubsubPublish(desc.topicIdBig, json, { postHash: envelope.msgId });
+    am.pubsubPublish(desc.topicIdBig, json, { postHash: envelope.msgId, refresh: opts.refresh === true });   // refresh BY NAME (Republish v0.3): a plain repeat stays a duplicate
     return envelope.msgId;
   }
 

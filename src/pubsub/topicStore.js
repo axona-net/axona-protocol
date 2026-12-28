@@ -425,8 +425,21 @@ export const topicStoreMethods = {
     // stamps; a legacy `true` carries none and keeps the old exactly-once.
     const killKey = topicBig.toString(16) + ':kill:' + msgId;
     const killedAt = this._appDelivered.get(killKey);
+    // REFRESH (Republish v0.3): exactly-once per PUBLICATION, and a publication
+    // is identified by the publisher's SIGNED time. A copy of a delivered id
+    // whose signed time is later is a refresh and is delivered. The ROOT's stamp
+    // is not the test: two roots in a split stamp one envelope twice, and that
+    // is one publication.
+    let signedTs = NaN;
+    try { const t = JSON.parse(json)?.ts; if (typeof t === 'number') signedTs = t; } catch { /* opaque body: never a refresh */ }
+    const prevSigned = this._appSignedTs.get(key);
     if (this._appDelivered.has(key)) {
-      if (!(Number.isFinite(killedAt) && Number.isFinite(publishTs) && publishTs > killedAt)) return;   // exactly-once
+      // A KILL STILL WINS (fence_kill_claims_state APPb): a later publication
+      // whose root stamp is at or below a kill this app has seen is a delayed
+      // copy of something already retracted, however late its signed time.
+      const underKill = Number.isFinite(killedAt) && Number.isFinite(publishTs) && publishTs <= killedAt;
+      const refreshed = !underKill && Number.isFinite(signedTs) && Number.isFinite(prevSigned) && signedTs > prevSigned;
+      if (!refreshed && !(Number.isFinite(killedAt) && Number.isFinite(publishTs) && publishTs > killedAt)) return;   // exactly-once
     } else if (Number.isFinite(killedAt) && Number.isFinite(publishTs) && publishTs <= killedAt) {
       return;                                          // pre-kill copy after its kill
     }
@@ -434,6 +447,7 @@ export const topicStoreMethods = {
     this._appDelivered.delete(key);                    // re-insert at the LRU tail
     this._appDelivered.set(key, Number.isFinite(publishTs) ? publishTs : true);
     if (this._appDelivered.size > APP_DEDUP_MAX) this._appDelivered.delete(this._appDelivered.keys().next().value);
+    if (Number.isFinite(signedTs)) { this._appSignedTs.delete(key); this._appSignedTs.set(key, signedTs); if (this._appSignedTs.size > APP_DEDUP_MAX) this._appSignedTs.delete(this._appSignedTs.keys().next().value); }
     const prev = this._lastSeenTsByTopic.get(topicBig) || 0;
     if (publishTs > prev) this._lastSeenTsByTopic.set(topicBig, publishTs);
     this._confirmPending(topicBig, msgId);             // a subscribed publisher saw its own msg → stop retrying

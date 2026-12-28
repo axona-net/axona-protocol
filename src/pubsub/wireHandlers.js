@@ -674,7 +674,7 @@ export const wireHandlersMethods = {
     // THE CUT (dual-root packet 4(d)): capture {role0, gen0} ONCE, here,
     // before _ingestPublish's first await; the stamp re-checks it.
     const cut = this._cutCapture(role);
-    const ingest = await this._ingestPublish(role, payload.json, cut);
+    const ingest = await this._ingestPublish(role, payload.json, cut, payload.refresh === true);
     if (ingest?.ok) this._sendIngestAck(meta?.fromId, role, ingest.msgId, 'pub', payload);
     else if (ingest?.reason === 'cut') this._cutDisposition(topicBig, T.PUB, payload);   // forwarded, not ingested: no ack from here
     return 'consumed';
@@ -695,10 +695,53 @@ export const wireHandlersMethods = {
     this._undeliverable(type, topicBig, 'cut-no-forward');
   },
 
+  // ── REFRESH (Republish v0.3) ────────────────────────────────────────
+  // The publisher's signed time of the copy this role holds, or NaN.
+  _heldSignedTs(role, msgId) {
+    const e = role.cache.find((c) => c.msgId === msgId);
+    if (!e) return NaN;
+    try { const t = JSON.parse(e.json)?.ts; return typeof t === 'number' ? t : NaN; } catch { return NaN; }
+  },
+  // Is this (already verified) envelope a LATER publication than the held copy?
+  _signedLater(role, env) {
+    const held = this._heldSignedTs(role, env.msgId);
+    return typeof env?.ts === 'number' && Number.isFinite(held) && env.ts > held;
+  },
+  // Remove one held entry by id, keeping the byte count and the id set in step.
+  // As an eviction under the caps does: this node no longer vouches for the
+  // prefix it replicated (4.160.0), and the shadow mirror is told.
+  _cacheDrop(role, msgId) {
+    const i = role.cache.findIndex((c) => c.msgId === msgId);
+    if (i < 0) return false;
+    const old = role.cache.splice(i, 1)[0];
+    role.cacheIds.delete(msgId);
+    role.cacheBytes -= old.bytes;
+    role.replicaChain = null;
+    if (this._tombAuthority) this._taObserveEvict(role, msgId);
+    return true;
+  },
+  // A relay holds this id and a DELIVER brings it again. That is a duplicate
+  // unless the body is a LATER publication by the same author: signed, valid,
+  // its msgId the hash of that author and body, its signed time later than the
+  // held copy's, and its root stamp higher. This path is otherwise unverified,
+  // so a replacement is VERIFIED here: a forged frame must not swap a held
+  // body. True: the old entry is dropped and the caller caches and re-fans.
+  async _refreshedCopy(role, m) {
+    if (!m || typeof m.json !== 'string' || !Number.isFinite(m.publishTs)) return false;
+    const held = role.cache.find((c) => c.msgId === m.msgId);
+    if (!held || !(m.publishTs > held.publishTs)) return false;
+    let env; try { env = JSON.parse(m.json); } catch { return false; }
+    if (!env || env.msgId !== m.msgId || !this._signedLater(role, env)) return false;
+    const v = await verifyEnvelope(env);
+    if (!v.ok || !v.signed) return false;
+    if (!role.cacheIds.has(m.msgId) || !this._signedLater(role, env)) return false;   // re-read after the await
+    return this._cacheDrop(role, m.msgId);
+  },
+
   // Root ingress: authenticate, enforce write policy, stamp, cache, fan out.
   // `cut` is the caller's entry-time capture; the stamp below is refused when
   // the role was cut (or demoted) while this function awaited.
-  async _ingestPublish(role, json, cut = null) {
+  async _ingestPublish(role, json, cut = null, refresh = false) {
     let env;
     try { env = JSON.parse(json); } catch { this._log('warn', 'drop-unparseable'); return { ok: false, reason: 'unparseable' }; }
     this._latStage(env?.msgId, 'root:recv');
@@ -736,7 +779,21 @@ export const wireHandlersMethods = {
     // already-held is the idempotent-retry case, and a tombstoned republish is
     // settled state — an ack is what stops the writer's flight from probing a
     // root that is doing its job.
-    if (role.cacheIds.has(env.msgId)) return { ok: true, msgId: env.msgId, dup: true };
+    // REFRESH BY NAME (Republish v0.3; David 2026-12-28). A publish of a HELD id
+    // is a duplicate unless the publisher asked for a refresh, this root has
+    // the switch on, the envelope is signed, and its signed time is LATER than
+    // the held copy's. A plain repeat with a later signed time stays a
+    // duplicate: an application recovering a lost ack calls pub() again, and
+    // that must not deliver twice (Aster e0ef5d8a). During a merge round the
+    // held entry may be pinned: the refresh is refused, unacknowledged, and the
+    // writer's flight brings it back after the round.
+    let refreshing = false;
+    if (role.cacheIds.has(env.msgId)) {
+      if (!(refresh && this._republishRefresh && v.signed && this._signedLater(role, env))) return { ok: true, msgId: env.msgId, dup: true };
+      const mg = role.merge;   // the state object outlives a round: a round is its gate, its reserve, or a pin or custody on THIS id
+      if (mg && (mg.gate || mg.reserve || mg.pins?.has(env.msgId) || mg.custody?.has(env.msgId))) { this._log('info', 'refresh-refused-merge-round', { topic: idHex(role.topicId).slice(0, 12), msgId: String(env.msgId).slice(0, 12) }); return { ok: false, reason: 'refresh-merge-round', msgId: env.msgId }; }
+      refreshing = true;
+    }
     const tv = this._tombstoneVerdict(role, env.msgId, json);           // 4.131.0: decide now, commit a supersede only after the cache write (Aster R1)
     if (tv?.kind === 'suppress') { if (tv.viaClaim) this._promoteClaim(role, env.msgId, tv); return { ok: true, msgId: env.msgId, suppressed: true }; }   // verified above
 
@@ -759,6 +816,7 @@ export const wireHandlersMethods = {
     role.lastDemandAt = this._now();                                     // a stamped write is demand (Topic Lifetime 4.3)
     const seq = ++role.seq;                                              // dense per-topic counter (gap detection)
     const msg = { json, publishTs: ts, msgId: env.msgId, seq };
+    if (refreshing) this._cacheDrop(role, env.msgId);                    // synchronous with the push below: one entry per id, at the new stamp
     this._cachePush(role, { msgId: env.msgId, publishTs: ts, json, seq }, cut);
     if (tv && role.cacheIds.has(env.msgId)) this._tombstoneCommit(role, env.msgId, tv);   // revoke or supersede, only once admitted and cached (Orion D3)
     if (role.merge?.reserve) { role.merge.reserve.entries--; role.merge.reserve.bytes -= json.length + 80; }
@@ -1479,7 +1537,7 @@ export const wireHandlersMethods = {
       }
       // the CURRENT upstream SENT this body: it holds it (Topic Lifetime 4.7, TL-B02/B05). Armed only; the set is bound to the attachment above and pruned with the cache.
       if (deliverAccepted && role.upstreamHeldFrom === lc(payload.from)) { (role.upstreamHeld ??= new Set()).add(m.msgId); }   // credited only by an ACCEPTED current-generation DELIVER (TL-B08)
-      if (role && !role.cacheIds.has(m.msgId)) {       // relay: cache once + re-fan once
+      if (role && (!role.cacheIds.has(m.msgId) || await this._refreshedCopy(role, m))) {       // relay: cache once + re-fan once; a REFRESHED copy of a held id replaces it and is re-fanned (Republish v0.3)
         // LATEST-ONLY needs the topic's kind; this path is unverified, so the body's
         // descriptor counts only if it derives to THIS topic id (once per role).
         if (role.latestOnly === undefined) {
