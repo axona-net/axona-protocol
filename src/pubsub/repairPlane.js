@@ -754,6 +754,11 @@ export const repairPlaneMethods = {
     //    node the network routed through before us = the likely prior holder
     const cand = new Set(), pathSet = new Set();
     for (const h of (pre?.sync?.probeEvidence ?? [])) { try { const b = idBig(h); if (b !== this.nodeId) cand.add(b); } catch { /* */ } }   // 3a: evidence first
+    // OBLIGATION LOOP (David 2026-12-26). A STANDBY seat says of itself that it holds this topic for a root that has
+    // gone: its SUB is the only reason this empty root exists. It is the first node to ask, whether or not this node's
+    // table would have named it. Without this a root with no neighbour asked nobody, ended empty, and was born again
+    // at the standby's next SUB, for as long as the standby's deletion record lived.
+    if (this._topicLifetime && pre?.subscribers) for (const [h, s] of pre.subscribers) { if (!s || s.kind !== 'standby') continue; try { const b = idBig(h); if (b !== this.nodeId) cand.add(b); } catch { /* */ } }
     if (typeof this.dht.findKClosest === 'function') {
       try {
         for (const id of (await this.dht.findKClosest(topicBig, EMPTY_ROOT_PROBE_FANOUT + 1)) || []) {
@@ -797,7 +802,7 @@ export const repairPlaneMethods = {
     const out = this._holderProbe ? this._openProbeTry(role, targets) : null;
     const sends = [];
     for (const b of targets) {
-      try { sends.push({ b, p: Promise.resolve(this._syncPullAwait(b, topicBig, 'EMPTY_ROOT_PROBE', { sinceHw: 0, probe: out?.nonce ?? null })) }); }
+      try { sends.push({ b, p: Promise.resolve(this._syncPullAwait(b, topicBig, 'EMPTY_ROOT_PROBE', { sinceHw: 0, probe: out?.nonce ?? null, gen: this._topicLifetime ? this._genOf(role) : null })) }); }
       catch { /* best-effort */ }
     }
     const n = sends.length;

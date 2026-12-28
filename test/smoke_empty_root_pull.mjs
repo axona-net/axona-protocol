@@ -103,9 +103,15 @@ async function main() {
 
   const fab = new Fabric();
   const nodes = [];
-  for (let i = 0; i < 12; i++) { const id = await createNodeIdentity(__LOC); nodes.push(fab.addNode(BigInt('0x' + id.id))); }
   const desc = { region: 'useast', owner: null, name: 'empty-root-pull', write: 'open' };
   const topicId = await deriveTopicIdBig(desc);
+  // THIRTEEN ids are drawn and the one CLOSEST to the topic is held back as the later joiner R. The setup used to start
+  // twelve and then draw up to 400 more looking for one closer than the holder; when the holder was already among the
+  // closest of all 412 no such id existed and the setup failed, about 1 run in 34 (Aster b126d662: 12/412).
+  const drawn = []; for (let i = 0; i < 13; i++) { const id = await createNodeIdentity(__LOC); drawn.push(BigInt('0x' + id.id)); }
+  drawn.sort((a, b) => ((a ^ topicId) < (b ^ topicId) ? -1 : 1));
+  const joinerId = drawn.shift();
+  for (const b of drawn) nodes.push(fab.addNode(b));
 
   // Publish M messages: the natural root H (closest live node) stamps + caches.
   for (const s of nodes.slice(0, 3)) s.am.pubsubSubscribe(topicId);
@@ -121,12 +127,7 @@ async function main() {
   // A NEW node R strictly closer to the topic than H joins — the field
   // topology: the fresh reader is now the routing terminus while H holds
   // everything. R self-roots EMPTY (the captured bug state).
-  let R = null;
-  for (let draw = 0; draw < 400 && !R; draw++) {
-    const id = await createNodeIdentity(__LOC);
-    const b = BigInt('0x' + id.id);
-    if ((b ^ topicId) < (H.id ^ topicId)) R = fab.addNode(b);
-  }
+  const R = (joinerId ^ topicId) < (H.id ^ topicId) ? fab.addNode(joinerId) : null;   // closer than all twelve by construction
   check('setup: drew a joiner R strictly closer to the topic than H', !!R);
   R.am._becomeRoot(topicId, 'sub-terminal');
   check('R is an EMPTY self-root (the sticky field state)', R.am.axonRoles.get(topicId)?.isRoot === true && cacheSize(R, topicId) === 0);
