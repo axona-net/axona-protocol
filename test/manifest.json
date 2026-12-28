@@ -826,6 +826,11 @@
       "class": "default"
     },
     {
+      "file": "fence_verify_delivered.mjs",
+      "class": "default",
+      "note": "A subscriber verifies a DELIVERED signed message with no pull (David 2026-12-28: 'Doing a pull is expensive. Why can't a signed message be verified by the receiver?'). Delivery replaces a row's ts and seq with the root's stamp and both are under the signature, so verifyEnvelope(row) answers bad_signature for an authentic row (kept here as a control). The row now also carries signedTs and signedSeq; verifyDelivered(row) puts them back. Refused: a changed body, signedTs, signedSeq, topic or signer, and a row missing one of the two. The root's stamp is not signed and does not affect the verdict. Unsigned is ok with signed:false; retraction and termination rows are not messages; a pulled copy verifies as it stands. 24 checks on real peers over the sim transport."
+    },
+    {
       "file": "smoke_std_message.mjs",
       "class": "default"
     },

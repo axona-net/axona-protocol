@@ -252,6 +252,47 @@ export async function verifyEnvelope(envelope) {
 }
 
 /**
+ * Verify a row as a `sub` handler RECEIVED it, with no pull.
+ *
+ * Delivery replaces a row's `ts` and `seq` with the root's stamp, so every
+ * subscriber orders a topic the same way. Both are under the author's
+ * signature, so `verifyEnvelope(row)` answers `bad_signature` for an authentic
+ * delivered message. Since 4.177 the row also carries the two values the author
+ * signed, `signedTs` and `signedSeq`. This puts them back and verifies.
+ *
+ * A PULLED copy has no `signedTs`: its `ts` and `seq` are already the
+ * publisher's. It is verified as it stands, so one call serves both.
+ *
+ * What a true result means: the body, the topic descriptor and the two signed
+ * values were signed by `signerPubkey`, and `msgId` is the hash of that key and
+ * the body. It does NOT say the signer is someone you trust: compare
+ * `signerPubkey` with a key you already hold. It does NOT cover `ts` and `seq`
+ * (the root's stamp), nor that the row came from the topic you subscribed to:
+ * compare `row.topic` with yours.
+ *
+ * @param {object} row  a message row from a sub handler, or a pulled envelope
+ * @returns {Promise<{ ok: boolean, signed: boolean, reason?: string, signerPubkey?: string|null }>}
+ *   `{ ok: true, signed: false }` for an unsigned message. Retraction and
+ *   termination rows are not messages: `{ ok: false, reason: 'not_a_message' }`.
+ */
+export async function verifyDelivered(row) {
+  if (!row || typeof row !== 'object') return { ok: false, reason: 'not_an_object', signed: false };
+  if (row.deleted === true || row.terminated === true) return { ok: false, reason: 'not_a_message', signed: false };
+  const env = { ...row };
+  const hasTs = 'signedTs' in row, hasSeq = 'signedSeq' in row;
+  if (hasTs || hasSeq) {
+    // Both or neither: a row carrying one of the two was not produced by delivery.
+    if (typeof row.signedTs !== 'number' || typeof row.signedSeq !== 'number') {
+      return { ok: false, reason: 'bad_signed_stamp', signed: typeof row.signature === 'string' };
+    }
+    env.ts = row.signedTs; env.seq = row.signedSeq;
+  }
+  delete env.signedTs; delete env.signedSeq;
+  const res = await verifyEnvelope(env);
+  return res.ok ? { ...res, signerPubkey: res.signed ? row.signerPubkey : null } : res;
+}
+
+/**
  * Freshness check (finding C-2) — used ONLY at live-publish ingress, not
  * on the replay path.  Returns `{ ok, reason }`.  Checks the SIGNED `ts`
  * (the unsigned wire `publishTs` is attacker-controlled on a replay, so

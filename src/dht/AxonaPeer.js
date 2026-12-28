@@ -6383,10 +6383,10 @@ export class AxonaPeer extends DHT {
     // has serialized it onto the topic timeline, and THAT stamp is what apps must
     // order + replay (`since`) by. (Kills carry the same stamp — see the delete
     // branch above.) Guarded so a missing stamp never clobbers ts with undefined.
-    if (Number.isFinite(publishTs)) envelope.ts = publishTs;
+    if (Number.isFinite(publishTs)) { envelope.signedTs = envelope.ts; envelope.ts = publishTs; }   // 4.177: signedTs keeps what the author signed, so verifyDelivered(row) needs no pull
     // The dense per-topic root counter (gap detection): env.seq jumps ⇒ a message
     // was missed. Guarded so a missing counter never clobbers with undefined.
-    if (Number.isFinite(seq)) envelope.seq = seq;
+    if (Number.isFinite(seq)) { envelope.signedSeq = envelope.seq; envelope.seq = seq; }   // 4.177: signedSeq, the same
     // Kernel keeps loopback semantics — a publisher's own publishes
     // do bounce back through the K-closest tree and deliver to its
     // own subscriptions.  Tests rely on this for single-peer e2e
