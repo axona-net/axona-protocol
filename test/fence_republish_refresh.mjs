@@ -21,6 +21,7 @@ import { AxonaPeer, AxonaDomain, NeuronNode, AxonaManager, Synapse,
          SimNetwork, simTransport, createNodeIdentity, createAuthorIdentity, clz264,
          verifyEnvelope, ANONYMOUS } from '../src/index.js';
 import * as kernel from '../src/index.js';
+import { T as PT } from '../src/pubsub/constants.js';
 import { readDispatchCapability } from '../src/registry/index.js';
 import { sealTestDht } from './lib/testCapability.mjs';
 
@@ -272,6 +273,77 @@ async function partD() {
   check('unpinned, later, at a higher stamp: taken, one entry', r4 === 'held' && heldOf(hr, id).length === 1 && cur().publishTs === h0.publishTs + 5000 && cur().json !== h0.json, String(r4));
 }
 
+async function partE() {
+  console.log('\nPART E — which publication a confirmation and a receipt answer for');
+  const [A, B] = await mesh(2, { republishRefresh: true, rootReplicas: 0 });
+  const author = await createAuthorIdentity();
+  const topic = { region: 'useast', name: 'republish-refresh-e' };
+  const rows = []; await B.peer.sub(topic, (r) => rows.push(r), { since: 'all' }); await wait(120);
+  const body = { v: 1, text: 'which publication' };
+  const id = await A.peer.pub(topic, body, { signWith: author }); await wait(300);
+  const R = rootOf([A, B], id); check('a root holds it', !!R); if (!R) return;
+  const ram = R.p.peer._axonaManager, tid = R.tid;
+  const heldTs = JSON.parse(heldOf(R.role, id)[0].json).ts;
+
+  // THE PENDING CONFIRMATION. A pending REFRESH is settled only by a copy at least as late as itself.
+  const pam = A.peer._axonaManager; const key = [...(pam._pendingPub?.keys() ?? [])].find((k) => String(k).includes(id)) ?? null;
+  const fakeKey = key ?? `${tid.toString(16)}:${id}`;
+  const later = await kernel.buildEnvelope({ topic: JSON.parse(heldOf(R.role, id)[0].json).topic, message: body, seq: 61, identity: author, sign: true, ts: heldTs + 40 });
+  const pend = (refresh) => { pam._pendingPub ??= new Map(); pam._pendingPub.clear(); pam.pubsubPublish(tid, JSON.stringify(later), { postHash: id, refresh }); return [...pam._pendingPub.values()].find((p) => p.msgId === id); };
+  const has = () => [...(pam._pendingPub?.values() ?? [])].some((p) => p.msgId === id);
+  let p = pend(true);
+  check('a pending refresh records that it is one, and its signed time', !!p && p.refresh === true && p.signedTs === heldTs + 40, JSON.stringify(p && { refresh: p.refresh, signedTs: p.signedTs }));
+  pam._confirmPending(tid, id, heldTs);
+  check('an echo of the OLDER copy does not settle a pending refresh', has() === true);
+  pam._confirmPending(tid, id);
+  check('nor does a confirmation that names no publication', has() === true);
+  pam._confirmPending(tid, id, heldTs + 40);
+  check('a copy at the refresh\'s own signed time settles it', has() === false);
+  p = pend(true); pam._confirmPending(tid, id, heldTs + 99);
+  check('and so does a later one', has() === false);
+  p = pend(false); pam._confirmPending(tid, id, heldTs);
+  check('a PLAIN pending publish is settled by any copy of the id, as before', has() === false);
+  p = pend(false); pam._confirmPending(tid, id);
+  check('and by a confirmation that names no publication, as before', has() === false);
+  pam._pendingPub.clear(); void fakeKey;
+  // END TO END at a publisher that reads its own topic: the app-delivery path carries the signed time.
+  { const had = pam.mySubscriptions.has(tid); if (!had) pam.mySubscriptions.set(tid, { since: 0, interval: 5000 });
+    const h = heldOf(R.role, id)[0];
+    pend(true);
+    pam._deliverToApp(tid, h.json, id, h.publishTs, h.seq);
+    check('the OLD copy delivered to the publisher\'s own app leaves its refresh pending', has() === true);
+    pam._deliverToApp(tid, JSON.stringify(later), id, h.publishTs + 2000, h.seq + 1);
+    check('the refreshed copy delivered there settles it', has() === false);
+    if (!had) pam.mySubscriptions.delete(tid); pam._pendingPub.clear(); }
+
+  // THE RECEIPT PROBE. "Do you hold this id?" answers for the OLD copy. A probe that names a signed time is
+  // answered held only when the held copy is at least that late.
+  const sent = []; const route0 = ram._route.bind(ram); ram._route = (to, type, payload) => { sent.push({ type, payload }); return true; };
+  const ack0 = ram._sendIngestAck.bind(ram); ram._sendIngestAck = (...a) => { sent.push({ type: 'ACK', payload: a[4] }); };
+  const probe = (extra) => { sent.length = 0; ram._onReceiptProbe({ topicId: tid.toString(16).padStart(66, '0'), msgId: id, op: 'pub', ...extra }, { fromId: hexOf(A), targetId: ram.nodeId }); return sent.map((x) => (x.type === 'ACK' || /ingestack/i.test(String(x.type)) ? 'held' : /nack/i.test(String(x.type)) ? 'not-held' : String(x.type))); };
+  const idHexOf = [...ram.axonRoles.keys()].includes(tid);
+  check('the probed role is this root\'s', idHexOf);
+  const plain = probe({});
+  check('a probe that names no signed time is answered held, as before', plain.join() === 'held', plain.join());
+  check('a probe for the held copy\'s signed time is answered held', probe({ ts: heldTs }).join() === 'held');
+  const ahead = probe({ ts: heldTs + 40 });
+  check('a probe for a LATER publication than the one held is answered not-held', ahead.join() === 'not-held', ahead.join());
+  ram._route = route0; ram._sendIngestAck = ack0;
+
+  // THE FLIGHT'S SIDE: the probe it sends for a refresh names the signed time; for a plain publish it names none.
+  for (const [refresh, label] of [[true, 'a refresh'], [false, 'a plain publish']]) {
+    const out = []; const r0 = pam._route.bind(pam); pam._writeFlights = new Map();
+    pam._flightOpen(tid, hexOf(R.p), PT.PUB, { topicId: tid.toString(16).padStart(66, '0'), json: JSON.stringify(later), ...(refresh ? { refresh: true } : {}) });
+    for (const f of pam._writeFlights.values()) f.deadline = 0;
+    pam._route = (to, type, payload) => { out.push({ type, payload }); return true; };
+    pam._flightSweep(); pam._route = r0;
+    const pr = out.find((x) => x.type === PT.RECEIPTPROBE);
+    check(`the flight probes for ${label}`, !!pr, JSON.stringify(out.map((x) => x.type)));
+    if (pr) check(`and the probe ${refresh ? 'names the signed time' : 'names no signed time'}`, refresh ? pr.payload.ts === heldTs + 40 : !('ts' in pr.payload), JSON.stringify(pr.payload.ts));
+    pam._writeFlights = new Map();
+  }
+}
+
 async function main() {
   console.log('fence_republish_refresh — refresh by name');
   const a = await partA();
@@ -288,6 +360,7 @@ async function main() {
   await partB();
   await partC();
   await partD();
+  await partE();
   console.log(`\nResult: ${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
 }

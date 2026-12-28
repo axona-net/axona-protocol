@@ -1933,10 +1933,10 @@ export class AxonaManager {
     // overwrite each other's pending retry, and (4.156.0) one body published to
     // SEVERAL topics — same msgId on each, since msgId carries no topic — keeps
     // one entry per topic. Each message on each topic is independently retried.
-    let pmsgId = null; try { pmsgId = JSON.parse(json)?.msgId ?? null; } catch { /* opaque body */ }
+    let pmsgId = null, psigned = NaN; try { const pe = JSON.parse(json); pmsgId = pe?.msgId ?? null; if (typeof pe?.ts === 'number') psigned = pe.ts; } catch { /* opaque body */ }
     const via = this._pubVia(topicId);
     const refresh = meta.refresh === true;           // rides in the frame, beside the envelope; every re-send of this publication carries it
-    if (pmsgId) this._pendingPub.set(pendingKey(topicId, pmsgId), { topicBig: topicId, msgId: pmsgId, json, at: this._now(), tries: 0, via: via[0] ?? null, ...(refresh ? { refresh: true } : {}) });
+    if (pmsgId) this._pendingPub.set(pendingKey(topicId, pmsgId), { topicBig: topicId, msgId: pmsgId, json, at: this._now(), tries: 0, via: via[0] ?? null, ...(refresh ? { refresh: true, signedTs: psigned } : {}) });
     this._send(T.PUB, { topicId: idHex(topicId), via, json, ...(refresh ? { refresh: true } : {}) });
     this._latStage(pmsgId, 'pub:send');
     // Early re-sends — ONE plan, ONE pump (v4.25.0, Phase 6): a cold publisher

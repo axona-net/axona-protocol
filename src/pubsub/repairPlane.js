@@ -1387,11 +1387,18 @@ export const repairPlaneMethods = {
   // the same body published to another. Every caller names the topic it saw.
   // A caller without a topic (none today) falls back to the old msgId-wide
   // confirm rather than leaving entries to run out their tries.
-  _confirmPending(topicBig, msgId) {
+  // `signedTs` (Republish v0.4, stage 3): the publisher's signed time of the copy
+  // that was SEEN. A pending REFRESH is a later publication of an id whose older
+  // copy is still everywhere, so it is settled only by a copy at least as late
+  // as itself; an echo of the older copy, or a confirmation that names no
+  // publication, leaves it pending. A plain pending publish is settled by any
+  // copy of its id, as before.
+  _confirmPending(topicBig, msgId, signedTs) {
     if (!msgId) return;
     if (topicBig !== null && topicBig !== undefined) {
       const key = pendingKey(topicBig, msgId);
-      this._pendingPub?.delete(key);
+      const pp = this._pendingPub?.get(key);
+      if (!(pp && pp.refresh && !(Number.isFinite(signedTs) && signedTs >= pp.signedTs))) this._pendingPub?.delete(key);
       this._pendingKill?.delete(key);
       return;
     }

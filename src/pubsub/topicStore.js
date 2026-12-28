@@ -450,7 +450,7 @@ export const topicStoreMethods = {
     if (Number.isFinite(signedTs)) { this._appSignedTs.delete(key); this._appSignedTs.set(key, signedTs); if (this._appSignedTs.size > APP_DEDUP_MAX) this._appSignedTs.delete(this._appSignedTs.keys().next().value); }
     const prev = this._lastSeenTsByTopic.get(topicBig) || 0;
     if (publishTs > prev) this._lastSeenTsByTopic.set(topicBig, publishTs);
-    this._confirmPending(topicBig, msgId);             // a subscribed publisher saw its own msg → stop retrying
+    this._confirmPending(topicBig, msgId, signedTs);   // a subscribed publisher saw its own msg → stop retrying (a pending refresh: only by a copy as late as itself)
     if (this._deliveryCallback) {
       this._latStage(msgId, 'deliver:app');
       try { this._deliveryCallback(topicBig, json, msgId, publishTs, seq); }

@@ -232,9 +232,11 @@ export const writeFlightMethods = {
         // can answer with a SIGNED proof addressed to this owner. An unsigned
         // ack binds to the node that hands it over, which past one hop is a
         // relay and never the root.
+        // A REFRESH's probe names its publication (its signed time): the root held the id before it.
+        let pts = null; if (first.payload?.refresh === true) { try { const t = JSON.parse(first.payload.json)?.ts; if (typeof t === 'number') pts = t; } catch { /* opaque: an ordinary probe */ } }
         this._route(rootBig, T.RECEIPTPROBE, this._flightAddressGuard
-          ? { topicId: idHex(f.topicBig), msgId: first.msgId, op: first.op, ackTo: f.ackTo, flightNonce: f.flightNonce, attemptId: first.attemptId }
-          : { topicId: idHex(f.topicBig), msgId: first.msgId, op: first.op });
+          ? { topicId: idHex(f.topicBig), msgId: first.msgId, op: first.op, ackTo: f.ackTo, flightNonce: f.flightNonce, attemptId: first.attemptId, ...(pts !== null ? { ts: pts } : {}) }
+          : { topicId: idHex(f.topicBig), msgId: first.msgId, op: first.op, ...(pts !== null ? { ts: pts } : {}) });
         this._log('info', 'receipt-probe', {
           topic: idHex(f.topicBig).slice(0, 12), root: f.rootHex.slice(0, 12), round: f.rounds,
         });
@@ -253,7 +255,15 @@ export const writeFlightMethods = {
     let tBig; try { tBig = idBig(payload.topicId); } catch { return 'consumed'; }
     const role = this.axonRoles.get(tBig);
     const op = payload.op === 'kill' ? 'kill' : 'pub';
-    const holds = !!role && (role.cacheIds.has(payload.msgId) || role.tombstones?.has(payload.msgId));
+    // WHICH PUBLICATION (Republish v0.4, stage 3). A probe for a REFRESH names
+    // the publication's signed time. The id was held before the refresh, so
+    // "held" must mean the held copy is at least that late. A probe that names
+    // none is answered as before. A tombstoned target is settled state either way.
+    let holds = !!role && (role.cacheIds.has(payload.msgId) || role.tombstones?.has(payload.msgId));
+    if (holds && op === 'pub' && Number.isFinite(payload.ts) && role.cacheIds.has(payload.msgId)) {
+      const heldTs = this._heldSignedTs(role, payload.msgId);
+      if (!(Number.isFinite(heldTs) && heldTs >= payload.ts)) holds = false;
+    }
     // 4.153.0 (flightAddressGuard): answer the node that ASKED. meta.fromId is
     // the node that handed this hop the frame — the asker at one hop, a relay
     // past it; the walk carries the asker as originId. Off, or with no

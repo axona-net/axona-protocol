@@ -930,7 +930,7 @@ export const wireHandlersMethods = {
           { topic: idHex(role.topicId).slice(0, 12), cache: role.cache.length });
       }
     }
-    this._confirmPending(role.topicId, env.msgId);                       // our own publish landed (we're its root) → stop retrying
+    this._confirmPending(role.topicId, env.msgId, env.ts);               // our own publish landed (we're its root) → stop retrying
     return { ok: true, msgId: env.msgId };
   },
 
@@ -1180,7 +1180,7 @@ export const wireHandlersMethods = {
     // doesn't keep waiting on a publish that already made it. A true ack is
     // impossible by design (a PUB carries no return address — publisher
     // location privacy), so echoes are the only confirmation signal.
-    this._confirmPending(role.topicId, m.msgId);
+    this._confirmPending(role.topicId, m.msgId, env.ts);
     if (m.publishTs > role.lastTs) role.lastTs = m.publishTs;            // continue stamping above recovered history
     if (Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;   // recover dense counter → a new root continues it
     // 4.174.0 (Orion 2febed42 A, Aster eefe84db): a latest-only body older than
