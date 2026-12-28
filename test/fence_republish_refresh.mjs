@@ -221,6 +221,57 @@ async function partC() {
   check('a replay of what the child already has delivers nothing new', rows[child].length === before, String(rows[child].length - before));
 }
 
+async function partD() {
+  console.log('\nPART D — replicas: every holder of the id ends at the refreshed copy');
+  const P = await mesh(4, { republishRefresh: true, rootReplicas: 2 });
+  const author = await createAuthorIdentity();
+  const topic = { region: 'useast', name: 'republish-refresh-d' };
+  const rows = []; await P[3].peer.sub(topic, (r) => rows.push(r), { since: 'all' }); await wait(200);
+  const body = { v: 1, text: 'replicated, then refreshed' };
+  const id = await P[0].peer.pub(topic, body, { signWith: author });
+  const holders = () => P.map((p) => [...p.peer._axonaManager.axonRoles.values()].find((r) => r.cacheIds.has(id))).filter(Boolean);
+  let R = null;
+  for (let t = 0; t < 80; t++) { await wait(100); R = rootOf(P, id); if (R && holders().length >= 2) break; }
+  check('the root and at least one other node hold the body (a replica)', !!R && holders().length >= 2, String(holders().length));
+  if (!R || holders().length < 2) return;
+  const n0 = holders().length, stamp0 = heldOf(R.role, id)[0].publishTs;
+  await wait(30); await P[0].peer.pub(topic, body, { signWith: author, refresh: true });
+  let ok = false, snap = null;
+  for (let t = 0; t < 120 && !ok; t++) {
+    await wait(100);
+    const rs = heldOf(R.role, id);
+    snap = holders().map((r) => heldOf(r, id).map((c) => c.publishTs));
+    ok = rs.length === 1 && rs[0].publishTs > stamp0 && snap.every((h) => h.length === 1 && h[0] === rs[0].publishTs);
+  }
+  check('the root refreshed', heldOf(R.role, id).length === 1 && heldOf(R.role, id)[0].publishTs > stamp0);
+  check('no holder lost the id', holders().length >= n0, JSON.stringify({ before: n0, after: holders().length }));
+  check('EVERY holder has ONE entry for the id, at the root\'s new stamp', ok, JSON.stringify({ root: heldOf(R.role, id).map((c) => c.publishTs), holders: snap }));
+  check('every holder\'s byte count is that of its entries', holders().every((r) => r.cacheBytes === r.cache.reduce((t, c) => t + c.bytes, 0)));
+  check('the subscriber received it twice', rows.filter((r) => r.msgId === id).length === 2, String(rows.filter((r) => r.msgId === id).length));
+
+  // The three conditions a holder applies, one at a time, on a NON-ROOT holder.
+  const hp = P.find((p) => [...p.peer._axonaManager.axonRoles.values()].some((r) => !r.isRoot && r.cacheIds.has(id)));
+  check('a non-root holder exists', !!hp); if (!hp) return;
+  const ham = hp.peer._axonaManager, hr = [...ham.axonRoles.values()].find((r) => !r.isRoot && r.cacheIds.has(id));
+  const cur = () => heldOf(hr, id)[0];
+  const h0 = cur();
+  // (1) THE SAME ENVELOPE under a HIGHER root stamp: another root's stamp in a split. Not a newer copy.
+  const r1 = await ham._ingestStamped(hr, { json: h0.json, msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 });
+  check('the same envelope at a higher root stamp is held, not replaced', r1 === 'held' && cur().publishTs === h0.publishTs && heldOf(hr, id).length === 1, String(r1));
+  // (2) A LATER publication at a root stamp NOT above the held one: not replaced.
+  const later = await kernel.buildEnvelope({ topic: JSON.parse(h0.json).topic, message: body, seq: 91, identity: author, sign: true, ts: JSON.parse(h0.json).ts + 50 });
+  const r2 = await ham._ingestStamped(hr, { json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs, seq: h0.seq });
+  check('a later publication at the SAME root stamp is held, not replaced', r2 === 'held' && cur().json === h0.json, String(r2));
+  // (3) PINNED by a merge round: not replaced during the round.
+  const mg = hr.merge || (hr.merge = {}); const pins0 = mg.pins; mg.pins = new Set([id]);
+  const r3 = await ham._ingestStamped(hr, { json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 });
+  mg.pins = pins0;
+  check('a later publication of a PINNED id is held, not replaced', r3 === 'held' && cur().json === h0.json, String(r3));
+  // and with all three satisfied it IS taken
+  const r4 = await ham._ingestStamped(hr, { json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 });
+  check('unpinned, later, at a higher stamp: taken, one entry', r4 === 'held' && heldOf(hr, id).length === 1 && cur().publishTs === h0.publishTs + 5000 && cur().json !== h0.json, String(r4));
+}
+
 async function main() {
   console.log('fence_republish_refresh — refresh by name');
   const a = await partA();
@@ -236,6 +287,7 @@ async function main() {
   }
   await partB();
   await partC();
+  await partD();
   console.log(`\nResult: ${passed} passed, ${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
 }

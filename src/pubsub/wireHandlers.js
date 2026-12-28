@@ -1126,7 +1126,19 @@ export const wireHandlersMethods = {
     if (stid !== role.topicId) { this._log('warn', 'drop-stamped-cross-topic', { msgId: String(m?.msgId).slice(0, 12) }); return 'rejected'; }
     this._noteMetricRole(role, env.topic);                               // bound above: stid === role.topicId
     if (m.publishTs > this._now() + FUTURE_TOLERANCE_MS) { this._log('warn', 'drop-future-replayup'); return 'rejected'; } // §5 bad-clock
-    if (role.cacheIds.has(m.msgId)) return 'held';                       // already have it
+    // REFRESH, stage 2 (Republish v0.4): a holder that already has the id takes a
+    // LATER PUBLICATION of it. `env` is verified above. Later means the
+    // publisher's signed time, with a root stamp above the held copy's: a second
+    // root's stamp on the SAME envelope is not a newer copy. An entry a merge
+    // round pins or keeps in custody is not replaced during the round.
+    let replacing = false;
+    if (role.cacheIds.has(m.msgId)) {
+      const heldE = role.cache.find((c) => c.msgId === m.msgId);
+      const mg = role.merge;
+      const roundHolds = !!(mg && (mg.pins?.has(m.msgId) || mg.custody?.has(m.msgId)));
+      if (!(v.signed && !roundHolds && heldE && Number.isFinite(m.publishTs) && m.publishTs > heldE.publishTs && this._signedLater(role, env))) return 'held';   // already have it
+      replacing = true;
+    }
     const tv = this._tombstoneVerdict(role, m.msgId, m.json, m.publishTs);   // 4.131.0: commit a supersede only after the cache write (Aster R1)
     if (tv?.kind === 'suppress' && tv.unvouchedNewer) {                  // Orion P2: not held — a HANDOFFACK must not claim it
       this._log('warn', 'stamped-republish-unvouched', { msgId: String(m.msgId).slice(0, 12), publishTs: m.publishTs, killTs: tv.tomb?.killTs });
@@ -1147,6 +1159,10 @@ export const wireHandlersMethods = {
         return 'refused';
       }
     }
+    // Drop the older copy only when the push below cannot be refused at the cut:
+    // a refused push must leave the holder with what it had.
+    if (replacing && !this._cutHolds(role, cut)) return 'refused';
+    if (replacing) this._cacheDrop(role, m.msgId);
     const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq }, cut);
     if (!pushed) return 'refused';
     // 4.175.0 r4 (Aster 225abe6d): the caller's record of what THIS call put in
