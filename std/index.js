@@ -7,7 +7,7 @@
 // common, optional, sits beside the core rather than inside it.
 //
 //   import { chunkBytes, receiveChunkedBytes } from '@axona/protocol/std';
-//   import { chunkBytes } from '@axona/protocol/std/chunk';   // or per-module
+//   import { chunkBytes } from '@axona/protocol/std/chunk.js';   // or per-module
 //
 // Modules:
 //   chunk     — reliable large-payload chunking + reassembly over pub/sub.
@@ -33,3 +33,4 @@ export * from './chunk.js';
 export * from './environment.js';
 export * from './session.js';
 export * from './desktop.js';
+export * from './message.js';

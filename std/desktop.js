@@ -1,5 +1,5 @@
 // =====================================================================
-// @axona/protocol/std/desktop — is this a desktop browser?
+// @axona/protocol/std/desktop.js — is this a desktop browser?
 //
 // Part of `std`. The one place an Axona application reads a user-agent
 // string, so that every application reads it the same way.

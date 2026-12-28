@@ -1,5 +1,5 @@
 // =====================================================================
-// @axona/protocol/std/session — createManagedSession. Environment-Gated
+// @axona/protocol/std/session.js — createManagedSession. Environment-Gated
 // Disconnect (axona-docs architecture/Environment-Gated-Disconnect-v0.3.md;
 // Orion c2748669, 58f9e6f4, 8c5c486f; Aster aceddf45, 75bc4b84, 233d2c56).
 // CLIENT ONLY.
