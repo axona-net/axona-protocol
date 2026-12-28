@@ -16,7 +16,8 @@ import {
   COLD_PEER_THRESHOLD, FIRST_PUBLISH_RESEND_MS, REPLAY_CHUNK_BYTES,
   FUTURE_TOLERANCE_MS, BEACON_MS, BEACON_TTL_MS, BEACON_SEEN_MS,
   ROOT_VERIFY_FIRST_MS, ROOT_VERIFY_MS, ROOT_VERIFY_BATCH, METRICS_LEASE_MS,
-  METRICS_PUB_MS, METRICS_COALESCE_MS,  UNVERSIONED_ATTACH } from './constants.js';
+  METRICS_PUB_MS, METRICS_COALESCE_MS, UNVERSIONED_ATTACH,
+} from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { utf8Bytes, wireEntryBytes, packWireParts, WIRE_PACK_BODY } from '../transport/wire.js';
 // Step-down hold re-entry guard (see _holdIntercept, 4.102.0): how long a
