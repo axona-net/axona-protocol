@@ -50,7 +50,7 @@ import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
-import { failureReport, keepOutput } from './lib/failureReport.mjs';
+import { failureReport, keepOutput, captureOutput } from './lib/failureReport.mjs';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = dirname(TEST_DIR);
@@ -211,9 +211,8 @@ function runOne(file) {
       timeout: TIMEOUT_MS,
       killSignal: 'SIGKILL',
     });
-    let out = '';
-    child.stdout.on('data', (d) => { out += d; });
-    child.stderr.on('data', (d) => { out += d; });
+    // Decoded per stream: see captureOutput in lib/failureReport.mjs.
+    const captured = captureOutput(child);
 
     // 'error' fires when the process could not be spawned at all. That is a
     // FAILURE, not a skip: an unspawnable test proves nothing and must never
@@ -231,7 +230,7 @@ function runOne(file) {
         ms,
         code,
         signal,
-        output: out,
+        output: captured.text,
       });
     });
   });

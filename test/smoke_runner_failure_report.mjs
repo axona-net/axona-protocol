@@ -6,8 +6,9 @@
 // 1 of 90 in three full runs and passed alone 66 of 66; the failing check was never named
 // (council: Orion 51e0ed71, Aster 7f6f235d). The report must carry every line that marks a
 // failure, wherever it is, and the whole output must be kept on disk.
-import { failureReport, keepOutput } from './lib/failureReport.mjs';
+import { failureReport, keepOutput, captureOutput } from './lib/failureReport.mjs';
 import { readFileSync, rmSync, existsSync } from 'node:fs';
+import { PassThrough } from 'node:stream';
 
 // To SEE the runner's report: AXONA_RUNNER_DEMO_FAIL=1 node test/run.mjs
 // This suite then fails on purpose, with its failing line far above the tail.
@@ -56,6 +57,66 @@ const p = keepOutput('integration/fence_x.mjs', out, { dir: null, stamp: 'T' });
 check('the whole output is written to a file', existsSync(p) && readFileSync(p, 'utf8') === out, p);
 check('the file name carries the suite and no path separator from it', /fence_x\.mjs/.test(p) && !/integration\/fence_x/.test(p), p);
 rmSync(p, { force: true });
+
+// r2 (Orion 485aaacf, Aster ec9f1df4). Marks the first pattern missed, each above the tail.
+const pad = Array(30).fill('  ✓ pad');
+const marksOf = (ls) => failureReport(ls.concat(pad).join('\n')).marked.map((m) => m.text);
+const missed = ['✖ subtest name (1.2ms)', '  ❌ MESH COLLAPSED — the probe lost its channels', '[FAIL] a', 'FAILED: b', 'Result: FAIL', '2 FAILED of 9',
+  '  ✘ c', '# fail 2', 'ℹ fail 1'];
+for (const l of missed) check(`a mark: ${JSON.stringify(l)}`, marksOf([l]).includes(l), JSON.stringify(marksOf([l])));
+// DECISION: "N passed, M failed" with M > 0 IS a mark. A suite that prints a summary per section
+// has them far above the tail, and the count says how many ✗ lines to look for. M = 0 is not.
+for (const l of ['fence_x: 89 passed, 1 failed', 'Result: 10 passed, 10 failed', 'section B — 3 passed, 2 failed', '3 failures', '10 FAILED'])
+  check(`a mark (a count of failures above zero): ${JSON.stringify(l)}`, marksOf([l]).includes(l), JSON.stringify(marksOf([l])));
+const notMarks = ['  ✓ ok', 'ok 4 - g', '    at f (file.js:1:1)', '0 failed', '89 passed, 0 failed', 'Result: 10 passed, 0 failed',
+  '100 passed, 0 failed', '0 FAILED', '# fail 0', 'ℹ fail 0', '# pass 12', '  ✓ a bad frame is refused with FAIL', '  ✅ MESH SURVIVED', 'PASS — 9/9',
+  '  ✓ the failed dial is retried', 'failover completed', '  ✓ 3 failed dials are counted'];
+for (const l of notMarks) check(`not a mark: ${JSON.stringify(l)}`, marksOf([l]).length === 0, JSON.stringify(marksOf([l])));
+
+// r2 (Aster ec9f1df4). run.mjs appended raw Buffers to a string. A chunk boundary inside a
+// multi-byte character (✗ is three bytes) decoded each half to U+FFFD: the mark was gone from
+// the captured text, from the report, and from the kept file. captureOutput() decodes per
+// stream, so an incomplete character waits for its remaining bytes.
+const tick = () => new Promise((r) => setImmediate(r));
+const original = '  ✗ demo\n' + Array.from({ length: 30 }, (_, i) => `  ✓ pass ${i}\n`).join('');
+const bytes = Buffer.from(original, 'utf8');
+const at = bytes.indexOf(Buffer.from('✗', 'utf8'));
+for (const cut of [at + 1, at + 2]) {
+  const child = { stdout: new PassThrough(), stderr: new PassThrough() };
+  const cap = captureOutput(child);
+  child.stdout.write(bytes.subarray(0, cut)); await tick();
+  child.stdout.write(bytes.subarray(cut)); await tick();
+  child.stdout.end(); child.stderr.end(); await tick();
+  const where = `✗ split after byte ${cut - at} of 3`;
+  check(`${where}: the captured text is the original`, cap.text === original, JSON.stringify(cap.text.slice(0, 12)));
+  const rep = failureReport(cap.text);
+  check(`${where}: the report names the ✗ line as line 1`, rep.marked.length === 1 && rep.marked[0].line === 1 && rep.marked[0].text === '  ✗ demo', JSON.stringify(rep.marked));
+  const kept = keepOutput('capture/split.mjs', cap.text, { stamp: `T${cut}` });
+  check(`${where}: the kept file's bytes decode to the original`, Buffer.compare(readFileSync(kept), bytes) === 0, kept);
+  rmSync(kept, { force: true });
+}
+
+// The same character split on stderr, and on both streams at once: each stream holds its own
+// incomplete character. One shared decoder would join stdout's first byte to stderr's.
+{
+  const child = { stdout: new PassThrough(), stderr: new PassThrough() };
+  const cap = captureOutput(child);
+  const o = Buffer.from('  ✗ out\n', 'utf8'), e = Buffer.from('  ✗ err\n', 'utf8');
+  child.stdout.write(o.subarray(0, 3)); await tick();   // 2 spaces + first byte of ✗
+  child.stderr.write(e.subarray(0, 4)); await tick();   // 2 spaces + two bytes of ✗
+  child.stdout.write(o.subarray(3)); await tick();
+  child.stderr.write(e.subarray(4)); await tick();
+  child.stdout.write('  ✓ out again\n'); await tick();
+  child.stderr.write('  ✓ err again\n'); await tick();
+  child.stdout.end(); child.stderr.end(); await tick();
+  // Arrival order is kept, so chunks that end mid-line interleave mid-line. What must hold:
+  // every character written is there once, and neither ✗ was broken.
+  const sorted = (t) => [...t].sort().join('');
+  const all = '  ✗ out\n  ✗ err\n  ✓ out again\n  ✓ err again\n';
+  check('interleaved stdout and stderr chunks are all kept, each ✗ whole',
+    sorted(cap.text) === sorted(all) && !cap.text.includes('\uFFFD') && cap.text.split('✗').length === 3
+      && ['✗ out\n', '✗ err\n', '  ✓ out again\n', '  ✓ err again\n'].every((t) => cap.text.includes(t)), JSON.stringify(cap.text));
+}
 
 console.log(`\nResult: ${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
