@@ -128,5 +128,42 @@ console.log('E. a sparse row degrades per-field, it does not vanish');
   ok(r.cacheSize === 2, 'what IS present still arrives', r.cacheSize);
 }
 
+// ── 4.176.0: backupOf, the sender a backup reports (Orion 52085099, Aster 518479c8) ──
+// Half 1: health() carries it out of the row, and a row without it is null.
+{
+  const P = '89' + 'ab'.repeat(32);
+  const h = callHealth(peerWith(() => [{ ...ROW, backupOf: P }]));
+  ok(h.axonRoles[0].backupOf === P, 'health() carries a backup row\'s backupOf, the full id', h.axonRoles[0].backupOf);
+  const h2 = callHealth(peerWith(() => [{ ...ROW }]));
+  ok(h2.axonRoles[0].backupOf === null, 'a row with no backupOf projects null, never undefined', h2.axonRoles[0].backupOf);
+  const h3 = callHealth(peerWith(() => [{ ...ROW, backupOf: 12345 }]));
+  ok(h3.axonRoles[0].backupOf === null, 'a backupOf that is not a string projects null', h3.axonRoles[0].backupOf);
+}
+// Half 2: the REAL inspectRoles() over the real role state machine. The field
+// follows the role: set on entering backup, changed on a new sender, cleared
+// when the role stops being a backup. A root's row is null.
+{
+  const { AxonaManager } = await import('../src/pubsub/AxonaManager.js');
+  const { sealTestDht } = await import('./lib/testCapability.mjs');
+  const REG = 0x87n << 248n, hex = (b) => b.toString(16).padStart(66, '0');
+  const SELF = REG | 0x011n, TOPIC = REG | 0xabcn, TOPIC2 = REG | 0xdefn;
+  const P1 = hex(REG | 0xab0n), P2 = hex(REG | 0xab1n);
+  const dht = { getSelfId: () => SELF, onRoutedMessage: () => {}, verdictsSupported: false, routeMessage: () => {}, neighbors: () => [REG | 0xab0n], bridgeId: () => null };
+  const am = new AxonaManager({ topicLifetime: false, dht: sealTestDht(dht), now: () => 1_000_000 });
+  am.nodeId = SELF;
+  const row = (t) => am.inspectRoles().find((r) => r.topicId === hex(t));
+  await am._onReplicate({ topicId: hex(TOPIC), from: P1, msgs: [], dels: [] }, { targetId: SELF }); await am._ingestIdle();
+  ok(row(TOPIC)?.nature?.toLowerCase() === 'backup' && row(TOPIC).backupOf === P1, 'inspectRoles(): a backup row names the node that replicated to it', row(TOPIC));
+  await am._onReplicate({ topicId: hex(TOPIC), from: P2, msgs: [], dels: [] }, { targetId: SELF }); await am._ingestIdle();
+  ok(row(TOPIC).backupOf === P2, 'a replica from a different sender changes backupOf to that sender', row(TOPIC).backupOf);
+  am._rootClaim.retireBackup(TOPIC, am.axonRoles.get(TOPIC), 'fence');
+  ok(row(TOPIC).backupOf === null && row(TOPIC).nature?.toLowerCase() !== 'backup', 'a role that is no longer a backup reports null: a stale sender is never shown', row(TOPIC));
+  am._rootClaim.become(TOPIC2, 'fence');
+  ok(row(TOPIC2)?.isRoot === true && row(TOPIC2).backupOf === null, 'a root row reports backupOf null', row(TOPIC2));
+  const viaHealth = callHealth({ ...basePeer(), _axonaManager: am }).axonRoles.find((r) => r.topic === hex(TOPIC2));
+  ok(viaHealth && viaHealth.backupOf === null && 'backupOf' in viaHealth, 'the real inspectRoles() through the real health(): the key is present on every row', viaHealth);
+  try { am.stop?.(); } catch { /* */ }
+}
+
 console.log(`\n${fail === 0 ? '✓' : '✗'} ${pass}/${pass + fail}`);
 process.exit(fail === 0 ? 0 : 1);

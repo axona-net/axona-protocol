@@ -1570,6 +1570,14 @@ export class AxonaManager {
         // Two Roots, One Winner r4: a root whose offers to a named winner go unanswered keeps its claim.
         // null = no such offer; otherwise how many, and for how long, so a standing split has an age.
         unansweredOffer: r.merge?.unanswered ? { winner: r.merge.unanswered.winner.slice(0, 10), attempts: r.merge.unanswered.n, sinceMs: Math.max(0, now - r.merge.unanswered.since) } : null,
+        // 4.176.0 (Orion 52085099, Aster 518479c8): WHO REPLICATES TO THIS BACKUP.
+        // The full id of the node this role last took a replica from, and null
+        // unless the role is a backup NOW (retireBackup clears it). It names the
+        // sender this backup reports. It does not prove that node is still root,
+        // nor what class of node it is. On 2026-12-21 the bridge directory's root
+        // was on no relay and no bridge; two relays held it as backups, and
+        // nothing outside their process could say whose backups they were.
+        backupOf: typeof r.backupOf === 'string' ? r.backupOf : null,
       });
     }
     return out;
@@ -1769,7 +1777,7 @@ export class AxonaManager {
     this._coldSteerGen.set(topicBig, gen);
     const mine = () => this._coldSteerGen.get(topicBig) === gen;        // false once superseded/released
     const release = () => { if (mine()) this._coldSteerGen.delete(topicBig); };
-    const wants = () => this.mySubscriptions.has(topicBig) || this._hostedTopics.has(topicBig) || this._backupTopics.has(topicBig);
+    const wants = () => !this._stopped && (this.mySubscriptions.has(topicBig) || this._hostedTopics.has(topicBig) || this._backupTopics.has(topicBig));
     const reschedule = (n) => {
       if (n + 1 < SUB_RETRY_TRIES && wants() && mine()) { const t = setTimeout(() => attempt(n + 1), SUB_RETRY_MS); if (t && typeof t.unref === 'function') t.unref(); }
       else release();                                                   // budget spent / unsubscribed / superseded → free the cycle

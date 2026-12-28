@@ -40,5 +40,29 @@ check('readSender falls back to a body node hint',
   readSender({ message: { text: 'x', node: 'abcd1234ef' } }, 8) === 'abcd1234');
 check('readSender → (unknown) with nothing to show', readSender({}) === '(unknown)');
 
+// 4.176.1: the std barrel carries the message module, and every '@axona/protocol/std…'
+// specifier the kernel names in its source (error text and comments included) is one the
+// package's exports map resolves. Before 4.176.1 the barrel omitted message.js, and the
+// publish-size error told the reader to import '@axona/protocol/std/chunk', which fails.
+{
+  const std = await import('../std/index.js');
+  check('std barrel exports makeMessage',   std.makeMessage === makeMessage);
+  check('std barrel exports readMessage',   std.readMessage === readMessage);
+  check('std barrel exports readSender',    std.readSender === readSender);
+  check('std barrel exports MESSAGE_FORMAT', std.MESSAGE_FORMAT === MESSAGE_FORMAT);
+  const { readFileSync, readdirSync, statSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const files = [];
+  const walk = (d) => { for (const f of readdirSync(d)) { const q = d + '/' + f; if (statSync(q).isDirectory()) walk(q); else if (/\.m?js$/.test(f)) files.push(q); } };
+  walk(root + 'src'); walk(root + 'std');
+  const named = new Map();
+  for (const f of files) for (const m of readFileSync(f, 'utf8').matchAll(/@axona\/protocol\/std(?:\/[A-Za-z0-9_.-]+)?/g)) { if (!named.has(m[0])) named.set(m[0], f.slice(root.length)); }
+  const bad = [];
+  for (const [spec, where] of named) { try { import.meta.resolve(spec); } catch { bad.push(`${spec} (${where})`); } }
+  check('the kernel names at least one std specifier', named.size >= 2, String(named.size));
+  check('every std specifier named in src/ and std/ resolves', bad.length === 0, bad.join('; '));
+}
+
 console.log(`\nResult: ${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

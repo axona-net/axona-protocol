@@ -1,5 +1,5 @@
 // =====================================================================
-// @axona/protocol/std/chunk — reliable large-payload chunking over pub/sub.
+// @axona/protocol/std/chunk.js — reliable large-payload chunking over pub/sub.
 //
 // Part of `std`, Axona's standard library of app-layer helpers built ONLY on
 // the public AxonaPeer API (pub/sub/pull) — no kernel internals. This module
