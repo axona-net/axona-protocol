@@ -980,6 +980,9 @@ export const mergeMachineMethods = {
       for (const d of dels) if (!d || !declDels.has(d.msgId)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'frame-del-undeclared', payload.topicId); return; }
       let newN = 0, newB = 0;
       for (const m of msgs) if (!role.cacheIds.has(m.msgId) && !p.added.has(m.msgId)) { newN++; newB += (typeof m.json === 'string' ? m.json.length : 0) + 80; }
+      // r6 stage B: a both-held id may be REPLACED at completion by L's later
+      // publication. It adds no entry; it can add bytes, by the difference.
+      if (this._republishRefresh) for (const m of msgs) if (role.cacheIds.has(m.msgId) && typeof m.json === 'string') { const h = role.cache.find((c) => c.msgId === m.msgId); if (h && m.json.length > h.json.length) newB += m.json.length - h.json.length; }
       if (p.admitIdx && p.added.size + newN > p.netBodies) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'over-admitted', payload.topicId); return; }
       // r4 (Aster 225abe6d): THE FRAME AND THE WRITE RESERVE DO NOT SHARE ROOM.
       // The check counts the cache, every body a frame has checked in but not yet
@@ -1001,6 +1004,7 @@ export const mergeMachineMethods = {
     for (const id of slice.dels) { role.merge.pins.add(id); p.manifest.dels.push(id); }   // a manifest tombstone is pinned too: it must be active at the ack and until completion
     const cut = this._cutCapture(role);
     const inserted = new Set();                                          // r4: what this frame's ingest itself cached
+    inserted.staged = new Map();                                         // r6 stage B: later publications of ids W holds, staged, not cached
     const mine = p.framePend; p.framePend = null;
     let delsOk = false, tally;
     try {
@@ -1019,6 +1023,7 @@ export const mergeMachineMethods = {
     // rebuilt away. An orphaned round must neither pin nor ack.
     if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;
     for (const id of inserted) p.added.add(id);                          // rollback ownership: completed, round-owned insertions only
+    for (const [id, c] of inserted.staged) (p.staged ||= new Map()).set(id, c);   // r6 stage B: the round's private replacements; never in `added`
     p.framesIn++; p.held += tally.held; p.sent += tally.sent;
     for (const s of tally.superseded || []) (p.superseded ||= new Map()).set(s.msgId, s.publishTs);   // 4.174.0: latest-only bodies covered, not cached
     if (!delsOk || tally.refused) { this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8) }); }
@@ -1294,7 +1299,38 @@ export const mergeMachineMethods = {
     this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: role.epoch | 0 });
     this._log('info', 'merge-complete', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: subHex.slice(0, 10), held: p.held, sent: p.sent, sinceAckMs: this._now() - p.tS });
     this._stagePromote(role, p, corr);   // 3b: no-op unless this round was staged
+    this._mergeCommitStaged(role, p);    // r6 stage B: the round is complete; its staged replacements become visible, together
     return true;
+  },
+  // r6 stage B (Orion 5c38dd1f, Aster 4954eaff): THE COMMIT OF A ROUND'S STAGED
+  // REPLACEMENTS. Each is a verified later publication, by the same author, of
+  // an id W already held. Here, and only here, W drops its older copy, caches
+  // the later one under W's NEXT stamp and seq, passes it down and delivers it
+  // to its own application: order, cache and fan-out change in one synchronous
+  // step per id. Re-checked against what W holds NOW: an id killed or evicted
+  // since, or one W has meanwhile at a publication at least as late, is left.
+  // THE HOLD IS NOT RENEWED (Aster): W's stamp orders the entry; `holdTs`, the
+  // stamp the previous root gave this publication, bounds its 24 hours.
+  _mergeCommitStaged(role, p) {
+    const staged = p.staged; p.staged = null;
+    if (!staged?.size || !role.isRoot) return;
+    for (const [id, c] of staged) {
+      if (!role.cacheIds.has(id) || this._replaceBlocked(role, id)) continue;
+      const heldTs = this._heldSignedTs(role, id);
+      if (!(Number.isFinite(heldTs) && c.ts > heldTs)) continue;
+      const cut = this._cutCapture(role);
+      if (!this._cutHolds(role, cut)) return;
+      const ts = Math.max(role.lastTs + 1, this._now());
+      role.lastTs = ts;
+      const seq = ++role.seq;
+      this._cacheDrop(role, id);
+      this._cachePush(role, { msgId: id, publishTs: ts, json: c.json, seq, holdTs: Math.min(ts, c.holdTs) }, cut);
+      if (!role.cacheIds.has(id)) continue;
+      role.holdBound = true;
+      this._log('info', 'merge-refresh-adopted', { topic: idHex(role.topicId).slice(0, 12), msgId: String(id).slice(0, 12), publishTs: ts, seq });
+      this._fanout(role, { json: c.json, publishTs: ts, msgId: id, seq }, null);
+      this._deliverToApp(role.topicId, c.json, id, ts, seq);
+    }
   },
   _onMergeClosed(payload, meta) {
     if (meta.targetId !== this.nodeId) return;

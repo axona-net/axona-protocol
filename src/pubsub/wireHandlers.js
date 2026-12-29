@@ -1175,6 +1175,16 @@ export const wireHandlersMethods = {
     let replacing = false;
     if (role.cacheIds.has(m.msgId)) {
       const heldE = role.cache.find((c) => c.msgId === m.msgId);
+      // r6 stage B: A MERGE FRAME AT W (it passes `inserted.staged`). W holds the id
+      // and L's verified copy is a LATER publication: it is STAGED on the round,
+      // privately. W's cache, subscribers and application are untouched until the
+      // round completes (_mergeCommitStaged); a round that does not complete
+      // leaves the original and delivers nothing. Only with the refresh switch
+      // on: with it off a both-held id is `held`, as before this work.
+      if (inserted?.staged) {
+        if (this._republishRefresh && v.signed && heldE && this._signedLater(role, env)) inserted.staged.set(m.msgId, { json: m.json, ts: env.ts, holdTs: Number.isFinite(m.holdTs) ? Math.min(m.holdTs, m.publishTs) : m.publishTs });
+        return 'held';
+      }
       const roundHolds = this._replaceBlocked(role, m.msgId);      // the ONE guard root, replica and relay share (Aster 45cff463)
       if (!(v.signed && !roundHolds && heldE && Number.isFinite(m.publishTs) && this._signedLater(role, env))) return 'held';   // already have it
       replacing = true;

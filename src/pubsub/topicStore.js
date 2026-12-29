@@ -169,13 +169,32 @@ export const topicStoreMethods = {
     // stamp, so a pinned head is skipped and expiry continues behind it.
     const pins = role.merge?.pins;
     let i = 0;
-    while (i < role.cache.length && (now - role.cache[i].publishTs) > TTL_MS) {
-      if (pins && pins.has(role.cache[i].msgId)) { i++; continue; }
-      const old = role.cache.splice(i, 1)[0];
+    // r6 stage B: an entry adopted in a merge is ORDERED by this root's stamp and
+    // HELD by `holdTs`, the stamp the previous root gave that publication. Its 24
+    // hours run from holdTs: a merge does not renew a hold.
+    const born = (e) => (Number.isFinite(e.holdTs) ? e.holdTs : e.publishTs);
+    const drop = (j) => {
+      const old = role.cache.splice(j, 1)[0];
       role.cacheIds.delete(old.msgId);
       role.cacheBytes -= old.bytes;
       role.merge?.custody?.delete(old.msgId);                           // custody ends at this node's own TTL
       if (this._tombAuthority) this._taObserveEvict(role, old.msgId);   // Phase 3 shadow (no-op flag-off)
+    };
+    while (i < role.cache.length && (now - born(role.cache[i])) > TTL_MS) {
+      if (pins && pins.has(role.cache[i].msgId)) { i++; continue; }
+      drop(i);
+    }
+    // The loop above stops at the first young entry. An adopted entry can sit
+    // BEHIND one with an older bound, so while any is held the rest is walked too.
+    if (role.holdBound) {
+      let any = false;
+      for (let j = i; j < role.cache.length; ) {
+        const e = role.cache[j];
+        if (!Number.isFinite(e.holdTs)) { j++; continue; }
+        if ((now - e.holdTs) > TTL_MS && !(pins && pins.has(e.msgId))) { drop(j); continue; }
+        any = true; j++;
+      }
+      if (!any && !role.cache.some((e) => Number.isFinite(e.holdTs))) role.holdBound = false;
     }
     if (this._tombAuthority) this._taReclaim();                          // Phase 3 shadow: reclaim + retry (no-op flag-off)
   },
