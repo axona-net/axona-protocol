@@ -29,6 +29,7 @@ import { T, BEACON_TTL_MS, BEACON_MS } from './constants.js';
 import { idHex, idBig } from './ids.js';
 import { rootPubMatchesNodeHash } from './ackProof.js';
 import { checkFreshness } from './envelope.js';
+import { shapeRefresh, refreshLater } from './refresh.js';
 
 const lc = (s) => String(s).toLowerCase();
 
@@ -133,7 +134,7 @@ export const writeFlightMethods = {
     if (!entry) {
       entry = { type, payload, msgId, op, attemptId: (attemptId ? lc(attemptId) : rand16hex()), promotions: 0, tried: [] };
       f.entries.set(ck, entry);
-    } else if (op === 'pub' && payload?.refresh === true && typeof payload.json === 'string' && payload.json !== entry.payload?.json && this._laterPublication(payload.json, entry.payload?.json)) {
+    } else if (op === 'pub' && shapeRefresh(payload?.refreshReq) && typeof payload.json === 'string' && payload.json !== entry.payload?.json && refreshLater(shapeRefresh(entry.payload?.refreshReq), shapeRefresh(payload.refreshReq))) {
       // ONE ENTRY, ONE PUBLICATION (Aster 0592e99e). The key is (topic, msgId, op),
       // so a refresh opened while a plain publish, or an earlier refresh, of the
       // same id is still in flight found that entry and kept ITS payload: the
@@ -252,10 +253,10 @@ export const writeFlightMethods = {
         // ack binds to the node that hands it over, which past one hop is a
         // relay and never the root.
         // A REFRESH's probe names its publication (its signed time): the root held the id before it.
-        let pts = null; if (first.payload?.refresh === true) { try { const t = JSON.parse(first.payload.json)?.ts; if (typeof t === 'number') pts = t; } catch { /* opaque: an ordinary probe */ } }
+        const preq = shapeRefresh(first.payload?.refreshReq);            // v0.7: a refresh's probe names its REQUEST (ts and opId), never the msgId alone
         this._route(rootBig, T.RECEIPTPROBE, this._flightAddressGuard
-          ? { topicId: idHex(f.topicBig), msgId: first.msgId, op: first.op, ackTo: f.ackTo, flightNonce: f.flightNonce, attemptId: first.attemptId, ...(pts !== null ? { ts: pts } : {}) }
-          : { topicId: idHex(f.topicBig), msgId: first.msgId, op: first.op, ...(pts !== null ? { ts: pts } : {}) });
+          ? { topicId: idHex(f.topicBig), msgId: first.msgId, op: first.op, ackTo: f.ackTo, flightNonce: f.flightNonce, attemptId: first.attemptId, ...(preq ? { ts: preq.ts, opId: preq.opId } : {}) }
+          : { topicId: idHex(f.topicBig), msgId: first.msgId, op: first.op, ...(preq ? { ts: preq.ts, opId: preq.opId } : {}) });
         this._log('info', 'receipt-probe', {
           topic: idHex(f.topicBig).slice(0, 12), root: f.rootHex.slice(0, 12), round: f.rounds,
         });
@@ -279,9 +280,10 @@ export const writeFlightMethods = {
     // "held" must mean the held copy is at least that late. A probe that names
     // none is answered as before. A tombstoned target is settled state either way.
     let holds = !!role && (role.cacheIds.has(payload.msgId) || role.tombstones?.has(payload.msgId));
-    if (holds && op === 'pub' && Number.isFinite(payload.ts) && role.cacheIds.has(payload.msgId)) {
-      const heldTs = this._heldSignedTs(role, payload.msgId);
-      if (!(Number.isFinite(heldTs) && heldTs >= payload.ts)) holds = false;
+    if (holds && op === 'pub' && Number.isFinite(payload.ts) && typeof payload.opId === 'string' && role.cacheIds.has(payload.msgId)) {
+      // v0.7: held means the entry kept THAT request, or a later one of the same message.
+      const h = role.cache.find((c) => c.msgId === payload.msgId);
+      if (!(h?.req && !refreshLater(h.req, { ts: payload.ts, opId: payload.opId }))) holds = false;
     }
     // 4.153.0 (flightAddressGuard): answer the node that ASKED. meta.fromId is
     // the node that handed this hop the frame — the asker at one hop, a relay

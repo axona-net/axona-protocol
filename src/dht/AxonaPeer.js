@@ -56,6 +56,7 @@ import { resolveTopic, deriveTopicId, deriveTopicIdBig } from '../pubsub/post.js
 export const ANONYMOUS = Symbol.for('axona.publish.anonymous');
 import { buildEnvelope }  from '../pubsub/envelope.js';
 import { buildKill }      from '../pubsub/kill.js';
+import { buildRefresh }   from '../pubsub/refresh.js';
 import { buildTouch }     from '../pubsub/touch.js';
 import { AxonaManager, MAX_PUBLISH_BYTES } from '../pubsub/AxonaManager.js';
 import { wireBodyBytes, WIRE_BODY_MAX, WIRE_FRAME_CEILING, WIRE_FRAME_RESERVE } from '../transport/wire.js';
@@ -4795,7 +4796,24 @@ export class AxonaPeer extends DHT {
     // postHash = envelope.msgId makes the replay cache searchable by content hash
     // for peer.pull (A3). v0.3: no publisher anchor, no publishId — dedup is the
     // content-addressed msgId; placement is the topic id's region byte.
-    am.pubsubPublish(desc.topicIdBig, json, { postHash: envelope.msgId, refresh: opts.refresh === true });   // refresh BY NAME (Republish v0.3): a plain repeat stays a duplicate
+    // REFRESH BY NAME (Republish v0.7): the author signs a request for THIS
+    // envelope. A plain repeat carries none and stays a duplicate everywhere.
+    // An unsigned message has no author to ask, and with the switch off none is
+    // built. One device's request times strictly advance, so two calls in one
+    // millisecond are still two ordered requests.
+    let refreshReq = null;
+    if (opts.refresh === true && !anon && am._republishRefresh) {
+      const rts = Math.max((this._lastRefreshTs || 0) + 1, Date.now());
+      this._lastRefreshTs = rts;
+      try {
+        refreshReq = await buildRefresh({ topicId: desc.topicId, msgId: envelope.msgId, pubTs: envelope.ts, pubSeq: envelope.seq, ts: rts, identity: signId });
+      } catch (cause) {
+        throw new PublishError(ErrorCodes.PUBLISH_SIGN_FAILED,
+          `peer.pub: signing the refresh request failed (${cause.message})`,
+          { cause, context: { topic: desc.name } });
+      }
+    }
+    am.pubsubPublish(desc.topicIdBig, json, { postHash: envelope.msgId, ...(refreshReq ? { refreshReq } : {}) });
     return envelope.msgId;
   }
 

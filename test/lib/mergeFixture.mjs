@@ -77,6 +77,7 @@ export const settle = async (n = 6) => { for (let i = 0; i < n; i++) await new P
 import { AxonaManager as _AM } from '../../src/pubsub/AxonaManager.js';
 import { buildEnvelope } from '../../src/pubsub/envelope.js';
 import { buildKill } from '../../src/pubsub/kill.js';
+import { buildRefresh } from '../../src/pubsub/refresh.js';
 import { deriveTopicIdBig } from '../../src/pubsub/post.js';
 import { createNodeIdentity, createAuthorIdentity } from '../../src/identity/index.js';
 import { regionCenter } from '../../src/utils/region-names.js';
@@ -170,29 +171,59 @@ export class Fabric {
     // registry deposited.
     const { Manager = _AM, seal = sealTestDht, ...rest } = opts;
     const am = new Manager({ dht: seal(dht), now: () => self.clock, rootReplicas: 0, mergeCapable: true, topicLifetime: false, emitLog: (lvl, ev, ctx) => logs.push({ lvl, ev, ctx }), ...rest });
-    const rec = { id: idBig, am, rc: am._rootClaim, handlers, logs, routed, alive: true, self: idBig, clock: { get t() { return self.clock; }, set t(v) { self.clock = v; } } };
+    const rec = { id: idBig, am, rc: am._rootClaim, handlers, logs, routed, alive: true, self: idBig, detached: 0, clock: { get t() { return self.clock; }, set t(v) { self.clock = v; } } };
+    // DETACHED WORK IS IN-FLIGHT WORK (Aster 6bc38555, Orion ee96d887). The merge
+    // header is emitted from a `.then` on _mergeManifestHash, started after the
+    // handler that asked for it has returned: no queue holds it and no handler is
+    // running. It is counted here, from the call until one macrotask after the
+    // promise settles (the kernel's own continuation, which emits the header,
+    // runs before that). An accessor, so a test that REPLACES the function (to
+    // delay it) is still counted; each read binds the function current THEN, so
+    // a replacement may call the one it replaced.
+    let hashFn = am._mergeManifestHash;
+    if (typeof hashFn === 'function') Object.defineProperty(am, '_mergeManifestHash', { configurable: true,
+      get() { const fn = hashFn; return (...a) => { rec.detached++; let p; try { p = Promise.resolve(fn.apply(am, a)); } catch (e) { rec.detached--; throw e; } const done = () => setImmediate(() => { rec.detached--; }); p.then(done, done); return p; }; },
+      set(fn) { hashFn = fn; } });
     this.nodes.set(idBig, rec); return rec;
   }
   _closestAlive(target) { let best = null, bd = null; for (const [id, n] of this.nodes) { if (!n.alive) continue; const d = id ^ target; if (bd === null || d < bd) { bd = d; best = id; } } return best; }
-  /** Drain the wire queue AND every node's ingest queue until both stay quiet across a few macrotask yields. */
+  /** What is still in flight at one node: the ingest queue, its pump, an inline ingest, detached promises. */
+  _busy(n) {
+    const am = n.am; const out = [];
+    if (am._ingestQueue && am._ingestQueue.length) out.push(`queue=${am._ingestQueue.length}`);
+    if (am._ingestPumping) out.push('pump');
+    if (am._ingestInlineActive) out.push('inline');
+    if (n.detached > 0) out.push(`detached=${n.detached}`);
+    return out;
+  }
+  /**
+   * Run until NOTHING is in flight: the wire queue empty, and at every live
+   * node no queued ingest, no pump, no inline ingest and no detached promise.
+   * It waits on the work itself. It used to return after two passes of four
+   * macrotask turns with an empty wire, which under load is while a round's
+   * header is still being hashed (council 1ed7d2c4). BOUNDED: past
+   * `settleTimeoutMs` of wall time it throws and names what was pending.
+   */
   async settle() {
-    let i = 0;
-    for (let round = 0; ; round++) {
-      if (round > 2000) throw new Error('settle: did not converge');
+    let i = 0; const t0 = Date.now(); const limit = this.settleTimeoutMs ?? 30_000;
+    const pending = () => [...this.nodes.values()].filter((n) => n.alive).map((n) => [n, this._busy(n)]).filter(([, b]) => b.length);
+    for (;;) {
       while (this.queue.length) {
-        if (++i > 50_000) throw new Error('settle: did not converge');
+        if (++i > 50_000) throw new Error('settle: did not converge (50000 wire jobs)');
         const j = this.queue.shift(); const n = this.nodes.get(j.dest); if (!n || !n.alive) continue;
         const h = n.handlers.get(j.type); if (h) await h(j.payload, j.meta);
       }
-      let flushed = false;
       for (const n of this.nodes.values()) {
-        if (n.alive && ((n.am._ingestQueue && n.am._ingestQueue.length) || n.am._ingestPumping)) { await n.am._ingestIdle(); flushed = true; }
+        if (n.alive && ((n.am._ingestQueue && n.am._ingestQueue.length) || n.am._ingestPumping || n.am._ingestInlineActive)) await n.am._ingestIdle();
       }
       for (let k = 0; k < 4; k++) await new Promise((r) => setImmediate(r));
-      if (!this.queue.length && !flushed) {
-        // one more quiet confirmation: async work (a hash, a verify) may still enqueue
+      if (!this.queue.length && !pending().length) {
+        // one more quiet confirmation across macrotask turns
         for (let k = 0; k < 4; k++) await new Promise((r) => setImmediate(r));
-        if (!this.queue.length) return;
+        if (!this.queue.length && !pending().length) return;
+      }
+      if (Date.now() - t0 > limit) {
+        throw new Error(`settle: still in flight after ${limit} ms: wire=${this.queue.length} ` + pending().map(([n, b]) => `${idHex(n.id).slice(0, 10)}[${b.join(',')}]`).join(' '));
       }
     }
   }
@@ -218,11 +249,16 @@ export async function splitScene(name, { wOpts = {}, lOpts = {} } = {}) {
   const wRole = W.rc.become(Lt.topicId, 'sub-terminal');
   const lRole = Ln.rc.become(Lt.topicId, 'sub-terminal');
   const meta = (node) => ({ targetId: node.id, isTerminal: true, hopCount: 2, fromId: idHex(Lt.publisher) });
-  const stamp = async (node, k, size = 0) => {
+  // `opt.refresh`: the author's signed refresh request for this envelope rides
+  // with it (Republish v0.7). `opt.env` / `opt.req` re-send a given pair.
+  // `stamp.last` is the pair just sent.
+  const stamp = async (node, k, size = 0, opt = {}) => {
     fab.clock += 10;
-    const env = await buildEnvelope({ topic: Lt.desc, message: size ? { k, pad: 'x'.repeat(size) } : { k }, seq: k, identity: author, ts: fab.clock });
-    await node.handlers.get('pubsub:pub')({ topicId: idHex(Lt.topicId), json: JSON.stringify(env) }, meta(node));
+    const env = opt.env || await buildEnvelope({ topic: Lt.desc, message: size ? { k, pad: 'x'.repeat(size) } : { k }, seq: k, identity: author, ts: fab.clock });
+    const req = opt.req || (opt.refresh ? await buildRefresh({ topicId: idHex(Lt.topicId), msgId: env.msgId, pubTs: env.ts, pubSeq: env.seq, ts: fab.clock, identity: opt.identity || author }) : null);
+    await node.handlers.get('pubsub:pub')({ topicId: idHex(Lt.topicId), json: JSON.stringify(env), ...(req ? { refreshReq: req } : {}) }, meta(node));
     await fab.settle();
+    stamp.last = { env, req, json: JSON.stringify(env) };
     return env.msgId;
   };
   const kill = async (node, msgId, seq = 1) => {

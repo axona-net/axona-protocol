@@ -85,13 +85,13 @@ function rowDefs() {
       evidence: EvidenceLevel.INGESTED, proves: Proves.INGESTION, outcome: 'IngestOutcome', terminalOutcome: 'INGEST_PROOF_OR_EVICT',
       retry: Retry.SINGLE_FLIGHT, topicProfile: PROFILE, eventIdScheme: 'MSGID_CONTENT_V1', replayCursorType: NA, orderingModel: 'SINGLE_FLIGHT',
       authGuard: 'verifyEnvelope', admissionGuard: 'checkFreshness+writePolicy+topicBinding', placementGuard: 'regionOk+admitRole',
-      projection: { payload: ['topicId', 'json', 'via', 'ackTo', 'attemptId', 'flightNonce', 'refresh'] },   // `refresh` is OPTIONAL (Republish v0.4): declared and typed, not required
-      schema: { require: ['topicId', 'json'], types: { topicId: 'string', json: 'string', refresh: 'boolean' } },
+      projection: { payload: ['topicId', 'json', 'via', 'ackTo', 'attemptId', 'flightNonce', 'refreshReq.msgId', 'refreshReq.opId', 'refreshReq.signerPubkey'] },   // `refreshReq` is OPTIONAL (Republish v0.7): the author's signed request, declared and typed, not required
+      schema: { require: ['topicId', 'json'], types: { topicId: 'string', json: 'string', 'refreshReq.msgId': 'string', 'refreshReq.opId': 'string', 'refreshReq.signerPubkey': 'string' } },
       correlation: { kind: INGRESS, requires: ['topicId', 'attemptId', 'flightNonce'], binding: { flight: ['topicId', 'attemptId', 'flightNonce'] } },
       // F5: no frame-level idempotency key — msgId hashes author+message and lives inside the signed json.
       capabilityRange: { profile: PROFILE },
       errorContract: ['drop-unparseable', 'drop-bad-envelope', 'drop-stale', 'drop-topic-mismatch', 'drop-write-policy'],
-      traceFields: ['topicId'], budget: budget(7),   // one leaf per declared path, present or not (Aster fcd22fb2)
+      traceFields: ['topicId'], budget: budget(9),   // one leaf per declared path, present or not (Aster fcd22fb2)
       note: 'signed envelope routed to the root; the ingest attempt (topicId+attemptId+flightNonce) is the IngressRef; proof returns as a separate INGESTACK',
     }),
     ({
@@ -154,11 +154,11 @@ function rowDefs() {
       outcome: 'ProbeOutcome', terminalOutcome: 'PROBE_ANSWERED',
       retry: Retry.BOUNDED_ONCE, topicProfile: PROFILE, eventIdScheme: 'MSGID_CONTENT_V1', replayCursorType: NA, orderingModel: 'SINGLE_FLIGHT',
       authGuard: NA, admissionGuard: NA, placementGuard: NA,
-      projection: { payload: ['topicId', 'msgId', 'op', 'ts', 'ackTo', 'flightNonce', 'attemptId'] },   // the last four are OPTIONAL: `ts` names a refresh's publication; the routing tuple rides when the flight address guard is on
-      schema: { require: ['topicId', 'msgId', 'op'], types: { topicId: 'string', msgId: 'string', op: 'string', ts: 'number', ackTo: 'string', flightNonce: 'string', attemptId: 'string' } },
+      projection: { payload: ['topicId', 'msgId', 'op', 'ts', 'opId', 'ackTo', 'flightNonce', 'attemptId'] },   // the last five are OPTIONAL: `ts` and `opId` name a refresh's request; the routing tuple rides when the flight address guard is on
+      schema: { require: ['topicId', 'msgId', 'op'], types: { topicId: 'string', msgId: 'string', op: 'string', ts: 'number', opId: 'string', ackTo: 'string', flightNonce: 'string', attemptId: 'string' } },
       correlation: { kind: INGRESS, requires: ['topicId', 'msgId', 'op'], binding: { flight: ['topicId', 'msgId', 'op'] } },
       capabilityRange: { profile: PROFILE },
-      errorContract: ['probe-no-hit'], traceFields: ['topicId', 'msgId', 'op'], budget: budget(7),
+      errorContract: ['probe-no-hit'], traceFields: ['topicId', 'msgId', 'op'], budget: budget(8),
       note: 'pure read of a suspect root’s held state; answered by INGESTACK (held) or RECEIPTNACK (not); no evidence produced',
     }),
     ({

@@ -35,6 +35,7 @@ import { verifyEnvelope, checkFreshness } from './envelope.js';
 import { makeMergeState } from './rootClaim.js';
 import { authorAfter } from './topicStore.js';
 import { verifyKill } from './kill.js';
+import { verifyRefresh, shapeRefresh, refreshLater, wireEntryOf } from './refresh.js';
 import { deriveTopicIdBig } from './post.js';
 import { signAckProof, verifyAckProof, PURPOSE, OP } from './ackProof.js';
 import { shadowEnabled, registerFrame } from '../registry/index.js';
@@ -674,7 +675,7 @@ export const wireHandlersMethods = {
     // THE CUT (dual-root packet 4(d)): capture {role0, gen0} ONCE, here,
     // before _ingestPublish's first await; the stamp re-checks it.
     const cut = this._cutCapture(role);
-    const ingest = await this._ingestPublish(role, payload.json, cut, payload.refresh === true);
+    const ingest = await this._ingestPublish(role, payload.json, cut, payload.refreshReq);
     if (ingest?.ok) this._sendIngestAck(meta?.fromId, role, ingest.msgId, 'pub', payload);
     else if (ingest?.reason === 'cut') this._cutDisposition(topicBig, T.PUB, payload);   // forwarded, not ingested: no ack from here
     return 'consumed';
@@ -707,6 +708,50 @@ export const wireHandlersMethods = {
     const held = this._heldSignedTs(role, env.msgId);
     return typeof env?.ts === 'number' && Number.isFinite(held) && env.ts > held;
   },
+  // THE PAIR, BOUND (Republish v0.7). `env` is an envelope the caller has
+  // VERIFIED and whose signed descriptor derives to `topicBig`. Returns the
+  // shaped request when it verifies and names exactly that publication by the
+  // same signer on this topic, and null otherwise: switch off, no request, an
+  // unsigned envelope, a tenth field, another key, another publication, another
+  // topic, or a time more than the tolerance ahead. A holder keeps and passes
+  // on only what this returned: never the object a frame brought.
+  async _refreshBind(topicBig, env, v, request) {
+    if (!this._republishRefresh || !request || !v?.ok || !v.signed) return null;
+    const r = await verifyRefresh(request);
+    if (!r.ok) return null;
+    const q = r.req;
+    if (typeof env?.signerPubkey !== 'string' || lc(q.signerPubkey) !== lc(env.signerPubkey)) return null;
+    if (q.msgId !== env.msgId || q.pubTs !== env.ts || q.pubSeq !== env.seq) return null;
+    if (q.topicId !== lc(idHex(topicBig))) return null;                   // the id DERIVED from the verified envelope, never one read from a frame
+    if (q.ts > this._now() + FUTURE_TOLERANCE_MS) return null;            // a far-future request would block every later one
+    return q;
+  },
+  // Does the HELD entry give way to this bound request? The held copy is by the
+  // same signer, and the request is later than the one the entry last took.
+  _refreshTakes(held, q) {
+    if (!held || !q) return false;
+    let hs = null; try { hs = JSON.parse(held.json)?.signerPubkey; } catch { hs = null; }
+    if (typeof hs !== 'string' || lc(hs) !== lc(q.signerPubkey)) return false;
+    return refreshLater(held.req || null, q);
+  },
+  // The request an unverified DELIVER entry carries, bound, or null. This path
+  // verifies no body, so the envelope is verified HERE and its topic derived,
+  // and only for an entry that carries a request at all.
+  async _deliverReq(topicBig, m) {
+    if (!this._republishRefresh || !m || !m.req || typeof m.json !== 'string') return null;
+    let env; try { env = JSON.parse(m.json); } catch { return null; }
+    if (!env || env.msgId !== m.msgId) return null;
+    const v = await verifyEnvelope(env);
+    if (!v.ok || !v.signed) return null;
+    let tid; try { tid = await deriveTopicIdBig({ region: env.topic?.region, owner: env.topic?.owner, name: env.topic?.name, write: env.topic?.write }); } catch { return null; }
+    if (tid !== topicBig) return null;
+    return this._refreshBind(topicBig, env, v, m.req);
+  },
+  // The hold bound a stamped or delivered entry brings. It can shorten a hold
+  // and never lengthen one; with the switch off it is not read.
+  _holdOf(m) {
+    return (this._republishRefresh && Number.isFinite(m?.holdTs)) ? { holdTs: Math.min(m.holdTs, m.publishTs) } : {};
+  },
   // MAY A HELD ENTRY BE REPLACED NOW (Orion 7b015b48, Aster 45cff463). One guard
   // for the root, a replica and a relay. No while a merge round is in any of its
   // states: the gate up, completing, a reserve held, an offer or a pull open
@@ -727,9 +772,11 @@ export const wireHandlersMethods = {
     const h = role.cache.find((c) => c.msgId === m.msgId);
     if (!h) return false;
     if (!this._republishRefresh) return true;                             // r7: switch off = an id held is covered, as on 4.177.0
-    let pushed = NaN; try { const t = JSON.parse(m.json)?.ts; if (typeof t === 'number') pushed = t; } catch { /* no body to compare */ }
-    const held = this._heldSignedTs(role, m.msgId);
-    return !(Number.isFinite(pushed) && Number.isFinite(held) && pushed > held);
+    // v0.7: a push with no request is covered by any held copy of the id. One
+    // whose request is later than the held entry's is NOT, and goes on to full
+    // verification (this is a read of the frame, not yet a verdict).
+    const q = shapeRefresh(m.req);
+    return !(q && refreshLater(h.req || null, q));
   },
   // Remove one held entry by id, keeping the byte count and the id set in step.
   // As an eviction under the caps does: this node no longer vouches for the
@@ -750,22 +797,21 @@ export const wireHandlersMethods = {
   // held copy's (the root stamps are not compared, r6). This path is otherwise unverified,
   // so a replacement is VERIFIED here: a forged frame must not swap a held
   // body. True: the old entry is dropped and the caller caches and re-fans.
-  async _refreshedCopy(role, m) {
+  async _refreshedCopy(role, m, vq = undefined) {
     if (!m || typeof m.json !== 'string' || !Number.isFinite(m.publishTs)) return false;
     const held = role.cache.find((c) => c.msgId === m.msgId);
     if (!this._republishRefresh || !held || this._replaceBlocked(role, m.msgId)) return false;   // r7: switch off = a duplicate, as on 4.177.0
-    let env; try { env = JSON.parse(m.json); } catch { return false; }
-    if (!env || env.msgId !== m.msgId || typeof env.ts !== 'number') return false;
-    const v = await verifyEnvelope(env);
-    if (!v.ok || !v.signed) return false;
+    // v0.7: ONLY AN ACCEPTED PAIR. `vq` is the request this entry carries,
+    // bound to its verified envelope and this topic (_deliverReq).
+    const q = vq === undefined ? await this._deliverReq(role.topicId, m) : vq;
+    if (!q) return false;
     // THE HELD BASELINE IS VERIFIED TOO (Aster 45cff463): this relay cached it
-    // unverified, so its `ts` is a claim. A held copy that verifies must be the
-    // older publication. One that does NOT verify was never the author's: it
-    // gives way to the authentic copy, where before it would have blocked every
-    // refresh behind a forged far-future time.
+    // unverified. A held copy that verifies must be by the same signer and its
+    // request older. One that does NOT verify was never the author's: it gives
+    // way to the authentic pair.
     let heldEnv = null; try { heldEnv = JSON.parse(held.json); } catch { heldEnv = null; }
     const hv = heldEnv ? await verifyEnvelope(heldEnv) : { ok: false };
-    if (hv.ok && !(hv.signed && typeof heldEnv.ts === 'number' && env.ts > heldEnv.ts)) return false;
+    if (hv.ok && !(hv.signed && this._refreshTakes(held, q))) return false;
     // re-read after the awaits: the same entry, still replaceable
     if (role.cache.find((c) => c.msgId === m.msgId) !== held || this._replaceBlocked(role, m.msgId)) return false;
     return this._cacheDrop(role, m.msgId);
@@ -774,7 +820,7 @@ export const wireHandlersMethods = {
   // Root ingress: authenticate, enforce write policy, stamp, cache, fan out.
   // `cut` is the caller's entry-time capture; the stamp below is refused when
   // the role was cut (or demoted) while this function awaited.
-  async _ingestPublish(role, json, cut = null, refresh = false) {
+  async _ingestPublish(role, json, cut = null, refreshReq = null) {
     let env;
     try { env = JSON.parse(json); } catch { this._log('warn', 'drop-unparseable'); return { ok: false, reason: 'unparseable' }; }
     this._latStage(env?.msgId, 'root:recv');
@@ -820,9 +866,12 @@ export const wireHandlersMethods = {
     // that must not deliver twice (Aster e0ef5d8a). During a merge round the
     // held entry may be pinned: the refresh is refused, unacknowledged, and the
     // writer's flight brings it back after the round.
+    // v0.7: the request is the AUTHOR's, signed, and names this publication.
+    // Bound before the held check; nothing awaits between that check and the stamp.
+    const q = await this._refreshBind(role.topicId, env, v, refreshReq);
     let refreshing = false;
     if (role.cacheIds.has(env.msgId)) {
-      if (!(refresh && this._republishRefresh && v.signed && this._signedLater(role, env))) return { ok: true, msgId: env.msgId, dup: true };
+      if (!(q && this._refreshTakes(role.cache.find((c) => c.msgId === env.msgId), q))) return { ok: true, msgId: env.msgId, dup: true };
       // A ROUND IN PROGRESS: the refresh is NOT taken, and the root ANSWERS. It is
       // acknowledged as settled (dup), marked deferred. Silence here was a defect
       // (note v0.5): a refresh forwarded by a gated loser got no ack, and the
@@ -857,9 +906,9 @@ export const wireHandlersMethods = {
     role.lastTs = ts;
     role.lastDemandAt = this._now();                                     // a stamped write is demand (Topic Lifetime 4.3)
     const seq = ++role.seq;                                              // dense per-topic counter (gap detection)
-    const msg = { json, publishTs: ts, msgId: env.msgId, seq };
+    const msg = { json, publishTs: ts, msgId: env.msgId, seq, ...(q ? { req: q } : {}) };   // a first acceptance keeps its request too: a retry of the pair is then a duplicate
     if (refreshing) this._cacheDrop(role, env.msgId);                    // synchronous with the push below: one entry per id, at the new stamp
-    this._cachePush(role, { msgId: env.msgId, publishTs: ts, json, seq }, cut);
+    this._cachePush(role, { msgId: env.msgId, publishTs: ts, json, seq, ...(q ? { req: q } : {}) }, cut);
     if (tv && role.cacheIds.has(env.msgId)) this._tombstoneCommit(role, env.msgId, tv);   // revoke or supersede, only once admitted and cached (Orion D3)
     if (role.merge?.reserve) { role.merge.reserve.entries--; role.merge.reserve.bytes -= json.length + 80; }
     // Phase 3 shadow: observe the VERIFIED body (env passed verifyEnvelope above)
@@ -897,7 +946,7 @@ export const wireHandlersMethods = {
     // is not free; it changes what the retry pump does. The real fix has to
     // reconcile the durability gate with the retry pump and is design work, not
     // a one-line change.
-    this._deliverToApp(role.topicId, json, env.msgId, ts, seq);
+    this._deliverToApp(role.topicId, json, env.msgId, ts, seq, q);
     // EAGER cohort distribution: push the freshly-stamped message to the K-closest the
     // instant it's stamped — a kill is just a publish with a side effect, so a publish
     // must reach the whole cohort exactly as a kill must, else a subscriber landing on a
@@ -972,8 +1021,8 @@ export const wireHandlersMethods = {
           { topic: idHex(role.topicId).slice(0, 12), cache: role.cache.length });
       }
     }
-    this._confirmPending(role.topicId, env.msgId, env.ts);               // our own publish landed (we're its root) → stop retrying
-    return { ok: true, msgId: env.msgId };
+    this._confirmPending(role.topicId, env.msgId, q?.opId);              // our own publish landed (we're its root) → stop retrying
+    return { ok: true, msgId: env.msgId, ...(q ? { opId: q.opId, refreshed: refreshing } : {}) };
   },
 
   // Emit the correlated INGEST-ack one hop back to the node that handed us the
@@ -1173,6 +1222,7 @@ export const wireHandlersMethods = {
     // publisher's signed time ALONE (r6; Orion 5c38dd1f, Aster 4954eaff): root
     // stamps are two roots' clocks, and a second root's stamp on the SAME envelope
     // is not a newer copy. An entry a merge round pins is not replaced in the round.
+    const q = await this._refreshBind(role.topicId, env, v, m.req);       // v0.7: this holder's OWN check of the request the entry carries
     let replacing = false;
     if (role.cacheIds.has(m.msgId)) {
       const heldE = role.cache.find((c) => c.msgId === m.msgId);
@@ -1185,13 +1235,13 @@ export const wireHandlersMethods = {
       if (inserted?.staged) {
         // Orion 9eac80f4: a second staged copy of the id replaces the first only if signed later.
         const prev = inserted.staged.get(m.msgId);
-        if (this._republishRefresh && v.signed && heldE && this._signedLater(role, env) && !(prev && prev.ts >= env.ts)) inserted.staged.set(m.msgId, { json: m.json, ts: env.ts, holdTs: Number.isFinite(m.holdTs) ? Math.min(m.holdTs, m.publishTs) : m.publishTs });
+        if (q && heldE && this._refreshTakes(heldE, q) && !(prev && !refreshLater(prev.req, q))) inserted.staged.set(m.msgId, { json: m.json, ts: env.ts, req: q, holdTs: Number.isFinite(m.holdTs) ? Math.min(m.holdTs, m.publishTs) : m.publishTs });
         return 'held';
       }
       const roundHolds = this._replaceBlocked(role, m.msgId);      // the ONE guard root, replica and relay share (Aster 45cff463)
       // r7 (Aster 06fcc0a7): ONLY WITH THE SWITCH ON. With it off no stamped import
       // (replicate, replay-up, handoff, sync) replaces a held id: as on 4.177.0.
-      if (!(this._republishRefresh && v.signed && !roundHolds && heldE && Number.isFinite(m.publishTs) && this._signedLater(role, env))) return 'held';   // already have it
+      if (!(q && !roundHolds && heldE && Number.isFinite(m.publishTs) && this._refreshTakes(heldE, q))) return 'held';   // already have it
       replacing = true;
     }
     const tv = this._tombstoneVerdict(role, m.msgId, m.json, m.publishTs);   // 4.131.0: commit a supersede only after the cache write (Aster R1)
@@ -1218,7 +1268,8 @@ export const wireHandlersMethods = {
     // a refused push must leave the holder with what it had.
     if (replacing && !this._cutHolds(role, cut)) return 'refused';
     if (replacing) this._cacheDrop(role, m.msgId);
-    const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq }, cut);
+    const entry = { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq, ...(q ? { req: q } : {}), ...this._holdOf(m) };
+    const pushed = this._cachePush(role, entry, cut);
     if (!pushed) return 'refused';
     // 4.175.0 r4 (Aster 225abe6d): the caller's record of what THIS call put in
     // the cache. 'held' alone cannot say it: a body another writer cached while
@@ -1235,7 +1286,7 @@ export const wireHandlersMethods = {
     // doesn't keep waiting on a publish that already made it. A true ack is
     // impossible by design (a PUB carries no return address — publisher
     // location privacy), so echoes are the only confirmation signal.
-    this._confirmPending(role.topicId, m.msgId, env.ts);
+    this._confirmPending(role.topicId, m.msgId, q?.opId);
     if (m.publishTs > role.lastTs) role.lastTs = m.publishTs;            // continue stamping above recovered history
     if (Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;   // recover dense counter → a new root continues it
     // 4.174.0 (Orion 2febed42 A, Aster eefe84db): a latest-only body older than
@@ -1246,8 +1297,8 @@ export const wireHandlersMethods = {
     // and the next publish here must stamp above it. The pending confirm above
     // stays: the body did reach a holder.
     if (pushed === 'superseded') return 'superseded';
-    this._fanout(role, { json: m.json, publishTs: m.publishTs, msgId: m.msgId, seq: m.seq }, null);
-    this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq);
+    this._fanout(role, wireEntryOf(entry), null);
+    this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq, q);
     return 'held';
   },
 
@@ -1612,7 +1663,9 @@ export const wireHandlersMethods = {
       }
       // the CURRENT upstream SENT this body: it holds it (Topic Lifetime 4.7, TL-B02/B05). Armed only; the set is bound to the attachment above and pruned with the cache.
       if (deliverAccepted && role.upstreamHeldFrom === lc(payload.from)) { (role.upstreamHeld ??= new Set()).add(m.msgId); }   // credited only by an ACCEPTED current-generation DELIVER (TL-B08)
-      if (role && (!role.cacheIds.has(m.msgId) || await this._refreshedCopy(role, m))) {       // relay: cache once + re-fan once; a REFRESHED copy of a held id replaces it and is re-fanned (Republish v0.3)
+      // v0.7: the request this entry carries, verified and bound HERE or dropped. Null with the switch off.
+      const vq = (this._republishRefresh && m.req) ? await this._deliverReq(topicBig, m) : null;
+      if (role && (!role.cacheIds.has(m.msgId) || await this._refreshedCopy(role, m, vq))) {       // relay: cache once + re-fan once; a REFRESHED copy of a held id replaces it and is re-fanned (Republish v0.3)
         // LATEST-ONLY needs the topic's kind; this path is unverified, so the body's
         // descriptor counts only if it derives to THIS topic id (once per role).
         if (role.latestOnly === undefined) {
@@ -1621,7 +1674,8 @@ export const wireHandlersMethods = {
             if (d && await deriveTopicIdBig({ region: d.region, owner: d.owner, name: d.name, write: d.write }) === topicBig) this._noteMetricRole(role, d);
           } catch { /* undecided: cached as an ordinary topic until a bound body arrives */ }
         }
-        const pushed = this._cachePush(role, { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq });
+        const kept = { msgId: m.msgId, publishTs: m.publishTs, json: m.json, seq: m.seq, ...(vq ? { req: vq } : {}), ...this._holdOf(m) };
+        const pushed = this._cachePush(role, kept);
         // 4.174.0 (Orion 2febed42 B, Aster eefe84db): a latest-only body older
         // than the newest held was not cached. Keep the edge receipt; send it on
         // to no child and to no app. seq does NOT move here (Aster 127b0715,
@@ -1633,7 +1687,7 @@ export const wireHandlersMethods = {
           this._tombstoneCommit(role, m.msgId, tv);
         }
         if (Number.isFinite(m.seq) && m.seq > role.seq) role.seq = m.seq;   // keep counter ready if we're promoted to root
-        this._fanout(role, m, lc(payload.from));       // exclude the sender (m carries seq)
+        this._fanout(role, this._republishRefresh ? wireEntryOf(kept) : m, lc(payload.from));   // exclude the sender (m carries seq); switch on: only a request this relay checked goes down
       }
       this._edgeRecv(m.msgId, lc(payload.from));   // edge-join receipt: from=upstream sender, to=self (Aster c755397a)
       // 4.174.0 (Orion 34331633 1B): on a latest-only topic a snapshot no newer
@@ -1645,7 +1699,7 @@ export const wireHandlersMethods = {
         const prev = this._lastSeenTsByTopic.get(topicBig);
         if (Number.isFinite(prev) && Number.isFinite(m.publishTs) && m.publishTs <= prev) continue;
       }
-      this._deliverToApp(topicBig, m.json, m.msgId, m.publishTs, m.seq);
+      this._deliverToApp(topicBig, m.json, m.msgId, m.publishTs, m.seq, vq);
     }
     return 'consumed';
   },
@@ -1684,7 +1738,7 @@ export const wireHandlersMethods = {
     const flush = () => {
       if (!batch.length) return;
       sent = true;
-      if (isSelf) for (const m of batch) this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq);
+      if (isSelf) for (const m of batch) this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq, m.req || null);
       else this._route(subBig, T.DELIVER,
         { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: batch, ...gx });
       batch = []; bytes = 0;
@@ -1698,7 +1752,7 @@ export const wireHandlersMethods = {
       // 4.164.0: the batch is budgeted by what it costs ON THE WIRE (UTF-8 bytes,
       // the body's escaping included), to the frame target. It was 96 KiB of
       // body length, which left as a frame of up to about 229 KB.
-      const e = { json: c.json, publishTs: c.publishTs, msgId: c.msgId, seq: c.seq };
+      const e = wireEntryOf(c);
       const cost = wireEntryBytes(e);
       if (batch.length && bytes + cost > room) flush();
       batch.push(e);
@@ -1708,7 +1762,7 @@ export const wireHandlersMethods = {
     if (latest && role.cache.length) {               // ensure the current value rides along
       const newest = this._newestEntry(role);
       if (!inBatch.has(newest.msgId)) {
-        const e = { json: newest.json, publishTs: newest.publishTs, msgId: newest.msgId, seq: newest.seq };
+        const e = wireEntryOf(newest);
         if (batch.length && bytes + wireEntryBytes(e) > room) flush();
         batch.push(e);
       }
@@ -1746,10 +1800,10 @@ export const wireHandlersMethods = {
   _replayLocal(role, sinceTs, latest = false) {
     const seen = new Set();
     const replayed = role.latestOnly === true ? [this._newestEntry(role)].filter(Boolean) : role.cache;   // 4.174.0: as _replayTo
-    for (const c of replayed) if (c.publishTs > sinceTs) { this._deliverToApp(role.topicId, c.json, c.msgId, c.publishTs, c.seq); seen.add(c.msgId); }
+    for (const c of replayed) if (c.publishTs > sinceTs) { this._deliverToApp(role.topicId, c.json, c.msgId, c.publishTs, c.seq, c.req || null); seen.add(c.msgId); }
     if (latest && role.cache.length) {               // since:'latest' — newest regardless of age
       const newest = this._newestEntry(role);
-      if (!seen.has(newest.msgId)) this._deliverToApp(role.topicId, newest.json, newest.msgId, newest.publishTs, newest.seq);
+      if (!seen.has(newest.msgId)) this._deliverToApp(role.topicId, newest.json, newest.msgId, newest.publishTs, newest.seq, newest.req || null);
     }
     // kills replay alongside the cache (exactly-once on the kill-specific key).
     for (const [tgt, tomb] of role.tombstones) if ((tomb?.exp ?? 0) > this._now()) this._deliverKillToApp(role.topicId, tgt, tomb.killTs, tomb.seq);

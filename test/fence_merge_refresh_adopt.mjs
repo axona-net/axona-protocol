@@ -38,8 +38,9 @@ async function scene(name, { laterAt = 'L', wStamp = null, tap = null, on = true
   const S = await splitScene(name, { wOpts: { republishRefresh: on }, lOpts: { republishRefresh: on } });
   await S.stamp(S.W, 1);                                   // W's own history
   let x;
-  if (laterAt === 'L') { x = await S.stamp(S.W, 7); await S.stamp(S.Ln, 7); }
-  else                 { x = await S.stamp(S.Ln, 7); await S.stamp(S.W, 7); }
+  // v0.7: the later copy is a REFRESH: the author's signed request rides with it.
+  if (laterAt === 'L') { x = await S.stamp(S.W, 7); await S.stamp(S.Ln, 7, 0, { refresh: true }); }
+  else                 { x = await S.stamp(S.Ln, 7); await S.stamp(S.W, 7, 0, { refresh: true }); }
   await S.stamp(S.Ln, 2);                                  // L's own history, so the round carries a body W lacks
   const w0 = entry(S.wRole, x)[0], l0 = entry(S.lRole, x)[0];
   if (wStamp === 'higher') { w0.publishTs = l0.publishTs + 60_000; S.wRole.lastTs = Math.max(S.wRole.lastTs, w0.publishTs); }
@@ -61,6 +62,7 @@ async function scene(name, { laterAt = 'L', wStamp = null, tap = null, on = true
   check('1 under W\'s NEXT stamp and seq', e.length === 1 && e[0].publishTs > before.lastTs && e[0].seq > before.seq && S.wRole.lastTs === Math.max(...S.wRole.cache.map((c) => c.publishTs)), JSON.stringify({ ts: e[0]?.publishTs, lastTs: before.lastTs, seq: e[0]?.seq, seq0: before.seq }));
   check('1 passed down ONCE and delivered to W\'s application ONCE', seen.fanout === 1 && seen.app === 1, JSON.stringify(seen));
   check('1 W\'s byte count is that of its entries', S.wRole.cacheBytes === S.wRole.cache.reduce((t, c) => t + c.bytes, 0));
+  check('1 and it keeps the REQUEST that made it a refresh', e.length === 1 && !!e[0].req && e[0].req.msgId === x && e[0].req.pubTs === JSON.parse(before.lJson).ts, JSON.stringify(e[0]?.req));
   check('1 the copy keeps the hold L gave it', e.length === 1 && e[0].holdTs === before.lTs, JSON.stringify({ holdTs: e[0]?.holdTs, lTs: before.lTs }));
   // the hold ends 24 h after L's stamp, though W's stamp is younger and a young entry sits before it
   if (e.length === 1) {
@@ -131,16 +133,10 @@ for (const on of [false, true]) {
   const tag = on ? 'ON' : 'OFF';
   const e7 = entry(S.wRole, x7), e8 = entry(S.wRole, x8);
   check(`sync ${tag}: the round completed`, S.logs(S.W, 'merge-complete').length === 1 && S.lRole.isRoot === false);
-  if (!on) {
-    check(`sync ${tag}: W keeps its OWN copy of BOTH ids: a plain retry on the other root is not a refresh`, e7.length === 1 && e8.length === 1 && e7[0].json === snap[7].json && e8[0].json === snap[8].json && e7[0].publishTs === snap[7].ts && e8[0].publishTs === snap[8].ts, JSON.stringify({ same7: e7[0]?.json === snap[7].json, same8: e8[0]?.json === snap[8].json }));
-    check(`sync ${tag}: neither id is passed down or delivered again`, fan[x7] === 0 && fan[x8] === 0 && app[x7] === 0 && app[x8] === 0, JSON.stringify({ fan: Object.values(fan), app: Object.values(app) }));
-  } else {
-    // POLICY OPEN WITH DAVID (Aster 06fcc0a7 and b26f0e41 against Orion 9eac80f4): with the switch on, is a
-    // plain retry that reached the other root adopted? Today it is, and an envelope cannot say which it was.
-    // Not asserted either way; what IS required: one entry per id, and each id shown at most once.
-    console.log(`  · sync ON (not asserted, policy open): adopted 7=${e7[0]?.json !== snap[7].json} 8=${e8[0]?.json !== snap[8].json} fan=${JSON.stringify(Object.values(fan))}`);
-    check(`sync ${tag}: one entry per id, each shown at most once`, e7.length === 1 && e8.length === 1 && fan[x7] <= 1 && fan[x8] <= 1 && app[x7] <= 1 && app[x8] <= 1, JSON.stringify({ fan: Object.values(fan), app: Object.values(app) }));
-  }
+  // v0.7 (David 2026-12-29, the author-bound request): DECIDED. A plain retry that reached the other root is a
+  // duplicate with the switch ON as with it OFF. No request rode with it, so nothing is adopted or shown.
+  check(`sync ${tag}: W keeps its OWN copy of BOTH ids: a plain retry on the other root is not a refresh`, e7.length === 1 && e8.length === 1 && e7[0].json === snap[7].json && e8[0].json === snap[8].json && e7[0].publishTs === snap[7].ts && e8[0].publishTs === snap[8].ts, JSON.stringify({ same7: e7[0]?.json === snap[7].json, same8: e8[0]?.json === snap[8].json }));
+  check(`sync ${tag}: neither id is passed down or delivered again`, fan[x7] === 0 && fan[x8] === 0 && app[x7] === 0 && app[x8] === 0, JSON.stringify({ fan: Object.values(fan), app: Object.values(app) }));
 }
 
 console.log(`\nfence_merge_refresh_adopt: ${passed} passed, ${failed} failed`);

@@ -88,7 +88,7 @@ async function adoptScene(name, atCompletion) {
   const S = await splitScene(name, { wOpts: { republishRefresh: true }, lOpts: { republishRefresh: true } });
   await S.stamp(S.W, 1);
   const x7 = await S.stamp(S.W, 7), x8 = await S.stamp(S.W, 8);
-  await S.stamp(S.Ln, 7); await S.stamp(S.Ln, 8); await S.stamp(S.Ln, 2);
+  await S.stamp(S.Ln, 7, 0, { refresh: true }); await S.stamp(S.Ln, 8, 0, { refresh: true }); await S.stamp(S.Ln, 2);   // v0.7: L took a named refresh of each
   const l = { 7: entry(S.lRole, x7)[0].json, 8: entry(S.lRole, x8)[0].json }, w = { 7: entry(S.wRole, x7)[0].json, 8: entry(S.wRole, x8)[0].json };
   const fan = { [x7]: 0, [x8]: 0 };
   const f0 = S.W.am._fanout.bind(S.W.am);

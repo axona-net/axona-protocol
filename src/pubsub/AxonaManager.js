@@ -47,6 +47,7 @@
 
 import { RootClaim, roleNature, makeMergeState } from './rootClaim.js';
 import { idHex, idBig, lc, isHexId, pendingKey } from './ids.js';
+import { shapeRefresh, refreshLater } from './refresh.js';
 import { dispatchVerdict, dispatchAttributedTo } from './dispatch.js';
 import { RoleScopedDurability } from './durability.js';
 import { T, RENEW_MS, RENEW_FAST_MS, DROP_MS, ROOT_REPLICAS, CACHE_MAX,
@@ -1934,14 +1935,18 @@ export class AxonaManager {
     // one entry per topic. Each message on each topic is independently retried.
     let pmsgId = null, psigned = NaN; try { const pe = JSON.parse(json); pmsgId = pe?.msgId ?? null; if (typeof pe?.ts === 'number') psigned = pe.ts; } catch { /* opaque body */ }
     const via = this._pubVia(topicId);
-    const refresh = meta.refresh === true;           // rides in the frame, beside the envelope; every re-send of this publication carries it
+    // THE REFRESH REQUEST (Republish v0.7): the author's signed request for THIS
+    // envelope, built once by pub(..., { refresh: true }). It rides in the frame
+    // beside the envelope, and every re-send of this publication carries the
+    // SAME pair. Shaped here: nothing else of the caller's object leaves the node.
+    const refreshReq = this._republishRefresh ? shapeRefresh(meta.refreshReq) : null;
     // A PENDING REFRESH is replaced only by a LATER refresh (Aster 0592e99e): a plain
     // repeat of the id, or an older refresh, would otherwise take its re-sends and let
     // an echo of the old copy settle it.
     const prevPend = pmsgId ? this._pendingPub.get(pendingKey(topicId, pmsgId)) : null;
-    const keepPrev = !!(prevPend && prevPend.refresh && !(refresh && Number.isFinite(psigned) && psigned > prevPend.signedTs));
-    if (pmsgId && !keepPrev) this._pendingPub.set(pendingKey(topicId, pmsgId), { topicBig: topicId, msgId: pmsgId, json, at: this._now(), tries: 0, via: via[0] ?? null, ...(refresh ? { refresh: true, signedTs: psigned } : {}) });
-    this._send(T.PUB, { topicId: idHex(topicId), via, json, ...(refresh ? { refresh: true } : {}) });
+    const keepPrev = !!(prevPend && prevPend.refreshReq && !(refreshReq && refreshLater(prevPend.refreshReq, refreshReq)));
+    if (pmsgId && !keepPrev) this._pendingPub.set(pendingKey(topicId, pmsgId), { topicBig: topicId, msgId: pmsgId, json, at: this._now(), tries: 0, via: via[0] ?? null, ...(refreshReq ? { refreshReq, opId: refreshReq.opId } : {}) });
+    this._send(T.PUB, { topicId: idHex(topicId), via, json, ...(refreshReq ? { refreshReq } : {}) });
     this._latStage(pmsgId, 'pub:send');
     // Early re-sends — ONE plan, ONE pump (v4.25.0, Phase 6): a cold publisher
     // (not yet integrated) front-loads burst waves while its table warms; a WARM

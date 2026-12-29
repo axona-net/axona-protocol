@@ -88,6 +88,7 @@ import { idHex, idBig, lc, isHexId } from './ids.js';
 import { makeMergeState, RootClaim, makeRole } from './rootClaim.js';
 import { dispatchVerdict } from './dispatch.js';
 import { sha256Hex } from './post.js';
+import { wireEntryOf, shapeRefresh, refreshBytes } from './refresh.js';
 
 const randomNonce = () => {
   const b = new Uint8Array(8); globalThis.crypto.getRandomValues(b);
@@ -786,7 +787,7 @@ export const mergeMachineMethods = {
       m.ephemeral = payload.ephemeral === 1;
       m.winnerHost = (typeof payload.fdHost === 'string') ? payload.fdHost.slice(0, 32) : null;
       const bodies = role.cache.slice().sort((a, b) => a.publishTs - b.publishTs || (a.msgId < b.msgId ? -1 : a.msgId > b.msgId ? 1 : 0))
-        .map((c) => ({ json: c.json, publishTs: c.publishTs, msgId: c.msgId, seq: c.seq, bytes: c.bytes }));
+        .map((c) => ({ ...wireEntryOf(c), bytes: c.bytes }));          // v0.7: the request and the hold bound leave with the entry
       const dels = this._activeDels(role).sort((a, b) => a.killTs - b.killTs || (a.msgId < b.msgId ? -1 : a.msgId > b.msgId ? 1 : 0))
         .map((d) => ({ ...d, publishTs: d.killTs }));
       const manifest = { bodies: bodies.map((b) => b.msgId), dels: dels.map((d) => d.msgId) };
@@ -846,7 +847,7 @@ export const mergeMachineMethods = {
       msgs: [], dels: [], slice: { bodies: [], dels: [] }, manifest: { bodies: m.manifest.bodies.length, dels: m.manifest.dels.length, hash: m.hash } };
     const FRAME = Math.min(MERGE_FRAME_BYTES, this._wirePartRoom(fixed));
     const sizeOf = (it) => {
-      if (it.kind === 'body') return wireEntryBytes({ json: it.e.json, publishTs: it.e.publishTs, msgId: it.e.msgId, seq: it.e.seq }) + String(it.e.msgId).length + 4;
+      if (it.kind === 'body') return wireEntryBytes(wireEntryOf(it.e)) + String(it.e.msgId).length + 4;
       const { publishTs: _p, ...d } = it.e; return wireEntryBytes(d) + String(it.e.msgId).length + 4;
     };
     // Each frame is at most FRAME and NEVER ENDS INSIDE AN
@@ -872,7 +873,7 @@ export const mergeMachineMethods = {
     const msgs = [], dels = [], slice = { bodies: [], dels: [] };
     for (let k = start; k < i; k++) {
       const it = items[k];
-      if (it.kind === 'body') { msgs.push({ json: it.e.json, publishTs: it.e.publishTs, msgId: it.e.msgId, seq: it.e.seq }); slice.bodies.push(it.e.msgId); }
+      if (it.kind === 'body') { msgs.push(wireEntryOf(it.e)); slice.bodies.push(it.e.msgId); }
       else { const { publishTs: _p, ...d } = it.e; dels.push(d); slice.dels.push(it.e.msgId); }
     }
     const more = i < items.length;
@@ -984,10 +985,11 @@ export const mergeMachineMethods = {
       for (const m of msgs) if (!m || !decl.has(m.msgId)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'frame-body-undeclared', payload.topicId); return; }
       for (const d of dels) if (!d || !declDels.has(d.msgId)) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'frame-del-undeclared', payload.topicId); return; }
       let newN = 0, newB = 0;
-      for (const m of msgs) if (!role.cacheIds.has(m.msgId) && !p.added.has(m.msgId)) { newN++; newB += (typeof m.json === 'string' ? m.json.length : 0) + 80; }
+      const reqB = (m) => (this._republishRefresh ? refreshBytes(shapeRefresh(m.req)) : 0);   // v0.7: a request an entry may keep is room it needs
+      for (const m of msgs) if (!role.cacheIds.has(m.msgId) && !p.added.has(m.msgId)) { newN++; newB += (typeof m.json === 'string' ? m.json.length : 0) + 80 + reqB(m); }
       // r6 stage B: a both-held id may be REPLACED at completion by L's later
       // publication. It adds no entry; it can add bytes, by the difference.
-      if (this._republishRefresh) for (const m of msgs) if (role.cacheIds.has(m.msgId) && typeof m.json === 'string') { const h = role.cache.find((c) => c.msgId === m.msgId); if (h && m.json.length > h.json.length) newB += m.json.length - h.json.length; }
+      if (this._republishRefresh) for (const m of msgs) if (role.cacheIds.has(m.msgId) && typeof m.json === 'string') { const h = role.cache.find((c) => c.msgId === m.msgId); if (h) { const d = (m.json.length + reqB(m)) - (h.json.length + refreshBytes(h.req)); if (d > 0) newB += d; } }
       if (p.admitIdx && p.added.size + newN > p.netBodies) { this._mergeAdmissionAbort(role, topicBig, p, corr, 'over-admitted', payload.topicId); return; }
       // r4 (Aster 225abe6d): THE FRAME AND THE WRITE RESERVE DO NOT SHARE ROOM.
       // The check counts the cache, every body a frame has checked in but not yet
@@ -1337,7 +1339,7 @@ export const mergeMachineMethods = {
     for (const [id, c] of p.staged) {
       if (now - c.holdTs > TTL_MS) continue;
       if ((role.tombstones.get(id)?.exp ?? 0) > now) continue;          // deleted here meanwhile: left deleted
-      if (role.cacheIds.has(id)) { const h = this._heldSignedTs(role, id); if (Number.isFinite(h) && c.ts <= h) continue; }
+      if (role.cacheIds.has(id) && !this._refreshTakes(role.cache.find((e) => e.msgId === id), c.req)) continue;   // v0.7: W holds it at a request at least as late
       if (other) return { why: 'other-round', msgId: id };
       if (role.isRoot && !this._cutHolds(role, this._cutCapture(role))) return { why: 'cut', msgId: id };
     }
@@ -1364,20 +1366,21 @@ export const mergeMachineMethods = {
       // (Aster 9c73c1d8): a live body W acked as retained went missing; the
       // staged copy is installed, so the close is true.
       const had = role.cacheIds.has(id);
-      if (had) { const heldTs = this._heldSignedTs(role, id); if (!(Number.isFinite(heldTs) && c.ts > heldTs)) continue; }
+      if (had && !this._refreshTakes(role.cache.find((e) => e.msgId === id), c.req)) continue;   // v0.7: replaced only by an accepted, later request
       const cut = this._cutCapture(role);
       if (!this._cutHolds(role, cut)) break;
       const ts = Math.max(role.lastTs + 1, this._now());
       role.lastTs = ts;
       const seq = ++role.seq;
       if (had) this._cacheDrop(role, id);
-      this._cachePush(role, { msgId: id, publishTs: ts, json: c.json, seq, holdTs: Math.min(ts, c.holdTs) }, cut);
+      const kept = { msgId: id, publishTs: ts, json: c.json, seq, holdTs: Math.min(ts, c.holdTs), ...(c.req ? { req: c.req } : {}) };
+      this._cachePush(role, kept, cut);
       if (!role.cacheIds.has(id)) continue;
       role.holdBound = true;
       this._log('info', 'merge-refresh-adopted', { topic: idHex(role.topicId).slice(0, 12), msgId: String(id).slice(0, 12), publishTs: ts, seq });
-      done.push({ json: c.json, publishTs: ts, msgId: id, seq });
+      done.push(wireEntryOf(kept));                                       // the request and L's hold bound go down with it
     }
-    for (const m of done) { this._fanout(role, m, null); this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq); }
+    for (const m of done) { this._fanout(role, m, null); this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq, m.req || null); }
   },
   _onMergeClosed(payload, meta) {
     if (meta.targetId !== this.nodeId) return;

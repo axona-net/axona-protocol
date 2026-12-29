@@ -28,6 +28,7 @@
 
 import { T, METRICS_LEASE_MS, APPOINTMENT_SKEW_MS, STANDING_LEASE_MAX_MS, STANDBY_LEASE_MS } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
+import { wireEntryOf } from './refresh.js';
 import { makeRole, RootClaim } from './rootClaim.js';
 import { utf8Bytes, packWireParts, WIRE_PACK_BODY, WIRE_BODY_MAX } from '../transport/wire.js';
 
@@ -102,14 +103,14 @@ export const syncEngineMethods = {
   // ── state assembly: ONE place a role's transferable state is serialized ──
   _syncSnapshot(role) {
     return {
-      msgs: role.cache.map(c => ({ json: c.json, publishTs: c.publishTs, msgId: c.msgId, seq: c.seq })),
+      msgs: role.cache.map(wireEntryOf),
       dels: this._activeDels(role),
     };
   },
   _syncDelta(role, sinceHw) {
     return {
       msgs: role.cache.filter(c => c.publishTs > sinceHw)
-                      .map(c => ({ json: c.json, publishTs: c.publishTs, msgId: c.msgId, seq: c.seq })),
+                      .map(wireEntryOf),
       dels: this._activeDels(role),
     };
   },

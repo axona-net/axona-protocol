@@ -22,6 +22,7 @@ import { idHex, idBig, lc, isHexId } from './ids.js';
 import { isMetricTopicName } from './metrics.js';
 import { deriveTopicIdBig } from './post.js';
 import { verifyKill } from './kill.js';
+import { refreshLater, refreshBytes } from './refresh.js';
 import { canonical } from './post.js';
 
 // 4.131.0: is author stamp (ts, seq) strictly AFTER (bTs, bSeq) on ONE author's
@@ -58,7 +59,8 @@ export const topicStoreMethods = {
       // this body as covered by the newer one held (see _mergeIngestFrame).
       if (newest && (entry.publishTs ?? 0) <= newest.publishTs) return 'superseded';
     }
-    entry.bytes = (entry.json ? entry.json.length : 0) + 80;
+    entry.bytes = (entry.json ? entry.json.length : 0) + 80 + refreshBytes(entry.req);   // a kept request is part of what the entry costs
+    if (Number.isFinite(entry.holdTs)) role.holdBound = true;                              // its 24 hours run from holdTs (_expireCache)
     role.cache.push(entry);
     role.cacheIds.add(entry.msgId);
     // 4.160.0 REPLICATE DELTA (Orion RD-0, RD-4): EVERY body enters the cache
@@ -434,7 +436,7 @@ export const topicStoreMethods = {
   },
 
   // ── app delivery (exactly-once) ──────────────────────────────────────
-  _deliverToApp(topicBig, json, msgId, publishTs, seq) {
+  _deliverToApp(topicBig, json, msgId, publishTs, seq, req = null) {
     if (!this.mySubscriptions.has(topicBig)) return;   // pure relay stores+forwards, doesn't consume
     const key = topicBig.toString(16) + ':' + msgId;
     // 4.131.0 (Orion RAK-2): exactly-once PER PUBLICATION. A republished body
@@ -461,18 +463,22 @@ export const topicStoreMethods = {
       // whose root stamp is at or below a kill this app has seen is a delayed
       // copy of something already retracted, however late its signed time.
       const underKill = Number.isFinite(killedAt) && Number.isFinite(publishTs) && publishTs <= killedAt;
-      const refreshed = !underKill && Number.isFinite(signedTs) && Number.isFinite(prevSigned) && signedTs > prevSigned;
+      // v0.7: a second delivery of a delivered id is a REFRESH, and a refresh is a
+      // request the caller verified, later than the one this app last saw. A later
+      // signed time alone is a retry.
+      const refreshed = !underKill && !!req && refreshLater(this._appDelivered.get(key)?.req || null, req);
       if (!refreshed && !(Number.isFinite(killedAt) && Number.isFinite(publishTs) && publishTs > killedAt)) return;   // exactly-once
     } else if (Number.isFinite(killedAt) && Number.isFinite(publishTs) && publishTs <= killedAt) {
       return;                                          // pre-kill copy after its kill
     }
     if (killedAt !== undefined) this._appDelivered.delete(killKey);   // Orion RAK-APP(a): a passing body is a new publication; its kill record goes
+    const prevReq = this._appDelivered.get(key)?.req || null;   // the request this app last saw for the id, kept across the re-insert
     this._appDelivered.delete(key);                    // re-insert at the LRU tail
-    this._appDelivered.set(key, { ts: Number.isFinite(publishTs) ? publishTs : true, signed: signedTs });
+    this._appDelivered.set(key, { ts: Number.isFinite(publishTs) ? publishTs : true, signed: signedTs, ...((req && refreshLater(prevReq, req)) ? { req: { ts: req.ts, opId: req.opId } } : (prevReq ? { req: prevReq } : {})) });
     if (this._appDelivered.size > APP_DEDUP_MAX) this._appDelivered.delete(this._appDelivered.keys().next().value);
     const prev = this._lastSeenTsByTopic.get(topicBig) || 0;
     if (publishTs > prev) this._lastSeenTsByTopic.set(topicBig, publishTs);
-    this._confirmPending(topicBig, msgId, signedTs);   // a subscribed publisher saw its own msg → stop retrying (a pending refresh: only by a copy as late as itself)
+    this._confirmPending(topicBig, msgId, req?.opId);   // a subscribed publisher saw its own msg → stop retrying (a pending refresh: only by its own opId)
     if (this._deliveryCallback) {
       this._latStage(msgId, 'deliver:app');
       try { this._deliveryCallback(topicBig, json, msgId, publishTs, seq); }
