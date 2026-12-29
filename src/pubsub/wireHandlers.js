@@ -726,6 +726,7 @@ export const wireHandlersMethods = {
   _bodyCovers(role, m) {
     const h = role.cache.find((c) => c.msgId === m.msgId);
     if (!h) return false;
+    if (!this._republishRefresh) return true;                             // r7: switch off = an id held is covered, as on 4.177.0
     let pushed = NaN; try { const t = JSON.parse(m.json)?.ts; if (typeof t === 'number') pushed = t; } catch { /* no body to compare */ }
     const held = this._heldSignedTs(role, m.msgId);
     return !(Number.isFinite(pushed) && Number.isFinite(held) && pushed > held);
@@ -752,7 +753,7 @@ export const wireHandlersMethods = {
   async _refreshedCopy(role, m) {
     if (!m || typeof m.json !== 'string' || !Number.isFinite(m.publishTs)) return false;
     const held = role.cache.find((c) => c.msgId === m.msgId);
-    if (!held || this._replaceBlocked(role, m.msgId)) return false;
+    if (!this._republishRefresh || !held || this._replaceBlocked(role, m.msgId)) return false;   // r7: switch off = a duplicate, as on 4.177.0
     let env; try { env = JSON.parse(m.json); } catch { return false; }
     if (!env || env.msgId !== m.msgId || typeof env.ts !== 'number') return false;
     const v = await verifyEnvelope(env);
@@ -1182,11 +1183,15 @@ export const wireHandlersMethods = {
       // leaves the original and delivers nothing. Only with the refresh switch
       // on: with it off a both-held id is `held`, as before this work.
       if (inserted?.staged) {
-        if (this._republishRefresh && v.signed && heldE && this._signedLater(role, env)) inserted.staged.set(m.msgId, { json: m.json, ts: env.ts, holdTs: Number.isFinite(m.holdTs) ? Math.min(m.holdTs, m.publishTs) : m.publishTs });
+        // Orion 9eac80f4: a second staged copy of the id replaces the first only if signed later.
+        const prev = inserted.staged.get(m.msgId);
+        if (this._republishRefresh && v.signed && heldE && this._signedLater(role, env) && !(prev && prev.ts >= env.ts)) inserted.staged.set(m.msgId, { json: m.json, ts: env.ts, holdTs: Number.isFinite(m.holdTs) ? Math.min(m.holdTs, m.publishTs) : m.publishTs });
         return 'held';
       }
       const roundHolds = this._replaceBlocked(role, m.msgId);      // the ONE guard root, replica and relay share (Aster 45cff463)
-      if (!(v.signed && !roundHolds && heldE && Number.isFinite(m.publishTs) && this._signedLater(role, env))) return 'held';   // already have it
+      // r7 (Aster 06fcc0a7): ONLY WITH THE SWITCH ON. With it off no stamped import
+      // (replicate, replay-up, handoff, sync) replaces a held id: as on 4.177.0.
+      if (!(this._republishRefresh && v.signed && !roundHolds && heldE && Number.isFinite(m.publishTs) && this._signedLater(role, env))) return 'held';   // already have it
       replacing = true;
     }
     const tv = this._tombstoneVerdict(role, m.msgId, m.json, m.publishTs);   // 4.131.0: commit a supersede only after the cache write (Aster R1)

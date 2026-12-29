@@ -114,5 +114,34 @@ async function scene(name, { laterAt = 'L', wStamp = null, tap = null, on = true
   check('OFF W keeps its own copy at its stamp; nothing passed down', e.length === 1 && e[0].json === before.wJson && e[0].publishTs === before.wTs && seen.fanout === 0 && seen.app === 0, JSON.stringify({ n: e.length, seen }));
 }
 
+// r7 (Aster 06fcc0a7): ORDINARY publishes, no refresh anywhere. Two ids both roots hold, each signed later at L.
+// Stamp order W1 W7 L7 L2 W8 L8, then the merge and everything that follows it (settled sync).
+for (const on of [false, true]) {
+  const S = await splitScene('refresh-adopt-sync-' + on, { wOpts: { republishRefresh: on }, lOpts: { republishRefresh: on } });
+  await S.stamp(S.W, 1); const x7 = await S.stamp(S.W, 7); await S.stamp(S.Ln, 7); await S.stamp(S.Ln, 2);
+  const x8 = await S.stamp(S.W, 8); await S.stamp(S.Ln, 8);
+  const w = { 7: entry(S.wRole, x7)[0], 8: entry(S.wRole, x8)[0] };
+  const snap = { 7: { json: w[7].json, ts: w[7].publishTs }, 8: { json: w[8].json, ts: w[8].publishTs } };
+  const fan = { [x7]: 0, [x8]: 0 }, app = { [x7]: 0, [x8]: 0 };
+  const f0 = S.W.am._fanout.bind(S.W.am), d0 = S.W.am._deliverToApp.bind(S.W.am);
+  S.W.am._fanout = (role, msg, ...r) => { if (msg?.msgId in fan) fan[msg.msgId]++; return f0(role, msg, ...r); };
+  S.W.am._deliverToApp = (t, json, id, ...r) => { if (id in app) app[id]++; return d0(t, json, id, ...r); };
+  await S.trigger();
+  for (let i = 0; i < 3; i++) { S.fab.clock += 5000; for (const n of [S.W, S.Ln]) { try { n.am.refreshTick?.(); } catch { /* tick is best effort here */ } } await S.fab.settle(); }
+  const tag = on ? 'ON' : 'OFF';
+  const e7 = entry(S.wRole, x7), e8 = entry(S.wRole, x8);
+  check(`sync ${tag}: the round completed`, S.logs(S.W, 'merge-complete').length === 1 && S.lRole.isRoot === false);
+  if (!on) {
+    check(`sync ${tag}: W keeps its OWN copy of BOTH ids: a plain retry on the other root is not a refresh`, e7.length === 1 && e8.length === 1 && e7[0].json === snap[7].json && e8[0].json === snap[8].json && e7[0].publishTs === snap[7].ts && e8[0].publishTs === snap[8].ts, JSON.stringify({ same7: e7[0]?.json === snap[7].json, same8: e8[0]?.json === snap[8].json }));
+    check(`sync ${tag}: neither id is passed down or delivered again`, fan[x7] === 0 && fan[x8] === 0 && app[x7] === 0 && app[x8] === 0, JSON.stringify({ fan: Object.values(fan), app: Object.values(app) }));
+  } else {
+    // POLICY OPEN WITH DAVID (Aster 06fcc0a7 and b26f0e41 against Orion 9eac80f4): with the switch on, is a
+    // plain retry that reached the other root adopted? Today it is, and an envelope cannot say which it was.
+    // Not asserted either way; what IS required: one entry per id, and each id shown at most once.
+    console.log(`  · sync ON (not asserted, policy open): adopted 7=${e7[0]?.json !== snap[7].json} 8=${e8[0]?.json !== snap[8].json} fan=${JSON.stringify(Object.values(fan))}`);
+    check(`sync ${tag}: one entry per id, each shown at most once`, e7.length === 1 && e8.length === 1 && fan[x7] <= 1 && fan[x8] <= 1 && app[x7] <= 1 && app[x8] <= 1, JSON.stringify({ fan: Object.values(fan), app: Object.values(app) }));
+  }
+}
+
 console.log(`\nfence_merge_refresh_adopt: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

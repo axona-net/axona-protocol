@@ -82,6 +82,7 @@ import {
   MERGE_TIMEOUT_MS, MERGE_GATE_FWD_MAX, MERGE_GATE_REENTRY_MS,
   MERGE_TIMING_VERSION, EXPORT_BYTES_MAX, MERGE_A_MIN_MS, MERGE_A_MAX_MS, MERGE_E_MAX_MS,
   MERGE_RETENTION_MS, MERGE_OFFER_TIMEOUT_MS, MERGE_WRITE_RESERVE_ENTRIES, MERGE_WRITE_RESERVE_BYTES, ADMIT_INDEX_MAX, admitKey, ADMIT_KEY_RE,
+  TTL_MS,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { makeMergeState, RootClaim, makeRole } from './rootClaim.js';
@@ -1023,7 +1024,7 @@ export const mergeMachineMethods = {
     // rebuilt away. An orphaned round must neither pin nor ack.
     if (this.axonRoles.get(topicBig) !== role || role.sync.openPulls?.get(corr) !== p || p.state !== 'pulling') return;
     for (const id of inserted) p.added.add(id);                          // rollback ownership: completed, round-owned insertions only
-    for (const [id, c] of inserted.staged) (p.staged ||= new Map()).set(id, c);   // r6 stage B: the round's private replacements; never in `added`
+    for (const [id, c] of inserted.staged) { const prev = p.staged?.get(id); if (!(prev && prev.ts >= c.ts)) (p.staged ||= new Map()).set(id, c); }   // r6 stage B: the round's private replacements; never in `added`. Orion 9eac80f4: a later frame's copy wins only if signed later
     p.framesIn++; p.held += tally.held; p.sent += tally.sent;
     for (const s of tally.superseded || []) (p.superseded ||= new Map()).set(s.msgId, s.publishTs);   // 4.174.0: latest-only bodies covered, not cached
     if (!delsOk || tally.refused) { this._log('warn', 'merge-frame-refused', { topic: idHex(topicBig).slice(0, 12), corr: corr.slice(0, 8) }); }
@@ -1296,10 +1297,15 @@ export const mergeMachineMethods = {
     if (!match || !p.full) { this._log('warn', 'merge-stale', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: p.full ? 'block-mismatch' : 'short-ack', from: subHex.slice(0, 10) }); return false; }
     this._mergeReleasePins(role, p, 'completed');                 // pinned entries become ordinary custody
     role.sync.openPulls.delete(corr);
+    // r7 (Aster 06fcc0a7, Orion 9eac80f4): a root W installs the round's staged
+    // replacements BEFORE MERGE_CLOSED is routed, the whole batch before any
+    // fan-out. A STAGED W is not root until _stagePromote below and commits
+    // after it (still after CLOSED: open with the reviewers).
+    this._mergeCommitStaged(role, p);
     this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: role.epoch | 0 });
     this._log('info', 'merge-complete', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: subHex.slice(0, 10), held: p.held, sent: p.sent, sinceAckMs: this._now() - p.tS });
     this._stagePromote(role, p, corr);   // 3b: no-op unless this round was staged
-    this._mergeCommitStaged(role, p);    // r6 stage B: the round is complete; its staged replacements become visible, together
+    this._mergeCommitStaged(role, p);    // a staged W, root only now; a no-op when the batch was installed above
     return true;
   },
   // r6 stage B (Orion 5c38dd1f, Aster 4954eaff): THE COMMIT OF A ROUND'S STAGED
@@ -1312,14 +1318,16 @@ export const mergeMachineMethods = {
   // THE HOLD IS NOT RENEWED (Aster): W's stamp orders the entry; `holdTs`, the
   // stamp the previous root gave this publication, bounds its 24 hours.
   _mergeCommitStaged(role, p) {
+    if (!p.staged?.size || !role.isRoot) return;                        // not root yet (a staged W): kept for the call after promotion
     const staged = p.staged; p.staged = null;
-    if (!staged?.size || !role.isRoot) return;
+    const done = [];                                                     // PHASE 1 installs every entry; PHASE 2 shows them
     for (const [id, c] of staged) {
       if (!role.cacheIds.has(id) || this._replaceBlocked(role, id)) continue;
       const heldTs = this._heldSignedTs(role, id);
       if (!(Number.isFinite(heldTs) && c.ts > heldTs)) continue;
+      if (this._now() - c.holdTs > TTL_MS) continue;                     // Orion 9eac80f4: its hold ended while it was staged
       const cut = this._cutCapture(role);
-      if (!this._cutHolds(role, cut)) return;
+      if (!this._cutHolds(role, cut)) break;
       const ts = Math.max(role.lastTs + 1, this._now());
       role.lastTs = ts;
       const seq = ++role.seq;
@@ -1328,9 +1336,9 @@ export const mergeMachineMethods = {
       if (!role.cacheIds.has(id)) continue;
       role.holdBound = true;
       this._log('info', 'merge-refresh-adopted', { topic: idHex(role.topicId).slice(0, 12), msgId: String(id).slice(0, 12), publishTs: ts, seq });
-      this._fanout(role, { json: c.json, publishTs: ts, msgId: id, seq }, null);
-      this._deliverToApp(role.topicId, c.json, id, ts, seq);
+      done.push({ json: c.json, publishTs: ts, msgId: id, seq });
     }
+    for (const m of done) { this._fanout(role, m, null); this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq); }
   },
   _onMergeClosed(payload, meta) {
     if (meta.targetId !== this.nodeId) return;
