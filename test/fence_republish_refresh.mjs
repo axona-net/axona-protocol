@@ -299,10 +299,7 @@ async function partD() {
   // (1) THE SAME ENVELOPE under a HIGHER root stamp: another root's stamp in a split. Not a newer copy.
   const r1 = await ham._ingestStamped(hr, { json: h0.json, msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 });
   check('the same envelope at a higher root stamp is held, not replaced', r1 === 'held' && cur().publishTs === h0.publishTs && heldOf(hr, id).length === 1, String(r1));
-  // (2) A LATER publication at a root stamp NOT above the held one: not replaced.
   const later = await kernel.buildEnvelope({ topic: JSON.parse(h0.json).topic, message: body, seq: 91, identity: author, sign: true, ts: JSON.parse(h0.json).ts + 50 });
-  const r2 = await ham._ingestStamped(hr, { json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs, seq: h0.seq });
-  check('a later publication at the SAME root stamp is held, not replaced', r2 === 'held' && cur().json === h0.json, String(r2));
   // (3) PINNED by a merge round: not replaced during the round.
   const mg = hr.merge || (hr.merge = {}); const pins0 = mg.pins; mg.pins = new Set([id]);
   const r3 = await ham._ingestStamped(hr, { json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 });
@@ -330,6 +327,31 @@ async function partD() {
   { const tHex = [...ham.axonRoles.entries()].find(([, r]) => r === hr)[0].toString(16).padStart(66, '0');
     const push = { topicId: tHex, rd: { hw: h0.publishTs + 5000, since: null }, msgs: [{ json: JSON.stringify(later), msgId: id, publishTs: h0.publishTs + 5000, seq: h0.seq + 5 }], dels: [] };
     check('once the copy has landed the holder answers retained and stands its chain', ham._replicaRetained(push, hexOf(R.p), 'inline') === true && hr.replicaChain?.hw === h0.publishTs + 5000, JSON.stringify(hr.replicaChain)); }
+  // r6 (Orion 5c38dd1f, Aster 4954eaff): WHICH COPY IS LATER IS THE PUBLISHER'S SIGNED TIME ALONE. Two roots'
+  // stamps are two clocks; across a split the later publication can carry the LOWER root stamp.
+  { const h1 = cur(), t1 = JSON.parse(h1.json).ts, tp = JSON.parse(h1.json).topic;
+    const later2 = await kernel.buildEnvelope({ topic: tp, message: body, seq: 92, identity: author, sign: true, ts: t1 + 50 });
+    check('a later publication at a LOWER root stamp is not covered by the held copy', ham._bodyCovers(hr, { json: JSON.stringify(later2), msgId: id, publishTs: h1.publishTs - 3000 }) === false);
+    check('an OLDER publication at a HIGHER root stamp is covered', ham._bodyCovers(hr, { json: h0.json, msgId: id, publishTs: h1.publishTs + 9000 }) === true);
+    const r6 = await ham._ingestStamped(hr, { json: JSON.stringify(later2), msgId: id, publishTs: h1.publishTs - 3000, seq: h1.seq });
+    check('a later publication at a LOWER root stamp is taken, one entry', r6 === 'held' && heldOf(hr, id).length === 1 && cur().json === JSON.stringify(later2), String(r6));
+    const r7 = await ham._ingestStamped(hr, { json: h1.json, msgId: id, publishTs: cur().publishTs + 9000, seq: h1.seq + 9 });
+    check('an OLDER publication at a HIGHER root stamp is held, not taken', r7 === 'held' && cur().json === JSON.stringify(later2), String(r7));
+    // the relay's path, same rule
+    const later3 = await kernel.buildEnvelope({ topic: tp, message: body, seq: 93, identity: author, sign: true, ts: t1 + 100 });
+    const before = cur();
+    const r8 = await ham._refreshedCopy(hr, { json: JSON.stringify(later3), msgId: id, publishTs: before.publishTs - 1000, seq: before.seq });
+    check('the relay path drops the held copy for a later publication at a LOWER root stamp', r8 === true && heldOf(hr, id).length === 0, String(r8));
+    ham._cachePush(hr, { msgId: id, publishTs: before.publishTs, json: JSON.stringify(later3), seq: before.seq });
+    const r9 = await ham._refreshedCopy(hr, { json: JSON.stringify(later2), msgId: id, publishTs: before.publishTs + 9000, seq: before.seq + 9 });
+    check('the relay path keeps the held copy against an OLDER publication at a HIGHER root stamp', r9 === false && cur().json === JSON.stringify(later3), String(r9));
+    // CUSTODY guards an id against eviction under the caps. A swap keeps the id: custody does not block it.
+    const later4 = await kernel.buildEnvelope({ topic: tp, message: body, seq: 94, identity: author, sign: true, ts: t1 + 150 });
+    const mg3 = hr.merge || (hr.merge = {}); const c0 = mg3.custody; mg3.custody = new Set([id]);
+    const r10 = await ham._ingestStamped(hr, { json: JSON.stringify(later4), msgId: id, publishTs: cur().publishTs + 10, seq: cur().seq + 1 });
+    check('a later publication of an id in CUSTODY is taken', r10 === 'held' && cur().json === JSON.stringify(later4), String(r10));
+    check('and the id is still in custody', mg3.custody.has(id) === true);
+    mg3.custody = c0; }
 }
 
 async function partE() {

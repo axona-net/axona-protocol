@@ -710,22 +710,22 @@ export const wireHandlersMethods = {
   // MAY A HELD ENTRY BE REPLACED NOW (Orion 7b015b48, Aster 45cff463). One guard
   // for the root, a replica and a relay. No while a merge round is in any of its
   // states: the gate up, completing, a reserve held, an offer or a pull open
-  // (role.sync), or this id pinned or in custody. The merge state object outlives
+  // (role.sync), or this id pinned. NOT custody (r6): custody guards an id against
+  // eviction under the caps, and a swap keeps the id. The merge state object outlives
   // a round, so its mere presence says nothing. Callers re-ask after every await.
   _replaceBlocked(role, msgId) {
     const mg = role.merge, sy = role.sync;
-    if (mg && (mg.gate || mg.completing || mg.reserve || mg.pins?.has(msgId) || mg.custody?.has(msgId))) return true;
+    if (mg && (mg.gate || mg.completing || mg.reserve || mg.pins?.has(msgId))) return true;
     return !!(sy?.openMerges?.size || sy?.openPulls?.size);
   },
   // Does the copy HELD here cover the pushed one (Aster 0592e99e)? An id in the
   // cache is not that: after a refresh the id is held at an OLDER publication.
-  // Covered: the pushed copy's root stamp is not above the held one's, or its
-  // signed time is not later (one envelope under two roots' stamps is one
-  // publication). A push that carries no body cannot be compared and is covered.
+  // Covered: the pushed copy's SIGNED time is not later (one envelope under two
+  // roots' stamps is one publication). The root stamps are not compared (r6):
+  // they are two roots' clocks. A push with no body cannot be compared and is covered.
   _bodyCovers(role, m) {
     const h = role.cache.find((c) => c.msgId === m.msgId);
     if (!h) return false;
-    if (!(Number.isFinite(m.publishTs) && m.publishTs > h.publishTs)) return true;
     let pushed = NaN; try { const t = JSON.parse(m.json)?.ts; if (typeof t === 'number') pushed = t; } catch { /* no body to compare */ }
     const held = this._heldSignedTs(role, m.msgId);
     return !(Number.isFinite(pushed) && Number.isFinite(held) && pushed > held);
@@ -746,13 +746,13 @@ export const wireHandlersMethods = {
   // A relay holds this id and a DELIVER brings it again. That is a duplicate
   // unless the body is a LATER publication by the same author: signed, valid,
   // its msgId the hash of that author and body, its signed time later than the
-  // held copy's, and its root stamp higher. This path is otherwise unverified,
+  // held copy's (the root stamps are not compared, r6). This path is otherwise unverified,
   // so a replacement is VERIFIED here: a forged frame must not swap a held
   // body. True: the old entry is dropped and the caller caches and re-fans.
   async _refreshedCopy(role, m) {
     if (!m || typeof m.json !== 'string' || !Number.isFinite(m.publishTs)) return false;
     const held = role.cache.find((c) => c.msgId === m.msgId);
-    if (!held || !(m.publishTs > held.publishTs) || this._replaceBlocked(role, m.msgId)) return false;
+    if (!held || this._replaceBlocked(role, m.msgId)) return false;
     let env; try { env = JSON.parse(m.json); } catch { return false; }
     if (!env || env.msgId !== m.msgId || typeof env.ts !== 'number') return false;
     const v = await verifyEnvelope(env);
@@ -1169,14 +1169,14 @@ export const wireHandlersMethods = {
     if (m.publishTs > this._now() + FUTURE_TOLERANCE_MS) { this._log('warn', 'drop-future-replayup'); return 'rejected'; } // §5 bad-clock
     // REFRESH, stage 2 (Republish v0.4): a holder that already has the id takes a
     // LATER PUBLICATION of it. `env` is verified above. Later means the
-    // publisher's signed time, with a root stamp above the held copy's: a second
-    // root's stamp on the SAME envelope is not a newer copy. An entry a merge
-    // round pins or keeps in custody is not replaced during the round.
+    // publisher's signed time ALONE (r6; Orion 5c38dd1f, Aster 4954eaff): root
+    // stamps are two roots' clocks, and a second root's stamp on the SAME envelope
+    // is not a newer copy. An entry a merge round pins is not replaced in the round.
     let replacing = false;
     if (role.cacheIds.has(m.msgId)) {
       const heldE = role.cache.find((c) => c.msgId === m.msgId);
       const roundHolds = this._replaceBlocked(role, m.msgId);      // the ONE guard root, replica and relay share (Aster 45cff463)
-      if (!(v.signed && !roundHolds && heldE && Number.isFinite(m.publishTs) && m.publishTs > heldE.publishTs && this._signedLater(role, env))) return 'held';   // already have it
+      if (!(v.signed && !roundHolds && heldE && Number.isFinite(m.publishTs) && this._signedLater(role, env))) return 'held';   // already have it
       replacing = true;
     }
     const tv = this._tombstoneVerdict(role, m.msgId, m.json, m.publishTs);   // 4.131.0: commit a supersede only after the cache write (Aster R1)
