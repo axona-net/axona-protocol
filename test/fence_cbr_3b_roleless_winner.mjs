@@ -79,8 +79,8 @@ console.log('fence_cbr_3b_roleless_winner: a closer node with no root role stage
   const w = S.wr(), e = S.ev(S.W);
   check('B1 role-less winner: W is the one root with L\'s three bodies, L demoted',
     !!w?.isRoot && ids.every((id) => w.cacheIds.has(id)) && !S.lRole.isRoot, JSON.stringify({ w: !!w?.isRoot, n: w?.cache?.length, l: S.lRole.isRoot, ev: e.filter((x) => /merge|stage|root/.test(x)) }));
-  check('B1 … W staged first, promoted only after merge-complete, at an epoch above L\'s (CB-2)',
-    e.includes('merge-stage-start') && e.indexOf('merge-stage-promoted') > e.indexOf('merge-complete') && e.indexOf('merge-complete') >= 0 && (w?.epoch | 0) > lEpoch, JSON.stringify({ wEpoch: w?.epoch, lEpoch, ev: e.filter((x) => /merge|stage/.test(x)) }));
+  check('B1 … W staged first, promoted BEFORE it completes and closes (r8: the close claims the root is taken), at an epoch above L\'s (CB-2)',
+    e.includes('merge-stage-start') && e.indexOf('merge-stage-promoted') >= 0 && e.indexOf('merge-stage-promoted') < e.indexOf('merge-complete') && (w?.epoch | 0) > lEpoch, JSON.stringify({ wEpoch: w?.epoch, lEpoch, ev: e.filter((x) => /merge|stage/.test(x)) }));
 }
 {
   const S = await scene('cbr-3b-staged-serves-nothing');

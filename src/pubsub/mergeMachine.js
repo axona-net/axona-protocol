@@ -691,10 +691,13 @@ export const mergeMachineMethods = {
   /** 3b step 5: the loser's merge-bearing SUB completed the round; the stager takes ROOT. */
   _stagePromote(role, p, corr) {
     const st = role.staging;
-    if (!st || st.corr !== corr) return;
-    role.staging = null;
+    if (!st || st.corr !== corr) return true;                           // not a staged round: nothing to promote
+    // r8 (Orion b29d1519, Aster 4f0c0e47): a REFUSED flip is reported, and the
+    // staging record is KEPT, so the caller withholds MERGE_CLOSED and a later
+    // merge-bearing SUB from L can complete the round.
     const flip = this._rootClaim._set(role, true, 'staging-complete');
-    if (!flip.committed) { this._log('warn', 'merge-stage-abandoned', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: 'flip-refused' }); return; }
+    if (!flip.committed) { this._log('warn', 'merge-stage-flip-refused', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8) }); return false; }
+    role.staging = null;
     // CB-2: one above every epoch this node knows AND the loser's.
     role.epoch = Math.max(role.epoch | 0, (p.loserEpoch | 0) + 1);
     this._upstream.delete(role.topicId);
@@ -702,6 +705,7 @@ export const mergeMachineMethods = {
     this._announceRoot(role.topicId);
     this._log('info', 'merge-stage-promoted', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), epoch: role.epoch, created: st.created });
     this._noteLoserSuccessor(role, p.loser);   // 6b: the loser served the whole pull (successorGate only)
+    return true;
   },
   _mergePull(topicBig, role, corr, cursor) {
     const p = role.sync.openPulls.get(corr);
@@ -1295,18 +1299,49 @@ export const mergeMachineMethods = {
     const via = Array.isArray(payload.via) && payload.via.length ? lc(payload.via[0]) : null;
     const match = lc(b.winner) === selfHex && (b.winnerEpoch | 0) === (role.epoch | 0) && (b.loserEpoch | 0) === (p.loserEpoch | 0) && b.hash === p.hash && subHex === p.loser && (via === null || via === selfHex);
     if (!match || !p.full) { this._log('warn', 'merge-stale', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: p.full ? 'block-mismatch' : 'short-ack', from: subHex.slice(0, 10) }); return false; }
+    // r8 (Orion b29d1519, Aster 4f0c0e47): MERGE_CLOSED TELLS L ITS EXPORT IS SAFE
+    // HERE. So everything the close claims is done FIRST, in this order, and a
+    // step that cannot be done WITHHOLDS the close: the round's record, its
+    // pins and its staged copies stay as they are, L keeps custody, and L's
+    // next merge-bearing SUB tries again.
+    //   1. PREFLIGHT the staged replacements: nothing is changed; an entry that
+    //      is blocked (another round holds it) withholds.
+    //   2. A staged W takes the ROOT. The epoch the round was validated at is
+    //      captured before, because promotion raises role.epoch and L checks
+    //      the close against the epoch it handed over to.
+    //   3. The staged batch is installed, every entry before any fan-out.
+    //   4. MERGE_CLOSED is routed.
+    const closedEpoch = role.epoch | 0;
+    const why = this._mergeStagedBlocked(role, p, corr);
+    if (why) { this._log('warn', 'merge-complete-withheld', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: why.why, msgId: String(why.msgId).slice(0, 12) }); return false; }
+    if (!this._stagePromote(role, p, corr)) { this._log('warn', 'merge-complete-withheld', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: 'flip-refused' }); return false; }   // 3b: a no-op (true) unless this round was staged
     this._mergeReleasePins(role, p, 'completed');                 // pinned entries become ordinary custody
     role.sync.openPulls.delete(corr);
-    // r7 (Aster 06fcc0a7, Orion 9eac80f4): a root W installs the round's staged
-    // replacements BEFORE MERGE_CLOSED is routed, the whole batch before any
-    // fan-out. A STAGED W is not root until _stagePromote below and commits
-    // after it (still after CLOSED: open with the reviewers).
     this._mergeCommitStaged(role, p);
-    this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: role.epoch | 0 });
+    this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: closedEpoch });
     this._log('info', 'merge-complete', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: subHex.slice(0, 10), held: p.held, sent: p.sent, sinceAckMs: this._now() - p.tS });
-    this._stagePromote(role, p, corr);   // 3b: no-op unless this round was staged
-    this._mergeCommitStaged(role, p);    // a staged W, root only now; a no-op when the batch was installed above
     return true;
+  },
+  // r8: would a staged replacement be REFUSED for a reason that may pass?
+  // Returns { why, msgId } for the first such entry, or null. Read only. This
+  // round's own pins and its own open pull are not a hold against itself;
+  // any OTHER round on the role is (a gate, a completion, an open offer, a
+  // second pull). An id W no longer holds, one W holds at a publication at
+  // least as late, and one whose hold has ended are not blocked: the commit
+  // leaves or installs them (see _mergeCommitStaged).
+  _mergeStagedBlocked(role, p, corr) {
+    if (!p.staged?.size) return null;
+    const mg = role.merge, sy = role.sync;
+    const other = !!(mg && (mg.gate || mg.completing)) || !!(sy?.openMerges?.size) || [...(sy?.openPulls?.keys() || [])].some((k) => k !== corr);
+    const now = this._now();
+    for (const [id, c] of p.staged) {
+      if (now - c.holdTs > TTL_MS) continue;
+      if ((role.tombstones.get(id)?.exp ?? 0) > now) continue;          // deleted here meanwhile: left deleted
+      if (role.cacheIds.has(id)) { const h = this._heldSignedTs(role, id); if (Number.isFinite(h) && c.ts <= h) continue; }
+      if (other) return { why: 'other-round', msgId: id };
+      if (role.isRoot && !this._cutHolds(role, this._cutCapture(role))) return { why: 'cut', msgId: id };
+    }
+    return null;
   },
   // r6 stage B (Orion 5c38dd1f, Aster 4954eaff): THE COMMIT OF A ROUND'S STAGED
   // REPLACEMENTS. Each is a verified later publication, by the same author, of
@@ -1318,20 +1353,24 @@ export const mergeMachineMethods = {
   // THE HOLD IS NOT RENEWED (Aster): W's stamp orders the entry; `holdTs`, the
   // stamp the previous root gave this publication, bounds its 24 hours.
   _mergeCommitStaged(role, p) {
-    if (!p.staged?.size || !role.isRoot) return;                        // not root yet (a staged W): kept for the call after promotion
+    if (!p.staged?.size || !role.isRoot) return;                        // the caller promotes a staged W first
     const staged = p.staged; p.staged = null;
     const done = [];                                                     // PHASE 1 installs every entry; PHASE 2 shows them
     for (const [id, c] of staged) {
-      if (!role.cacheIds.has(id) || this._replaceBlocked(role, id)) continue;
-      const heldTs = this._heldSignedTs(role, id);
-      if (!(Number.isFinite(heldTs) && c.ts > heldTs)) continue;
       if (this._now() - c.holdTs > TTL_MS) continue;                     // Orion 9eac80f4: its hold ended while it was staged
+      if ((role.tombstones.get(id)?.exp ?? 0) > this._now()) continue;   // Aster 9c73c1d8: deleted here meanwhile, the deletion covers it
+      if (this._replaceBlocked(role, id)) continue;                       // preflight passed, so this is a hold taken since: left, logged below
+      // Held: replaced only by a later publication. NOT held and not deleted
+      // (Aster 9c73c1d8): a live body W acked as retained went missing; the
+      // staged copy is installed, so the close is true.
+      const had = role.cacheIds.has(id);
+      if (had) { const heldTs = this._heldSignedTs(role, id); if (!(Number.isFinite(heldTs) && c.ts > heldTs)) continue; }
       const cut = this._cutCapture(role);
       if (!this._cutHolds(role, cut)) break;
       const ts = Math.max(role.lastTs + 1, this._now());
       role.lastTs = ts;
       const seq = ++role.seq;
-      this._cacheDrop(role, id);
+      if (had) this._cacheDrop(role, id);
       this._cachePush(role, { msgId: id, publishTs: ts, json: c.json, seq, holdTs: Math.min(ts, c.holdTs) }, cut);
       if (!role.cacheIds.has(id)) continue;
       role.holdBound = true;
