@@ -12,7 +12,7 @@ import {
   ROOT_REPLICAS, BACKUP_EVICT_MS, CACHE_MAX, CACHE_BYTES, MAX_DIRECT,
   DELEGATE_BATCH, MAX_VIA, VIA_HOP_BUDGET, TTL_MS, APP_DEDUP_MAX,
   PENDING_PUB_TTL_MS, PENDING_PUB_MAX_TRIES, COLD_BURST_TRIES,
-  CATCHUP_WAIT_MS, CATCHUP_MAX_ATTEMPTS, CATCHUP_MAX_DEFERS,
+  CATCHUP_WAIT_MS, CATCHUP_MAX_ATTEMPTS, CATCHUP_MAX_DEFERS, SNAP_PROXY_TTL_MS, SNAP_PROXY_MAX,
   COLD_BURST_INTERVAL_MS, COLD_BURST_SLOW_TRIES, COLD_BURST_SLOW_INTERVAL_MS,
   COLD_PEER_THRESHOLD, FIRST_PUBLISH_RESEND_MS, REPLAY_CHUNK_BYTES,
   FUTURE_TOLERANCE_MS, BEACON_MS, BEACON_TTL_MS, BEACON_SEEN_MS,
@@ -561,18 +561,34 @@ export const topicStoreMethods = {
   // again, keeping the number the FIRST one froze. A commit to the SAME root
   // while the topic is incomplete buys one more attempt.
   _catchUpOnAttach(topicBig, prevGen, gen, v) {
-    if (!this.mySubscriptions.has(topicBig) || !gen) return;
+    if (!gen) return;
+    this._catchUpSeeRoot(topicBig, gen.root, prevGen ? prevGen.root : null, v === 'commit');
+  },
+  // r16: the SAME question put by a deliver that is data only. A reader pinned
+  // to a child gets no nonce-bearing answer to a renewal that has nothing new
+  // (attachEcho is off by default), so its attachment record keeps the old
+  // root for as long as that lasts. The parent it is attached to names the
+  // generation on every frame it sends. That is enough to ASK; it changes no
+  // attachment. Only the attached parent is heard.
+  _catchUpOnData(topicBig, gen, fromHex) {
+    const a = this._attach.get(topicBig);
+    if (!gen || !gen.root || !a || !a.gen || a.from !== fromHex) return;
+    this._catchUpSeeRoot(topicBig, gen.root, a.gen.root, false);
+  },
+  _catchUpSeeRoot(topicBig, root, prevRoot, commit) {
+    if (!this.mySubscriptions.has(topicBig) || !root) return;
     const cu = this._catchUp.get(topicBig);
     const now = this._now();
-    if (prevGen && prevGen.root && prevGen.root !== gen.root) {
+    const known = cu ? cu.root : (this._catchUpRoot.get(topicBig) ?? prevRoot);
+    if (known && known !== root) {
       const frozen = cu ? cu.frozen : this._catchUpCursor(topicBig);
-      if (!(frozen > 0)) return;
-      this._catchUp.set(topicBig, { transition: (cu ? cu.transition : 0) + 1, frozen, state: 'waiting', dueAt: now + this._catchUpDelayDraw(), attempts: 0, defers: 0, snapId: null, ask: false, parts: null, of: 0, askedAt: 0, since: cu ? cu.since : now });
+      if (!(frozen > 0)) { this._catchUpRoot.set(topicBig, root); return; }
+      this._catchUp.set(topicBig, { transition: (cu ? cu.transition : 0) + 1, root, frozen, state: 'waiting', dueAt: now + this._catchUpDelayDraw(), attempts: 0, defers: 0, snapId: null, ask: false, parts: null, of: 0, hw: null, askedAt: 0, since: cu ? cu.since : now });
       this._catchUpStats.started++;
       this._log('info', 'reader-catch-up-start', { topic: idHex(topicBig).slice(0, 12), transition: (cu ? cu.transition : 0) + 1, frozen });
       return;
     }
-    if (cu && cu.state === 'incomplete' && v === 'commit') {
+    if (cu && cu.state === 'incomplete' && commit) {
       cu.state = 'waiting'; cu.attempts = CATCHUP_MAX_ATTEMPTS - 1; cu.defers = 0; cu.dueAt = now + this._catchUpDelayDraw();
     }
   },
@@ -594,17 +610,17 @@ export const topicStoreMethods = {
   _catchUpUnnumbered(topicBig, nonce) {
     const cu = this._catchUp.get(topicBig);
     if (!cu || cu.state !== 'asked' || !nonce || nonce !== cu.askNonce) return;
-    this._catchUp.delete(topicBig);
+    this._catchUp.delete(topicBig); this._catchUpRoot.set(topicBig, cu.root);
     this._catchUpStats.failed++;
     this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, frozen: cu.frozen, why: 'server-unnumbered' });
   },
   _catchUpTick(now) {
     for (const [topicBig, cu] of this._catchUp) {
-      if (!this.mySubscriptions.has(topicBig)) { this._catchUp.delete(topicBig); continue; }   // no longer a reader: nothing to catch up
+      if (!this.mySubscriptions.has(topicBig)) { this._catchUp.delete(topicBig); this._catchUpRoot.delete(topicBig); continue; }   // no longer a reader: nothing to catch up
       if (cu.state === 'waiting' && now >= cu.dueAt) {
         const b = new Uint8Array(8); globalThis.crypto.getRandomValues(b);
         cu.snapId = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-        cu.parts = new Set(); cu.of = 0; cu.state = 'asked'; cu.askedAt = now; cu.attempts++; cu.ask = true;
+        cu.parts = new Set(); cu.of = 0; cu.hw = null; cu.state = 'asked'; cu.askedAt = now; cu.attempts++; cu.ask = true;
         this._sendSubscribe(topicBig);
         if (cu.ask) cu.ask = false;                    // the SUB did not leave (no route): the attempt is spent and timed out below
       } else if (cu.state === 'asked' && now - cu.askedAt >= CATCHUP_WAIT_MS * (2 ** (cu.attempts - 1))) {
@@ -626,6 +642,8 @@ export const topicStoreMethods = {
   _catchUpPart(topicBig, snap) {
     const cu = this._catchUp.get(topicBig);
     if (!cu || cu.state !== 'asked' || !snap || typeof snap !== 'object' || snap.id !== cu.snapId) return;
+    if (snap.via === true) return;                     // a child passed the request up; the root's frames follow, or the attempt times out
+    if (snap.legacy === true) { cu.askNonce = cu.askNonce || '-'; this._catchUpUnnumbered(topicBig, cu.askNonce); return; }   // a child found an earlier kernel above it
     if (snap.busy === true) {
       // The root is over its snapshot budget and said so. Not a lost attempt:
       // wait a fresh random time and ask again, a bounded number of times.
@@ -639,15 +657,68 @@ export const topicStoreMethods = {
     }
     const { part, of, hw } = snap;
     if (!Number.isInteger(part) || !Number.isInteger(of) || of < 1 || of > 4096 || part < 1 || part > of || !Number.isFinite(hw) || hw < 0) return;
-    if (cu.of && cu.of !== of) return;                 // one snapshot has one count
-    cu.of = of; cu.parts.add(part);
+    // One snapshot has ONE count and ONE high water (Aster 9048bd49). A frame
+    // that disagrees with the first means the snapshot is not one cut: nothing
+    // of it completes, and the attempt is spent and retried.
+    if ((cu.of && cu.of !== of) || (cu.hw !== undefined && cu.hw !== null && cu.hw !== hw)) {
+      this._log('info', 'reader-catch-up-inconsistent', { topic: idHex(topicBig).slice(0, 12), of: [cu.of, of], hw: [cu.hw, hw] });
+      cu.state = 'waiting'; cu.snapId = null; cu.parts = null; cu.of = 0; cu.hw = null; cu.dueAt = this._now() + this._catchUpDelayDraw();
+      if (cu.attempts >= CATCHUP_MAX_ATTEMPTS) {
+        cu.state = 'incomplete';
+        this._catchUpStats.failed++;
+        this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, frozen: cu.frozen, why: 'inconsistent' });
+      }
+      return;
+    }
+    cu.of = of; cu.hw = hw; cu.parts.add(part);
     if (cu.parts.size < of) return;
-    this._catchUp.delete(topicBig);
+    this._catchUp.delete(topicBig); this._catchUpRoot.set(topicBig, cu.root);
     this._lastSeenTsByTopic.set(topicBig, hw);
     const sub = this.mySubscriptions.get(topicBig);
     if (sub && Number.isFinite(sub.since) && sub.since > hw) sub.since = hw;   // _sinceFor takes a max: the application's old stamp must not hold the number up
     this._catchUpStats.completed++;
     this._log('info', 'reader-catch-up-complete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, parts: of, hw, frozen: cu.frozen, lowered: hw < cu.frozen, attempts: cu.attempts, defers: cu.defers });
+  },
+
+  // ── r16: a CHILD passes a snapshot request up (Aster 9048bd49) ──
+  // role.snapProxy: snapshot id -> { to, at, sent, nonce }. Bounded in size
+  // and age. The request goes up in this role's own SUB, one id per SUB.
+  _snapProxyAdd(role, id, subHex) {
+    if (!role.snapProxy) role.snapProxy = new Map();
+    const now = this._now();
+    for (const [k, v] of role.snapProxy) if (now - v.at > SNAP_PROXY_TTL_MS) role.snapProxy.delete(k);
+    while (role.snapProxy.size >= SNAP_PROXY_MAX) role.snapProxy.delete(role.snapProxy.keys().next().value);
+    role.snapProxy.set(id, { to: subHex, at: now, sent: false, nonce: null });
+    this._snapStats.proxied++;
+    this._sendSubscribe(role.topicId);
+  },
+  _snapProxyTakeAsk(topicBig, nonce = null) {
+    const role = this.axonRoles.get(topicBig);
+    if (!role || role.isRoot || !role.snapProxy) return null;
+    for (const [id, v] of role.snapProxy) if (!v.sent) { v.sent = true; v.nonce = nonce; return id; }
+    return null;
+  },
+  // A numbered frame from above whose id a reader below asked for: passed
+  // down as it came, entries and numbers untouched. The cut is the root's.
+  _snapForward(topicBig, payload) {
+    const role = this.axonRoles.get(topicBig);
+    const v = role?.snapProxy?.get(payload.snap?.id);
+    if (!v) return;
+    const g = this._topicLifetime ? this._genCarried(role) : null;
+    this._route(idBig(v.to), T.DELIVER, { topicId: idHex(topicBig), from: idHex(this.nodeId), msgs: payload.msgs || [], ...(g ? { gen: g } : {}), snap: payload.snap });
+    if (payload.snap.busy === true || payload.snap.legacy === true) role.snapProxy.delete(payload.snap.id);
+  },
+  // The answer to the SUB that carried a reader's request came unnumbered: an
+  // earlier kernel is above. The reader is told once, and stops asking.
+  _snapProxyUnnumbered(topicBig, nonce) {
+    const role = this.axonRoles.get(topicBig);
+    if (!role?.snapProxy || !nonce) return;
+    for (const [id, v] of role.snapProxy) {
+      if (v.nonce !== nonce) continue;
+      role.snapProxy.delete(id);
+      const g = this._topicLifetime ? this._genCarried(role) : null;
+      this._route(idBig(v.to), T.DELIVER, { topicId: idHex(topicBig), from: idHex(this.nodeId), msgs: [], ...(g ? { gen: g } : {}), snap: { id, legacy: true } });
+    }
   },
 };
 

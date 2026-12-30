@@ -317,5 +317,96 @@ async function scene(name, { wExtra = {}, rExtra = {}, kill = false } = {}) {
   check('NOTHING about it left this node: no frame names it', out.length === 0, JSON.stringify(out.map((j) => j.type)));
 }
 
+// ── r16 (Aster 9048bd49) ──────────────────────────────────────────────
+
+{ // ONLY THE ROOT cuts a snapshot: a child missing a MIDDLE row, its last stamp equal to the root's
+  console.log('\n— a reader under a child whose cache has a hole');
+  const S = await splitScene('reader-catch-up-child', { wOpts: { ...TL }, lOpts: { ...TL } });
+  const topic = S.Lt.topicId;
+  const x1 = await S.stamp(S.W, 1), x3 = await S.stamp(S.W, 3), x2 = await S.stamp(S.Ln, 2);
+  const R = S.fab.addNode(await farId(S), { ...TL });
+  const rows = []; R.am.onPubsubDelivery((t, json, msgId) => rows.push(msgId));
+  const of = (id) => rows.filter((m) => m === id).length;
+  R.am._upstream.set(topic, [idHex(S.lId)]); R.am._lastSeenTsByTopic.set(topic, 0);
+  R.am.pubsubSubscribe(topic); await S.fab.settle();
+  R.alive = false; await S.trigger();
+  // L is now W's CHILD and stays up. It loses x3, the middle row; its newest stamp is still the root's.
+  const i3 = S.lRole.cache.findIndex((c) => c.msgId === x3);
+  check('(setup) after the merge L is W\'s child and holds 1, 2 and 3', S.lRole.isRoot === false && i3 >= 0 && S.lRole.cacheIds.has(x1) && S.lRole.cacheIds.has(x2));
+  S.lRole.cache.splice(i3, 1); S.lRole.cacheIds.delete(x3);
+  check('(setup) the child now misses the MIDDLE row; its high water equals the root\'s', !S.lRole.cacheIds.has(x3) && S.Ln.am._highWater(S.lRole) === S.W.am._highWater(S.wRole), JSON.stringify({ l: S.Ln.am._highWater(S.lRole), w: S.W.am._highWater(S.wRole) }));
+  R.alive = true;                                                                       // R returns, still pinned to L
+  const frames = [];
+  S.fab.tap = (j) => { if (j.type === 'pubsub:deliver' && j.payload?.snap) frames.push({ from: j.payload.from, to: j.to, snap: j.payload.snap, n: (j.payload.msgs || []).length }); return j; };
+  await R.am._sendSubscribe(topic); await S.fab.settle();
+  const live = await S.stamp(S.W, 20);                                                  // a live message comes down through the child, under W's generation
+  check('a live message reaches R through the CHILD, naming W: the attachment record is unchanged (no nonce) and a catch-up OPENS all the same', of(live) === 1 && !!R.am._catchUp.get(topic) && R.am._attach.get(topic)?.from === idHex(S.lId) && R.am._attach.get(topic)?.gen?.root === idHex(S.lId), JSON.stringify({ cu: !!R.am._catchUp.get(topic), from: R.am._attach.get(topic)?.from?.slice(0, 6) }));
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  S.fab.tap = null;
+  const cutBy = new Set(frames.filter((f) => Number.isInteger(f.snap.part)).map((f) => f.from));
+  check('the child cut NO snapshot of its own: it said "passed up" in one frame', frames.filter((f) => f.snap.via === true && f.from === idHex(S.lId)).length === 1 && S.Ln.am._snapStats.served === 0 && S.Ln.am._snapStats.proxied === 1, JSON.stringify(frames.map((f) => [f.from.slice(0, 4), f.snap.via, f.snap.part, f.n])));
+  check('the ROOT cut it once, and the child passed its numbered frames down', S.W.am._snapStats.served === 1 && cutBy.has(idHex(S.wId)) && cutBy.has(idHex(S.lId)), JSON.stringify([...cutBy].map((x) => x.slice(0, 4))));
+  check('R has the row the child was missing: 1 and 3 once each, 2 not again', of(x1) === 1 && of(x3) === 1 && of(x2) === 1 && !R.am._catchUp.has(topic) && R.am._catchUpStats.completed === 1, JSON.stringify({ n1: of(x1), n3: of(x3), n2: of(x2), cu: R.am._catchUp.get(topic)?.state }));
+  check('and the child has it back too', S.lRole.cacheIds.has(x3));
+}
+
+{ // ONE high water per snapshot
+  console.log('\n— a snapshot whose parts disagree');
+  const S = await splitScene('reader-catch-up-hw', { wOpts: { ...TL }, lOpts: { ...TL } });
+  const topic = S.Lt.topicId;
+  const ids = []; for (const k of [1, 3, 5, 7, 9, 11]) ids.push(await S.stamp(S.W, k, 13_000));
+  await S.stamp(S.Ln, 2);
+  const R = S.fab.addNode(await farId(S), { ...TL });
+  const rows = []; R.am.onPubsubDelivery((t, json, msgId) => rows.push(msgId));
+  R.am._upstream.set(topic, [idHex(S.lId)]); R.am._lastSeenTsByTopic.set(topic, 0);
+  R.am.pubsubSubscribe(topic); await S.fab.settle();
+  R.alive = false; await S.trigger(); S.Ln.alive = false; R.alive = true; R.am._upstream.delete(topic);
+  await R.am._sendSubscribe(topic); await S.fab.settle();
+  const frozen = R.am._lastSeenTsByTopic.get(topic);
+  let n = 0;
+  S.fab.tap = (j) => { if (j.type === 'pubsub:deliver' && j.payload?.snap && Number.isInteger(j.payload.snap.part) && j.payload.snap.part === j.payload.snap.of && n++ === 0) return { ...j, payload: { ...j.payload, snap: { ...j.payload.snap, hw: j.payload.snap.hw + 777 } } }; return j; };
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('the LAST part names another high water: nothing completes, the number does not move', !!R.am._catchUp.get(topic) && R.am._catchUpStats.completed === 0 && R.am._lastSeenTsByTopic.get(topic) === frozen && R.logs.filter((l) => l.ev === 'pubsub:reader-catch-up-inconsistent').length === 1, JSON.stringify({ cu: R.am._catchUp.get(topic)?.state, n: R.am._lastSeenTsByTopic.get(topic), frozen }));
+  S.fab.tap = null;
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  const hw = S.W.am._highWater(S.wRole);
+  check('the retry, one cut, completes at the ROOT\'s high water', !R.am._catchUp.has(topic) && R.am._lastSeenTsByTopic.get(topic) === hw && R.am._catchUpStats.completed === 1, JSON.stringify({ n: R.am._lastSeenTsByTopic.get(topic), hw }));
+  check('each message once', ids.every((id) => rows.filter((m) => m === id).length === 1));
+}
+
+{ // the byte bound is a DEBT
+  console.log('\n— a cache larger than the byte bound');
+  const BOUND = 20_000;
+  const S = await splitScene('reader-catch-up-debt', { wOpts: { ...TL, snapBytesPerWindow: BOUND }, lOpts: { ...TL } });
+  for (const k of [1, 3, 5, 7, 9, 11]) await S.stamp(S.W, k, 13_000);
+  const cost = S.wRole.cacheBytes, windows = Math.ceil(cost / BOUND);
+  check('(setup) the cache is several times the bound', cost > 3 * BOUND, JSON.stringify({ cost, BOUND }));
+  const t0 = S.fab.clock;
+  check('the first snapshot is served WHOLE, over the bound, and the overshoot is counted', S.W.am._snapBudget(S.wRole) === true && S.W.am._snapStats.overshootMax === cost - BOUND, JSON.stringify(S.W.am._snapStats));
+  let served = 1, refused = 0;
+  for (let i = 1; i < windows; i++) { S.fab.clock = t0 + i * SNAP_WINDOW_MS; if (S.W.am._snapBudget(S.wRole)) served++; else refused++; }
+  check(`no other is cut for the ${windows - 1} windows the debt covers`, served === 1 && refused === windows - 1, JSON.stringify({ served, refused, windows }));
+  S.fab.clock = t0 + windows * SNAP_WINDOW_MS;
+  check('then one is cut again: over time the root sends no more than its bound per window', S.W.am._snapBudget(S.wRole) === true && S.W.am._snapStats.served === 2 && S.W.am._snapStats.bytes === 2 * cost && S.W.am._snapStats.deferred === refused, JSON.stringify(S.W.am._snapStats));
+}
+
+{ // an earlier kernel above, then a capable root
+  console.log('\n— one unnumbered replay, then a root that numbers');
+  const { S, R, topic, x1, x3, of } = await scene('reader-catch-up-legacy');
+  // W behaves as an earlier kernel: it never sees the request and numbers nothing
+  S.fab.tap = (j) => { if (j.type === 'pubsub:sub' && j.payload?.snap) { const { snap, ...rest } = j.payload; return { ...j, payload: rest }; } return j; };
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  const warns = () => R.logs.filter((l) => l.ev === 'pubsub:reader-catch-up-incomplete');
+  check('one unnumbered replay: the rows arrive, it is RECORDED incomplete, and it is not asked again', of(x1) === 1 && of(x3) === 1 && !R.am._catchUp.has(topic) && R.am._catchUpStats.failed === 1 && warns().length === 1 && warns()[0].ctx.why === 'server-unnumbered', JSON.stringify({ n1: of(x1), stats: R.am._catchUpStats }));
+  S.fab.tap = null;
+  // a later change of root, to one that numbers
+  const a = R.am._attach.get(topic); const gen2 = { root: 'ff'.repeat(33), epoch: 1 };
+  R.am._catchUpOnAttach(topic, a.gen, gen2, 'commit'); a.gen = gen2;
+  await R.am._sendSubscribe(topic); await S.fab.settle();
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();                                 // the answer names W: one more change of root, and that attempt is abandoned
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();                                 // asked of W as W
+  check('a later change to a root that numbers: asked, numbered, COMPLETE; nothing delivered twice', !R.am._catchUp.has(topic) && R.am._catchUpStats.completed === 1 && R.am._lastSeenTsByTopic.get(topic) === S.W.am._highWater(S.wRole) && of(x1) === 1 && of(x3) === 1, JSON.stringify({ stats: R.am._catchUpStats, cu: R.am._catchUp.get(topic)?.state }));
+}
+
 console.log(`\nfence_reader_catch_up: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -180,10 +180,10 @@ function rowDefs() {
       evidence: EvidenceLevel.OBSERVED, proves: Proves.OBSERVATION, outcome: 'DeliveryOutcome', terminalOutcome: 'ENTRIES_DELIVERED_AT_MOST_ONCE',
       retry: Retry.NONE, topicProfile: PROFILE, eventIdScheme: 'MSGID_CONTENT_V1', replayCursorType: NA, orderingModel: 'UNION_IDEMPOTENT',
       authGuard: NA, admissionGuard: NA, placementGuard: NA,
-      projection: { payload: ['topicId', 'from', 'msgs', 'gen', 'attach', 'delegate', 'snap.id', 'snap.part', 'snap.of', 'snap.hw', 'snap.busy'] },   // snap: OPTIONAL (Republish v0.10): this frame is part `part` of `of` of snapshot `id`, cut at the server's high water `hw`; or { id, busy: true }, "later"   // gen: the generation served; attach: the SUB nonce this reply answers; delegate: the selected parent hands the seat to this child (Topic Lifetime 4.1, armed only)
-      schema: { require: ['topicId', 'msgs'], types: { topicId: 'string', msgs: 'arr', gen: 'obj', attach: 'string', delegate: 'string', 'snap.id': 'string', 'snap.part': 'number', 'snap.of': 'number', 'snap.hw': 'number', 'snap.busy': 'boolean' } },
+      projection: { payload: ['topicId', 'from', 'msgs', 'gen', 'attach', 'delegate', 'snap.id', 'snap.part', 'snap.of', 'snap.hw', 'snap.busy', 'snap.via', 'snap.legacy'] },   // snap: OPTIONAL (Republish v0.10): this frame is part `part` of `of` of snapshot `id`, cut at the server's high water `hw`; or { id, busy: true }, "later"   // gen: the generation served; attach: the SUB nonce this reply answers; delegate: the selected parent hands the seat to this child (Topic Lifetime 4.1, armed only)
+      schema: { require: ['topicId', 'msgs'], types: { topicId: 'string', msgs: 'arr', gen: 'obj', attach: 'string', delegate: 'string', 'snap.id': 'string', 'snap.part': 'number', 'snap.of': 'number', 'snap.hw': 'number', 'snap.busy': 'boolean', 'snap.via': 'boolean', 'snap.legacy': 'boolean' } },
       capabilityRange: { profile: PROFILE },
-      errorContract: ['drop-duplicate-msgid'], traceFields: ['topicId'], budget: budget(11),
+      errorContract: ['drop-duplicate-msgid'], traceFields: ['topicId'], budget: budget(13),
       note: 'fan-out down the tree; each entry keyed by its own msgId (per-entry idempotency, not a frame key)',
     }),
     ({

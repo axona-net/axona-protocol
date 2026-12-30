@@ -439,11 +439,22 @@ export const wireHandlersMethods = {
     const now = this._now();
     const w = (role.snapWin && now - role.snapWin.at < SNAP_WINDOW_MS) ? role.snapWin : (role.snapWin = { at: now, n: 0, bytes: 0 });
     const cost = role.cacheBytes | 0;
-    if (w.n >= this._snapPerWindow || (w.n > 0 && w.bytes + cost > this._snapBytesPerWindow)) {
-      this._log('info', 'snapshot-deferred', { topic: idHex(role.topicId).slice(0, 12), n: w.n, bytes: w.bytes });
+    // r16 (Aster 9048bd49): the byte bound is SOFT for one snapshot (a cache is
+    // served whole or not at all) and HARD over time: what one window sent
+    // above its bound is a debt, and no snapshot is cut until the windows it
+    // covers have passed. The overshoot is at most one cache, and is counted.
+    if (now < (role.snapDebtUntil || 0) || w.n >= this._snapPerWindow || (w.n > 0 && w.bytes + cost > this._snapBytesPerWindow)) {
+      this._snapStats.deferred++;
+      this._log('info', 'snapshot-deferred', { topic: idHex(role.topicId).slice(0, 12), n: w.n, bytes: w.bytes, debt: now < (role.snapDebtUntil || 0) });
       return false;
     }
     w.n++; w.bytes += cost;
+    this._snapStats.served++; this._snapStats.bytes += cost;
+    if (w.bytes > this._snapBytesPerWindow) {
+      const over = w.bytes - this._snapBytesPerWindow;
+      if (over > this._snapStats.overshootMax) this._snapStats.overshootMax = over;
+      role.snapDebtUntil = w.at + Math.ceil(w.bytes / this._snapBytesPerWindow) * SNAP_WINDOW_MS;
+    }
     return true;
   },
   _accept(role, subHex, since, latest = false, seat = null, attach = null, unpinned = false, snap = null) {
@@ -451,8 +462,19 @@ export const wireHandlersMethods = {
     // snapshot at all. Over the budget the SUB is still a renewal: it is
     // answered with no bodies and ONE small frame that says "later", so the
     // reader's attempts count losses and not its place in a queue.
-    const snapId = snap && this._snapBudget(role) ? snap : null;
-    const snapBusy = snap && !snapId ? snap : null;
+    //
+    // r16 (Aster 9048bd49): ONLY THE ROOT cuts a snapshot. A child's cache can
+    // match the root's last stamp and miss a row in the middle; it certifies
+    // nothing. A child that is asked passes the request UP under the same id,
+    // tells the reader so in one frame (snap { id, via: true }), and forwards
+    // the root's numbered frames down as they arrive (_snapForward).
+    let snapId = null, snapBusy = null;
+    if (snap && !role.isRoot) {
+      this._snapProxyAdd(role, snap, subHex);
+      snapBusy = { id: snap, via: true };
+    } else if (snap) {
+      if (this._snapBudget(role)) snapId = snap; else snapBusy = { id: snap, busy: true };
+    }
     if (snapBusy) since = Number.MAX_SAFE_INTEGER;
     if (snapId) since = 0;
     const kind = seat?.kind || 'reader';
@@ -1640,6 +1662,7 @@ export const wireHandlersMethods = {
           deliverAccepted = true;
         }
       } else {
+        this._catchUpOnData(topicBig, g, fromHex);                           // r16: the attached parent names another root; ask, change no attachment
         this._log('info', 'deliver-attachment-ignored', { topic: idHex(topicBig).slice(0, 12), from: fromHex.slice(0, 10), gen: g.root.slice(0, 10), epoch: g.epoch, nonce: typeof payload.attach === 'string', k, reader: this.mySubscriptions.has(topicBig) });
       }
     }
@@ -1727,8 +1750,11 @@ export const wireHandlersMethods = {
       }
       this._deliverToApp(topicBig, m.json, m.msgId, m.publishTs, m.seq, vq);
     }
-    if (payload.snap) this._catchUpPart(topicBig, payload.snap);   // v0.10: after every row of this frame has been handled
-    else if (typeof payload.attach === 'string' && this._catchUp.has(topicBig)) this._catchUpUnnumbered(topicBig, payload.attach);
+    if (payload.snap) { this._catchUpPart(topicBig, payload.snap); this._snapForward(topicBig, payload); }   // v0.10: after every row of this frame has been handled
+    else if (typeof payload.attach === 'string') {
+      if (this._catchUp.has(topicBig)) this._catchUpUnnumbered(topicBig, payload.attach);
+      this._snapProxyUnnumbered(topicBig, payload.attach);
+    }
     return 'consumed';
   },
 
@@ -1839,7 +1865,7 @@ export const wireHandlersMethods = {
       return;
     }
     if (snapBusy && !isSelf) {                         // v0.10: "later", said once per refused request
-      this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: [], ...gx, snap: { id: snapBusy, busy: true } });
+      this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: [], ...gx, snap: snapBusy });
       return;
     }
     if (ping && !sent && !isSelf) {                    // repin even with no history

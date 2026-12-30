@@ -447,8 +447,10 @@ export class AxonaManager {
     this._snapPerWindow      = Number.isInteger(snapPerWindow) ? snapPerWindow : SNAP_PER_WINDOW;
     this._snapBytesPerWindow = Number.isInteger(snapBytesPerWindow) ? snapBytesPerWindow : SNAP_BYTES_PER_WINDOW;
     this._catchUpDelay       = (Array.isArray(catchUpDelayMs) && catchUpDelayMs.length === 2) ? catchUpDelayMs : [CATCHUP_DELAY_MIN_MS, CATCHUP_DELAY_MAX_MS];
+    this._catchUpRoot        = new Map();              // topicIdBig -> the root this reader last caught up to (or closed on)
     this._catchUp            = new Map();              // topicIdBig -> the open catch-up (internal; never shown to an application)
     this._catchUpStats       = { started: 0, completed: 0, failed: 0 };
+    this._snapStats          = { served: 0, deferred: 0, bytes: 0, overshootMax: 0, proxied: 0 };   // a server's side of it; overshootMax = the most one window sent above its byte bound
     // 6b SUCCESSOR GATE (successorGate.js): an 'app' process holding a root
     // reports degraded: no-successor while no replica is current, and re-seats.
     this._successorGate   = !!(successorGate ?? envNum('SUCCESSOR_GATE', 0));
@@ -1880,7 +1882,7 @@ export class AxonaManager {
       if (role.subscribers.size > 0) decl = { ...decl, demand: this._roleDemand(role) };
       else if (role.backupOf !== null || this._backupTopics.has(topicBig)) decl = { ...decl, standby: true, ...(role.standbyGen ? { gen: { ...role.standbyGen } } : {}) };
     }
-    const snapAsk = this._catchUpTakeAsk(topicBig, decl.attach || null);   // remembers the nonce this request left under
+    const snapAsk = this._catchUpTakeAsk(topicBig, decl.attach || null) || this._snapProxyTakeAsk(topicBig, decl.attach || null);   // this node's own request, or one it passes up for a reader; remembers the nonce it left under
     const sent = this._send(T.SUB, {
       topicId: idHex(topicBig), via, subscriberId: idHex(this.nodeId), ...decl,
       // THE SINCE-ALL REPLAY (dual-root 4(d) step 5): the first merge-bearing SUB
