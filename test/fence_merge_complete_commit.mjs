@@ -24,6 +24,8 @@
 // =====================================================================
 import { splitScene, realTopic, Fabric, freshId, idHex, author } from './lib/mergeFixture.mjs';
 import { buildEnvelope } from '../src/pubsub/envelope.js';
+import { buildRefresh } from '../src/pubsub/refresh.js';
+import { makeRole } from '../src/pubsub/rootClaim.js';
 import { ROOT_VERIFY_FIRST_MS, MERGE_RETENTION_MS, T as PT } from '../src/pubsub/constants.js';
 
 let passed = 0, failed = 0;
@@ -35,12 +37,12 @@ const closedSent = (n) => n.routed.filter((r) => r.type === PT.MERGE_CLOSED);
 console.log('fence_merge_complete_commit: the close follows the promotion and the commit');
 
 // A role-less closer node W and a root L (3b): W stages, then takes the root.
-async function stagedScene(name) {
+async function stagedScene(name, extra = {}) {
   const Lt = await realTopic(name);
   const fab = new Fabric();
   const a = await freshId(), b = await freshId();
   const [wId, lId] = ((a ^ Lt.topicId) < (b ^ Lt.topicId)) ? [a, b] : [b, a];
-  const W = fab.addNode(wId, { cutover: true }); const L = fab.addNode(lId, { cutover: true });
+  const W = fab.addNode(wId, { cutover: true, ...extra }); const L = fab.addNode(lId, { cutover: true, ...extra });
   W.am._announceRoot = () => {}; L.am._announceRoot = () => {};
   L.am.dht.lookup = async () => ({ path: [idHex(lId), idHex(wId)], hops: 1, time: 1, found: false });
   const lRole = L.rc.become(Lt.topicId, 'sub-terminal');
@@ -235,6 +237,53 @@ for (const mode of ['retry', 'abandon']) {
   });
   check('E2 a rolled-back install leaves role.publishes where it was', S.wRole.publishes === pubs0, JSON.stringify({ before: pubs0, now: S.wRole.publishes }));
   refuse = false; void before; void x7;
+}
+
+// r13 (Aster 443902f5): THE REPAIR RECORD IS NOT THROWN AWAY. A stager that already held an OLDER copy, promoted
+// with its install withheld, reaches the retention bound. Both roots' high waters are equal, so ordinary sync
+// brings nothing: the staged copy is the only record of L's refresh at W. It is installed then, or retried a
+// bounded number of sweeps, and if it never goes in, that is SAID.
+for (const mode of ['repaired', 'unresolved']) {
+  const S = await stagedScene('complete-commit-i-' + mode, { republishRefresh: true });
+  delete S.W.am._announceRoot;
+  const tHex = idHex(S.Lt.topicId), tag = `I/${mode}`;
+  const wRole0 = makeRole(S.Lt.topicId, false, S.fab.clock); S.W.am.axonRoles.set(S.Lt.topicId, wRole0);   // W is already a non-root holder
+  const x7 = await S.stamp(S.L, 7);
+  const plain = entry(S.lRole, x7)[0];
+  await S.W.am._ingestStamped(wRole0, { json: plain.json, msgId: x7, publishTs: plain.publishTs, seq: plain.seq });
+  // L takes a NAMED refresh of 7, then stamps 2
+  S.fab.clock += 10;
+  const env = await buildEnvelope({ topic: S.Lt.desc, message: { k: 7 }, seq: 7, identity: author, ts: S.fab.clock });
+  const req = await buildRefresh({ topicId: tHex, msgId: env.msgId, pubTs: env.ts, pubSeq: env.seq, ts: S.fab.clock, identity: author });
+  await S.L.handlers.get('pubsub:pub')({ topicId: tHex, json: JSON.stringify(env), refreshReq: req }, { targetId: S.L.id, isTerminal: true, hopCount: 2, fromId: idHex(S.Lt.publisher) }); await S.fab.settle();
+  await S.stamp(S.L, 2);
+  const lCopy = entry(S.lRole, x7)[0];
+  let refuse = true;
+  const c0 = S.W.am._mergeCommitStaged.bind(S.W.am);
+  S.W.am._mergeCommitStaged = (role, p, ...r) => ((refuse && p.staged?.size) ? { ok: false, why: 'test-withheld', msgId: x7 } : c0(role, p, ...r));
+  const fan = { n: 0 }; const f0 = S.W.am._fanout.bind(S.W.am); S.W.am._fanout = (role, msg, ...r) => { if (msg?.msgId === x7) fan.n++; return f0(role, msg, ...r); };
+  await S.trigger();
+  const w = S.wr();
+  check(`${tag} (setup) L holds the refreshed 7; W was promoted, is not ready, holds the OLD 7 and one staged copy`, lCopy.req?.opId === req.opId && !!w?.isRoot && !!w.notReady && entry(w, x7)[0]?.json === plain.json && [...w.sync.openPulls.values()][0]?.staged?.size === 1, JSON.stringify({ root: !!w?.isRoot, notReady: !!w?.notReady, staged: [...(w?.sync.openPulls.values() || [])][0]?.staged?.size }));
+  if (mode === 'repaired') refuse = false;
+  S.fab.clock += MERGE_RETENTION_MS + 1000; S.W.am._mergeSweep(S.fab.clock); await S.fab.settle();
+  check(`${tag} at the retention bound W is READY and never sent a close`, !w.notReady && !!w.isRoot && w.sync.openPulls.size === 0 && closedSent(S.W).length === 0);
+  if (mode === 'repaired') {
+    const e = entry(w, x7);
+    check(`${tag} the staged copy was INSTALLED, not discarded: one entry, L's refreshed 7 with its request`, e.length === 1 && e[0].json === lCopy.json && e[0].req?.opId === req.opId && !w.stagedRepair, JSON.stringify({ n: e.length, req: e[0]?.req?.opId?.slice(0, 6), repair: !!w.stagedRepair }));
+    check(`${tag} the hold is UNCHANGED: its bound is the stamp L gave it`, e[0]?.holdTs === lCopy.publishTs && e[0].publishTs > lCopy.publishTs, JSON.stringify({ holdTs: e[0]?.holdTs, lTs: lCopy.publishTs }));
+    check(`${tag} shown once, and said in the log`, fan.n === 1 && evs(S.W).includes('merge-staged-repaired'), String(fan.n));
+    const sent = []; const r0 = S.W.am._route.bind(S.W.am); S.W.am._route = (to, type, payload) => { sent.push({ type, payload }); return true; };
+    S.W.am._replayTo(w, idHex(await freshId()), 0, false); S.W.am._route = r0;
+    const rp = sent.filter((f) => f.type === 'pubsub:deliver').flatMap((f) => f.payload.msgs || []).find((m) => m.msgId === x7);
+    check(`${tag} a FRESH replay from W carries the refreshed 7 with its opId`, !!rp && rp.req?.opId === req.opId && rp.json === lCopy.json, JSON.stringify(rp && { req: !!rp.req }));
+  } else {
+    check(`${tag} still refused: W serves the old 7 and KEEPS the repair record`, entry(w, x7)[0]?.json === plain.json && w.stagedRepair?.staged?.size === 1 && fan.n === 0, JSON.stringify({ repair: w.stagedRepair?.staged?.size }));
+    for (let i = 0; i < 8; i++) { S.fab.clock += 5000; S.W.am._mergeSweep(S.fab.clock); await S.fab.settle(); }
+    const un = S.W.logs.filter((l) => l.ev === 'pubsub:merge-staged-unresolved');
+    check(`${tag} the retry is BOUNDED and the outcome is SAID: one warn naming how many were left`, un.length === 1 && un[0].lvl === 'warn' && un[0].ctx?.n === 1 && !w.stagedRepair, JSON.stringify({ n: un.length, ctx: un[0]?.ctx, repair: !!w.stagedRepair }));
+    check(`${tag} W still holds its own copy, untouched`, entry(w, x7).length === 1 && entry(w, x7)[0].json === plain.json && fan.n === 0);
+  }
 }
 
 console.log(`\nfence_merge_complete_commit: ${passed} passed, ${failed} failed`);

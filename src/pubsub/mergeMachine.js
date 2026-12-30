@@ -90,6 +90,9 @@ import { dispatchVerdict } from './dispatch.js';
 import { sha256Hex } from './post.js';
 import { wireEntryOf, shapeRefresh, refreshBytes } from './refresh.js';
 
+/** How many sweeps an abandoned round's staged copies are retried before they are reported unresolved (r13). Picked, not measured. */
+const MERGE_STAGED_REPAIR_TRIES = 5;
+
 const randomNonce = () => {
   const b = new Uint8Array(8); globalThis.crypto.getRandomValues(b);
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -275,9 +278,16 @@ export const mergeMachineMethods = {
           // and is announced as an ordinary root with what it holds. No close
           // was sent, so L still holds its export and brings it by ordinary sync.
           if (role.notReady && role.notReady.corr === corr) {
-            role.notReady = null; p.staged = null;
-            this._log('warn', 'merge-withheld-abandoned', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), heldMs: now - p.tS });
+            role.notReady = null;
+            this._log('warn', 'merge-withheld-abandoned', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), heldMs: now - p.tS, staged: p.staged?.size ?? 0 });
             if (role.isRoot) this._announceRoot(role.topicId);
+            // r13 (Aster 443902f5): THE STAGED COPIES ARE THE ONLY REPAIR RECORD.
+            // W may hold an older copy of an id under a high water equal to L's,
+            // so ordinary sync brings nothing. They are kept on the role and
+            // installed by the sweep below: now if they go in, else on a bounded
+            // number of later sweeps, else said.
+            if (p.staged?.size && role.isRoot) role.stagedRepair = { staged: p.staged, corr, tries: 0, since: now };
+            p.staged = null;
           }
           this._log('warn', 'merge-retention-expired', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: p.loser.slice(0, 10), heldMs: now - p.tS });
         } else if (p.state === 'pulling' && now - p.startedAt >= MERGE_TIMEOUT_MS) {
@@ -287,7 +297,34 @@ export const mergeMachineMethods = {
           this._log('warn', 'merge-pull-timeout', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8) });
         }
       }
+      if (role.stagedRepair) this._mergeRepairStaged(role);
     }
+  },
+  // r13 (Aster 443902f5): install what an abandoned round left staged. The
+  // batch is whole or not at all, as at completion, and each entry is judged
+  // by its request against what the role holds NOW: one the role has since
+  // taken at a request at least as late, one deleted here, one whose hold has
+  // ended is reconciled by leaving it. The hold is not renewed: the bound is
+  // the stamp the previous root gave. BOUNDED: MERGE_STAGED_REPAIR_TRIES
+  // sweeps, then one warn line naming what was left, and the record goes.
+  _mergeRepairStaged(role) {
+    const r = role.stagedRepair;
+    if (!r) return;
+    const left = (why, msgId) => {
+      role.stagedRepair = null;
+      this._log('warn', 'merge-staged-unresolved', { topic: idHex(role.topicId).slice(0, 12), corr: String(r.corr).slice(0, 8), n: r.staged?.size ?? 0, tries: r.tries, why, msgId: msgId ? String(msgId).slice(0, 12) : null });
+    };
+    if (!role.isRoot) { left('not-root', null); return; }
+    const p = { staged: r.staged };
+    const inst = this._mergeCommitStaged(role, p, null);                 // no round of its own: any open pull is another round's
+    if (inst && inst.ok) {
+      role.stagedRepair = null;
+      for (const m of inst.done) { this._fanout(role, m, null); this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq, m.req || null); }
+      this._log('info', 'merge-staged-repaired', { topic: idHex(role.topicId).slice(0, 12), corr: String(r.corr).slice(0, 8), installed: inst.done.length, tries: r.tries });
+      return;
+    }
+    r.tries++;
+    if (r.tries >= MERGE_STAGED_REPAIR_TRIES) left(inst?.why ?? 'refused', inst?.msgId ?? null);
   },
 
   /**
