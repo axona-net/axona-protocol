@@ -407,7 +407,21 @@ async function scenarioEphemeral(rep) {
   const late = byDist.slice(-4, -3)[0];
   const lateRecv = new Set();
   await late.peer.sub(topic, (env) => lateRecv.add(env.message ?? env.msgId), { since: 'all' });
-  await drive(peers, 4);
+  // c2 REWRITTEN (council 9afb1794; Orion caefd7bb). Through 4.177.1 a stopped
+  // peer still served: in every run the "dead" joiner kept its root role and
+  // seated this late subscriber, so c2 read the JOINER'S cache and said nothing
+  // of what survived at the incumbent. It passed in 4 ticks when the joiner had
+  // merged before it stopped, and failed ("got m4,m5,m6") when it had not.
+  // A stopped manager now serves nothing (fence_stopped_manager_serves), so
+  // this reads the survivors. They need longer than 4 ticks: the joiner was the
+  // root, and the late subscriber's first SUB went toward it. Measured here at
+  // 25 ticks. The bound is 60; the count is printed.
+  const full = () => ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'].every(m => lateRecv.has(m));
+  let c2Ticks = 0;
+  while (!full() && c2Ticks < 60) { await drive(peers, 1); c2Ticks++; }
+  console.log(`  · c2 replayed ${lateRecv.size}/6 after ${c2Ticks} ticks; roots now: ${rootsOf(peers, topicBig).length}`);
+  check('c2. the stopped joiner no longer holds a seat for the late subscriber',
+    !interloper.peer._axonaManager?.axonRoles?.get(topicBig)?.subscribers?.has(late.hex));
   check('c2. after joiner death a late subscriber replays 6/6',
     ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'].every(m => lateRecv.has(m)),
     `got ${[...lateRecv].join(',')}`);

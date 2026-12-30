@@ -15,7 +15,12 @@ const v = { consumed: false, exhausted: true };
 check('off: verdict returned untouched', tally(off, v, 'x:pub') === v);
 check('off: no tally object appears', off._typeTally === null);
 check('off: the existing failure counter still counts', off._routeStats.fail === 1 && off._routeStats.ok === 0);
-const h = () => 'r'; check('off: _countIn returns the handler itself', P._countIn.call(off, 'x:pub', h) === h);
+// Since the stopped-manager fix every handler is wrapped, tally on or off: the
+// wrapper is the one door a stopped manager shuts (fence_stopped_manager_serves).
+// With the tally off it adds nothing: same return value, no tally object.
+const h = (a) => 'r' + a; const hw = P._countIn.call(off, 'x:pub', h);
+check('off: the wrapper returns what the handler returns and counts nothing', hw(1) === 'r1' && off._typeTally === null);
+check('off: a stopped manager\'s wrapper runs nothing and returns undefined', (() => { let ran = 0; const m = mk(false); m._stopped = true; const r = P._countIn.call(m, 'x:pub', () => { ran++; return 'consumed'; })(); return r === undefined && ran === 0; })());
 P._reportRouteOutcomes.call(off);
 check('off: only the existing line is logged', off.logs.length === 1 && off.logs[0].e === 'routed-outcomes');
 
