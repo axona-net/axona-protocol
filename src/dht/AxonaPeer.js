@@ -5891,6 +5891,9 @@ export class AxonaPeer extends DHT {
       hosting,
       admission,
       rewarm,              // R5: mesh re-warm asks + backoff
+      // Reader catch-up (Republish r21; David 2026-12-30): started / completed /
+      // failed since start. null = this build has no such counters, NOT zero.
+      catchUp:       (() => { try { return (am && typeof am.inspectCatchUp === 'function') ? am.inspectCatchUp() : null; } catch { return null; } })(),
       wireVersion:   this._transport?.wireVersion ?? null,
       // Emit-side lookahead census (4.81.0). Cheap to read and it travels with
       // the rest of health, so a relay's SIGUSR1 dump can carry it without a

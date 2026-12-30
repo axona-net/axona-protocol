@@ -457,6 +457,11 @@
       "class": "default"
     },
     {
+      "file": "fence_health_catch_up.mjs",
+      "class": "default",
+      "note": "REPUBLISH r21 (David 2026-12-30: yes to three read-only counters in the existing health output; Orion da87926a, Aster 9b66ab2e). health().catchUp is { started, completed, failed } and no other key: the real manager counts a real catch-up; health() carries the block; null (not zeros) when the manager has no such method or there is no manager; the block is a copy. No new call and no callback."
+    },
+    {
       "file": "fence_health_role_projection.mjs",
       "class": "default"
     },

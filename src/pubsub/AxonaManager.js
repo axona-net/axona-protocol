@@ -1080,6 +1080,16 @@ export class AxonaManager {
     };
   }
 
+  /**
+   * Reader catch-up, for health() (Republish r21; David 2026-12-30 "Yes").
+   * Three counts since this node started, and nothing else: catch-ups
+   * started, completed and failed. A copy. Internal state stays internal.
+   */
+  inspectCatchUp() {
+    const c = this._catchUpStats;
+    return { started: c.started | 0, completed: c.completed | 0, failed: c.failed | 0 };
+  }
+
   inspectAdmission() {
     return {
       roles: this.axonRoles.size,
