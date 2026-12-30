@@ -768,6 +768,12 @@ export const topicStoreMethods = {
   //   3. Only the nonce-bearing answer moves the attachment. When it names a
   //      root other than the one held before, the relay sends each of its
   //      subscribers ONE empty frame naming the confirmed generation.
+  //      That frame is a BEST-EFFORT PUSH (Aster 19ef1423): sent once, not
+  //      repeated, not acknowledged. A reader that misses it is told by the
+  //      next frame the relay sends it, of any kind. A QUIET reader under a
+  //      quiet topic that misses it has NO BOUNDED RECOVERY: nothing reaches
+  //      it until something is published or its attachment changes. Fenced
+  //      in fence_reader_catch_up ("the one frame ... is lost").
   _revalidateOnData(role, topicBig, gen, fromHex) {
     if (!role || role.isRoot || !gen || !gen.root) return;
     if (this._catchUp.has(topicBig) || this._revalidate.has(topicBig)) return;      // a catch-up's own request is answered with a nonce too

@@ -1661,7 +1661,10 @@ export const wireHandlersMethods = {
         this._catchUpOnAttach(topicBig, a.gen, g, v);                       // v0.10: read the PREVIOUS generation before it is overwritten; a pure reader too
         const rootWas = a.gen ? a.gen.root : null;
         a.gen = g; a.from = fromHex;
-        this._revalidateSettled(role, topicBig, rootWas, g);                // r18: a nonce-bearing answer closes a revalidation; a CONFIRMED new root is passed down
+        // r20 (Aster 19ef1423): ONLY the accepted NONCE COMMIT settles a revalidation. This path also
+        // takes 'forward', an ordinary delivery through the attachment with no nonce; on r18 that
+        // cancelled a pending check before it had asked.
+        if (v === 'commit') this._revalidateSettled(role, topicBig, rootWas, g);   // a CONFIRMED new root is passed down
         this._attach.set(topicBig, a);
         if (role && !role.isRoot) {
           if (changed || role.upstreamHeldFrom !== fromHex) { role.upstreamHeld = new Set(); role.upstreamHeldFrom = fromHex; }
