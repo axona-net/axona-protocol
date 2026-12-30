@@ -1880,7 +1880,7 @@ export class AxonaManager {
       if (role.subscribers.size > 0) decl = { ...decl, demand: this._roleDemand(role) };
       else if (role.backupOf !== null || this._backupTopics.has(topicBig)) decl = { ...decl, standby: true, ...(role.standbyGen ? { gen: { ...role.standbyGen } } : {}) };
     }
-    const snapAsk = this._catchUpTakeAsk(topicBig);
+    const snapAsk = this._catchUpTakeAsk(topicBig, decl.attach || null);   // remembers the nonce this request left under
     const sent = this._send(T.SUB, {
       topicId: idHex(topicBig), via, subscriberId: idHex(this.nodeId), ...decl,
       // THE SINCE-ALL REPLAY (dual-root 4(d) step 5): the first merge-bearing SUB

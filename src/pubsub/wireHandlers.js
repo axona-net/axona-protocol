@@ -477,7 +477,7 @@ export const wireHandlersMethods = {
       if (!this._promoteChild(role)) {
         const c = this._pickChild(role, subHex);
         if (c) {
-          if (latest) this._replayTo(role, subHex, since, false, true, attach);  // current value from here, then hand off
+          if (latest || snapId || snapBusy) this._replayTo(role, subHex, since, false, latest, attach, snapId, snapBusy);  // current value (and a v0.10 snapshot or its "later") from here, which holds the cache; then hand off
           this._delegateTo(c, role, [{ subscriberId: subHex, since }]);
           if (this._topicLifetime) {   // the selection handover (see _promoteChild); this seat was answered by us (attach) so the subscriber's pin is us
             const g = this._genCarried(role);
@@ -1728,6 +1728,7 @@ export const wireHandlersMethods = {
       this._deliverToApp(topicBig, m.json, m.msgId, m.publishTs, m.seq, vq);
     }
     if (payload.snap) this._catchUpPart(topicBig, payload.snap);   // v0.10: after every row of this frame has been handled
+    else if (typeof payload.attach === 'string' && this._catchUp.has(topicBig)) this._catchUpUnnumbered(topicBig, payload.attach);
     return 'consumed';
   },
 

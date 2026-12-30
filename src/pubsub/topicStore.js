@@ -577,11 +577,26 @@ export const topicStoreMethods = {
     }
   },
   // The snapshot id for the SUB about to leave, ONCE per attempt, or null.
-  _catchUpTakeAsk(topicBig) {
+  _catchUpTakeAsk(topicBig, nonce = null) {
     const cu = this._catchUp.get(topicBig);
     if (!cu || !cu.ask) return null;
-    cu.ask = false;
+    cu.ask = false; cu.askNonce = nonce;
     return cu.snapId;
+  },
+  // The answer to THIS request (its attachment nonce) came with no snapshot
+  // number. A server on this kernel numbers every answer to such a request,
+  // "later" included; so the server is an earlier kernel. It took the request
+  // as an ordinary SUB from zero and replayed what it retains, unnumbered:
+  // the reader has what arrived and cannot know it is everything. Asking
+  // again buys another full replay and can never complete, so it is NOT
+  // asked again: one warn, counted as failed, the catch-up closed and the
+  // number left where it was, as that kernel leaves it.
+  _catchUpUnnumbered(topicBig, nonce) {
+    const cu = this._catchUp.get(topicBig);
+    if (!cu || cu.state !== 'asked' || !nonce || nonce !== cu.askNonce) return;
+    this._catchUp.delete(topicBig);
+    this._catchUpStats.failed++;
+    this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, frozen: cu.frozen, why: 'server-unnumbered' });
   },
   _catchUpTick(now) {
     for (const [topicBig, cu] of this._catchUp) {
