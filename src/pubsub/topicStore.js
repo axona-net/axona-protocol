@@ -12,6 +12,7 @@ import {
   ROOT_REPLICAS, BACKUP_EVICT_MS, CACHE_MAX, CACHE_BYTES, MAX_DIRECT,
   DELEGATE_BATCH, MAX_VIA, VIA_HOP_BUDGET, TTL_MS, APP_DEDUP_MAX,
   PENDING_PUB_TTL_MS, PENDING_PUB_MAX_TRIES, COLD_BURST_TRIES,
+  CATCHUP_WAIT_MS, CATCHUP_MAX_ATTEMPTS, CATCHUP_MAX_DEFERS,
   COLD_BURST_INTERVAL_MS, COLD_BURST_SLOW_TRIES, COLD_BURST_SLOW_INTERVAL_MS,
   COLD_PEER_THRESHOLD, FIRST_PUBLISH_RESEND_MS, REPLAY_CHUNK_BYTES,
   FUTURE_TOLERANCE_MS, BEACON_MS, BEACON_TTL_MS, BEACON_SEEN_MS,
@@ -477,7 +478,7 @@ export const topicStoreMethods = {
     this._appDelivered.set(key, { ts: Number.isFinite(publishTs) ? publishTs : true, signed: signedTs, ...((req && refreshLater(prevReq, req)) ? { req: { ts: req.ts, opId: req.opId } } : (prevReq ? { req: prevReq } : {})) });
     if (this._appDelivered.size > APP_DEDUP_MAX) this._appDelivered.delete(this._appDelivered.keys().next().value);
     const prev = this._lastSeenTsByTopic.get(topicBig) || 0;
-    if (publishTs > prev) this._lastSeenTsByTopic.set(topicBig, publishTs);
+    if (publishTs > prev && !this._catchUp?.has(topicBig)) this._lastSeenTsByTopic.set(topicBig, publishTs);   // v0.10: FROZEN while a catch-up is open
     this._confirmPending(topicBig, msgId, req?.opId);   // a subscribed publisher saw its own msg → stop retrying (a pending refresh: only by its own opId)
     if (this._deliveryCallback) {
       this._latStage(msgId, 'deliver:app');
@@ -494,7 +495,7 @@ export const topicStoreMethods = {
   _deliverKillToApp(topicBig, target, killTs, seq) {
     if (!this.mySubscriptions.has(topicBig)) return;   // pure relay stores+forwards, doesn't consume
     const prev = this._lastSeenTsByTopic.get(topicBig) || 0;
-    if (killTs > prev) this._lastSeenTsByTopic.set(topicBig, killTs);
+    if (killTs > prev && !this._catchUp?.has(topicBig)) this._lastSeenTsByTopic.set(topicBig, killTs);   // v0.10: frozen, as above
     const key = topicBig.toString(16) + ':kill:' + target;
     if (this._appDelivered.has(key)) {                 // exactly-once (per publication: _deliverToApp clears it on a republish)
       const prevKill = this._appDelivered.get(key);    // Orion RAK-APP(b): a NEWER kill advances the record, so a delayed body below it stays dropped
@@ -533,6 +534,106 @@ export const topicStoreMethods = {
     return Math.max(relay, Number.isFinite(seen) ? seen : 0, Number.isFinite(sub) ? sub : 0);
   },
 
+
+  // ── READER CATCH-UP (Republish v0.10; David 2026-12-30 "Keep the API simple") ──
+  // A reader keeps ONE number per topic: the highest root stamp it has seen. It
+  // is one root's clock. When the reader's root changes, what the new root
+  // stamped BELOW that number is never asked for. So on a change of root the
+  // number is frozen, the reader asks the new root for a numbered snapshot of
+  // everything it retains, and the number moves only when every part is in.
+  // The application sees ordinary rows and nothing else: the delivery record
+  // drops what it already has. All of this is internal.
+
+  // The reader's number: what it has seen, or what the application handed sub().
+  _catchUpCursor(topicBig) {
+    const seen = this._lastSeenTsByTopic.get(topicBig);
+    const sub  = this.mySubscriptions.get(topicBig)?.since;
+    return Math.max(Number.isFinite(seen) ? seen : 0, Number.isFinite(sub) ? sub : 0);
+  },
+  _catchUpDelayDraw() {
+    const [lo, hi] = this._catchUpDelay;
+    return lo + Math.floor(Math.random() * Math.max(0, hi - lo));
+  },
+  // Called where an ACCEPTED deliver updates the attachment, with the previous
+  // generation still in hand. A change of ROOT under a number above zero opens
+  // a catch-up (an empty deliver counts; a relay role is not required). A
+  // second change while one is open abandons the snapshot in flight and starts
+  // again, keeping the number the FIRST one froze. A commit to the SAME root
+  // while the topic is incomplete buys one more attempt.
+  _catchUpOnAttach(topicBig, prevGen, gen, v) {
+    if (!this.mySubscriptions.has(topicBig) || !gen) return;
+    const cu = this._catchUp.get(topicBig);
+    const now = this._now();
+    if (prevGen && prevGen.root && prevGen.root !== gen.root) {
+      const frozen = cu ? cu.frozen : this._catchUpCursor(topicBig);
+      if (!(frozen > 0)) return;
+      this._catchUp.set(topicBig, { transition: (cu ? cu.transition : 0) + 1, frozen, state: 'waiting', dueAt: now + this._catchUpDelayDraw(), attempts: 0, defers: 0, snapId: null, ask: false, parts: null, of: 0, askedAt: 0, since: cu ? cu.since : now });
+      this._catchUpStats.started++;
+      this._log('info', 'reader-catch-up-start', { topic: idHex(topicBig).slice(0, 12), transition: (cu ? cu.transition : 0) + 1, frozen });
+      return;
+    }
+    if (cu && cu.state === 'incomplete' && v === 'commit') {
+      cu.state = 'waiting'; cu.attempts = CATCHUP_MAX_ATTEMPTS - 1; cu.defers = 0; cu.dueAt = now + this._catchUpDelayDraw();
+    }
+  },
+  // The snapshot id for the SUB about to leave, ONCE per attempt, or null.
+  _catchUpTakeAsk(topicBig) {
+    const cu = this._catchUp.get(topicBig);
+    if (!cu || !cu.ask) return null;
+    cu.ask = false;
+    return cu.snapId;
+  },
+  _catchUpTick(now) {
+    for (const [topicBig, cu] of this._catchUp) {
+      if (!this.mySubscriptions.has(topicBig)) { this._catchUp.delete(topicBig); continue; }   // no longer a reader: nothing to catch up
+      if (cu.state === 'waiting' && now >= cu.dueAt) {
+        const b = new Uint8Array(8); globalThis.crypto.getRandomValues(b);
+        cu.snapId = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+        cu.parts = new Set(); cu.of = 0; cu.state = 'asked'; cu.askedAt = now; cu.attempts++; cu.ask = true;
+        this._sendSubscribe(topicBig);
+        if (cu.ask) cu.ask = false;                    // the SUB did not leave (no route): the attempt is spent and timed out below
+      } else if (cu.state === 'asked' && now - cu.askedAt >= CATCHUP_WAIT_MS * (2 ** (cu.attempts - 1))) {
+        if (cu.attempts >= CATCHUP_MAX_ATTEMPTS) {
+          // INCOMPLETE, and kept: the number stays frozen, and frozen fetches nothing. The next attachment asks again.
+          cu.state = 'incomplete'; cu.snapId = null; cu.parts = null;
+          this._catchUpStats.failed++;
+          this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, frozen: cu.frozen });
+        } else {
+          cu.state = 'waiting'; cu.snapId = null; cu.parts = null; cu.dueAt = now + this._catchUpDelayDraw();
+        }
+      }
+    }
+  },
+  // One frame of a numbered snapshot, AFTER its rows were handled. Only the
+  // snapshot this reader asked for, for the transition that is open, counts.
+  // Every part in: the number moves to the snapshot's high water, which may be
+  // LOWER than the frozen one (the new root's clock), and the catch-up closes.
+  _catchUpPart(topicBig, snap) {
+    const cu = this._catchUp.get(topicBig);
+    if (!cu || cu.state !== 'asked' || !snap || typeof snap !== 'object' || snap.id !== cu.snapId) return;
+    if (snap.busy === true) {
+      // The root is over its snapshot budget and said so. Not a lost attempt:
+      // wait a fresh random time and ask again, a bounded number of times.
+      cu.attempts--; cu.defers++; cu.snapId = null; cu.parts = null;
+      if (cu.defers > CATCHUP_MAX_DEFERS) {
+        cu.state = 'incomplete'; cu.attempts = CATCHUP_MAX_ATTEMPTS;
+        this._catchUpStats.failed++;
+        this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, defers: cu.defers, frozen: cu.frozen });
+      } else { cu.state = 'waiting'; cu.dueAt = this._now() + this._catchUpDelayDraw(); }
+      return;
+    }
+    const { part, of, hw } = snap;
+    if (!Number.isInteger(part) || !Number.isInteger(of) || of < 1 || of > 4096 || part < 1 || part > of || !Number.isFinite(hw) || hw < 0) return;
+    if (cu.of && cu.of !== of) return;                 // one snapshot has one count
+    cu.of = of; cu.parts.add(part);
+    if (cu.parts.size < of) return;
+    this._catchUp.delete(topicBig);
+    this._lastSeenTsByTopic.set(topicBig, hw);
+    const sub = this.mySubscriptions.get(topicBig);
+    if (sub && Number.isFinite(sub.since) && sub.since > hw) sub.since = hw;   // _sinceFor takes a max: the application's old stamp must not hold the number up
+    this._catchUpStats.completed++;
+    this._log('info', 'reader-catch-up-complete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, parts: of, hw, frozen: cu.frozen, lowered: hw < cu.frozen, attempts: cu.attempts, defers: cu.defers });
+  },
 };
 
 export default topicStoreMethods;

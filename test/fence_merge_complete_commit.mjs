@@ -283,6 +283,7 @@ for (const mode of ['repaired', 'unresolved']) {
     const un = S.W.logs.filter((l) => l.ev === 'pubsub:merge-staged-unresolved');
     check(`${tag} the retry is BOUNDED and the outcome is SAID: one warn naming how many were left`, un.length === 1 && un[0].lvl === 'warn' && un[0].ctx?.n === 1 && !w.stagedRepair, JSON.stringify({ n: un.length, ctx: un[0]?.ctx, repair: !!w.stagedRepair }));
     check(`${tag} W still holds its own copy, untouched`, entry(w, x7).length === 1 && entry(w, x7)[0].json === plain.json && fan.n === 0);
+    check(`${tag} r14: and it is COUNTED at this node, once`, S.W.am._mergeStats?.stagedUnresolved === 1, JSON.stringify(S.W.am._mergeStats));
   }
 }
 

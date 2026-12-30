@@ -312,6 +312,7 @@ export const mergeMachineMethods = {
     if (!r) return;
     const left = (why, msgId) => {
       role.stagedRepair = null;
+      this._mergeStats.stagedUnresolved++;
       this._log('warn', 'merge-staged-unresolved', { topic: idHex(role.topicId).slice(0, 12), corr: String(r.corr).slice(0, 8), n: r.staged?.size ?? 0, tries: r.tries, why, msgId: msgId ? String(msgId).slice(0, 12) : null });
     };
     if (!role.isRoot) { left('not-root', null); return; }

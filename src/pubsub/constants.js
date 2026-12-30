@@ -366,6 +366,15 @@ export const OBLIGATIONS = Object.freeze({
 export const DELEGATE_BATCH  = 8;               // subscribers handed off when promoting a child
 export const MAX_VIA         = 8;               // ordered-waypoint list length cap (wire sanity)
 export const VIA_HOP_BUDGET  = 8;               // hops per via leg (enforced kernel-side, Phase 2+)
+// READER CATCH-UP (Republish v0.10). Every number here is PICKED, not measured.
+export const SNAP_WINDOW_MS         = 1000;          // a root counts the snapshots it serves per this window
+export const SNAP_PER_WINDOW        = 4;             // at most this many numbered snapshots per window, per topic
+export const SNAP_BYTES_PER_WINDOW  = 1024 * 1024;   // and at most this many cached bytes sent as snapshots per window
+export const CATCHUP_DELAY_MIN_MS   = 500;           // a reader waits a random time in [min, max) before it asks
+export const CATCHUP_DELAY_MAX_MS   = 10_000;
+export const CATCHUP_WAIT_MS        = 15_000;        // how long one request may take to complete, doubled per attempt
+export const CATCHUP_MAX_ATTEMPTS   = 4;             // then the topic is left INCOMPLETE until the next attachment
+export const CATCHUP_MAX_DEFERS     = 64;            // a root that says "later" is not a lost attempt; this many, then INCOMPLETE too
 export const TTL_MS          = 24 * 60 * 60 * 1000;   // 24h message hold, keyed on the ROOT timestamp
 export const APP_DEDUP_MAX   = 8192;            // exactly-once app-delivery LRU
 export const REPLAY_CHUNK_BYTES = 96 * 1024;    // byte budget per replay deliver batch

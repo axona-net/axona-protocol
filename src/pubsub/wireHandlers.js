@@ -16,7 +16,7 @@ import {
   COLD_PEER_THRESHOLD, FIRST_PUBLISH_RESEND_MS, REPLAY_CHUNK_BYTES,
   FUTURE_TOLERANCE_MS, BEACON_MS, BEACON_TTL_MS, BEACON_SEEN_MS,
   ROOT_VERIFY_FIRST_MS, ROOT_VERIFY_MS, ROOT_VERIFY_BATCH, METRICS_LEASE_MS,
-  METRICS_PUB_MS, METRICS_COALESCE_MS, UNVERSIONED_ATTACH,
+  METRICS_PUB_MS, METRICS_COALESCE_MS, UNVERSIONED_ATTACH, SNAP_WINDOW_MS,
 } from './constants.js';
 import { idHex, idBig, lc, isHexId } from './ids.js';
 import { utf8Bytes, wireEntryBytes, packWireParts, WIRE_PACK_BODY } from '../transport/wire.js';
@@ -402,7 +402,8 @@ export const wireHandlersMethods = {
       // or to this pull from a log, instead of argued from the count of entries.
       if (sent !== false) this._log('info', 'split-union-pull', { topic: idHex(topicBig).slice(0, 12), from: subHex.slice(0, 12), policy: 'SPLIT_UNION', lw: payload.lw, myLw: this._lowWater(role) });
     }
-    this._accept(role, subHex, since, !!payload.latest, seat, typeof payload.attach === 'string' ? payload.attach : null, payload.unpinned === true);
+    this._accept(role, subHex, since, !!payload.latest, seat, typeof payload.attach === 'string' ? payload.attach : null, payload.unpinned === true,
+      (typeof payload.snap === 'string' && /^[0-9a-f]{16}$/.test(payload.snap)) ? payload.snap : null);
     return 'consumed';
   },
 
@@ -429,7 +430,31 @@ export const wireHandlersMethods = {
   // A reader SUB and a child SUB with n > 0 stamp lastDemandAt; a standby SUB
   // never does. A standby seat is never delegated to a child: it exists to be
   // at the root.
-  _accept(role, subHex, since, latest = false, seat = null, attach = null, unpinned = false) {
+  // READER CATCH-UP (Republish v0.10): may this role serve one more numbered
+  // snapshot now? A count and a byte budget per window, per topic. Over either,
+  // the request is not answered as a snapshot and the reader's own retry
+  // brings it back. The first snapshot of a window is always served, so a
+  // cache larger than the byte budget is not starved.
+  _snapBudget(role) {
+    const now = this._now();
+    const w = (role.snapWin && now - role.snapWin.at < SNAP_WINDOW_MS) ? role.snapWin : (role.snapWin = { at: now, n: 0, bytes: 0 });
+    const cost = role.cacheBytes | 0;
+    if (w.n >= this._snapPerWindow || (w.n > 0 && w.bytes + cost > this._snapBytesPerWindow)) {
+      this._log('info', 'snapshot-deferred', { topic: idHex(role.topicId).slice(0, 12), n: w.n, bytes: w.bytes });
+      return false;
+    }
+    w.n++; w.bytes += cost;
+    return true;
+  },
+  _accept(role, subHex, since, latest = false, seat = null, attach = null, unpinned = false, snap = null) {
+    // v0.10: a snapshot request is served whole and numbered, or not as a
+    // snapshot at all. Over the budget the SUB is still a renewal: it is
+    // answered with no bodies and ONE small frame that says "later", so the
+    // reader's attempts count losses and not its place in a queue.
+    const snapId = snap && this._snapBudget(role) ? snap : null;
+    const snapBusy = snap && !snapId ? snap : null;
+    if (snapBusy) since = Number.MAX_SAFE_INTEGER;
+    if (snapId) since = 0;
     const kind = seat?.kind || 'reader';
     const demand = seat ? (seat.demand | 0) : 1;
     const stampsDemand = kind === 'reader' || (kind === 'child' && demand > 0);
@@ -441,7 +466,7 @@ export const wireHandlersMethods = {
       // 3d: an attach-bearing or unpinned renewal is always answered, so the
       // subscriber re-pins to the node actually serving it.
       const echo = this._attachEcho && (!!attach || unpinned);
-      this._replayTo(role, subHex, since, echo, latest, attach);
+      this._replayTo(role, subHex, since, echo || !!snapId, latest, attach, snapId, snapBusy);
       return;
     }
     if (role.subscribers.size >= this.maxDirect && kind !== 'standby') {    // overloaded → delegate
@@ -465,7 +490,7 @@ export const wireHandlersMethods = {
     }
     role.subscribers.set(subHex, { since: Number.isFinite(since) ? since : 0, lastRenewed: this._now(), kind, demand });
     if (stampsDemand) role.lastDemandAt = this._now();
-    this._replayTo(role, subHex, since, true, latest, attach);  // delta (+ newest if latest) + a via-repin ping
+    this._replayTo(role, subHex, since, true, latest, attach, snapId, snapBusy);  // delta (+ newest if latest) + a via-repin ping
   },
 
   // Choose the child relay XOR-closest to a subscriber (keyspace locality).
@@ -1607,6 +1632,7 @@ export const wireHandlersMethods = {
         const a = decision.a || { gen: null, from: null, nonce: null, seq: 0, attempts: new Map(), committed: 0 };
         if (v === 'commit') a.committed = k;                               // this attempt's selection is committed; older replies are data only
         const changed = !a.gen || a.gen.root !== g.root || (a.gen.epoch | 0) !== (g.epoch | 0) || a.from !== fromHex;
+        this._catchUpOnAttach(topicBig, a.gen, g, v);                       // v0.10: read the PREVIOUS generation before it is overwritten; a pure reader too
         a.gen = g; a.from = fromHex;
         this._attach.set(topicBig, a);
         if (role && !role.isRoot) {
@@ -1695,12 +1721,13 @@ export const wireHandlersMethods = {
       // class from a bound descriptor; a relay reads its role (Orion ab2c3712:
       // a merge-pinned older snapshot already in cacheIds skips the cache block
       // above, and must not reach this node's own app either).
-      if (this.mySubscriptions.has(topicBig) && (role ? role.latestOnly === true : await this._leafLatestOnly(topicBig, m.json) === true)) {
+      if (this.mySubscriptions.has(topicBig) && !this._catchUp.has(topicBig) && (role ? role.latestOnly === true : await this._leafLatestOnly(topicBig, m.json) === true)) {   // v0.10: a frozen number is another root's clock and filters nothing
         const prev = this._lastSeenTsByTopic.get(topicBig);
         if (Number.isFinite(prev) && Number.isFinite(m.publishTs) && m.publishTs <= prev) continue;
       }
       this._deliverToApp(topicBig, m.json, m.msgId, m.publishTs, m.seq, vq);
     }
+    if (payload.snap) this._catchUpPart(topicBig, payload.snap);   // v0.10: after every row of this frame has been handled
     return 'consumed';
   },
 
@@ -1725,7 +1752,15 @@ export const wireHandlersMethods = {
   // ts-floor delta can't express "newest regardless of age": a current value
   // published before the subscriber's now-anchored floor sits below it and is
   // filtered out (the "subscribe latest → no callback" bug). Receiver dedups.
-  _replayTo(role, subHex, sinceTs, ping, latest = false, attach = null) {
+  // `snapId` (Republish v0.10): the reply is a NUMBERED SNAPSHOT of what this
+  // role retains. Its frames are collected and each is sent with
+  // snap { id, part, of, hw }: the request's id, this frame's number, how many
+  // there are, and the role's high water when the snapshot was cut. A role
+  // that retains nothing sends ONE explicit frame (part 1 of 1, no entries):
+  // only that says "empty". Without snapId nothing here changes.
+  _replayTo(role, subHex, sinceTs, ping, latest = false, attach = null, snapId = null, snapBusy = null) {
+    const snapFrames = (snapId && idBig(subHex) !== this.nodeId) ? [] : null;
+    const snapHw = snapFrames ? this._highWater(role) : 0;
     const subBig = idBig(subHex);
     const isSelf = subBig === this.nodeId;
     const genT = this._topicLifetime ? this._genCarried(role) : null;   // Topic Lifetime 4.1
@@ -1739,6 +1774,7 @@ export const wireHandlersMethods = {
       if (!batch.length) return;
       sent = true;
       if (isSelf) for (const m of batch) this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq, m.req || null);
+      else if (snapFrames) snapFrames.push(batch);
       else this._route(subBig, T.DELIVER,
         { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: batch, ...gx });
       batch = []; bytes = 0;
@@ -1788,9 +1824,22 @@ export const wireHandlersMethods = {
       else {
         // 4.164.0: the tombstone batch had no budget at all. Cut to the target.
         for (const part of packWireParts(dels, [], room, room)) {
-          this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: part.msgs, ...gx });
+          if (snapFrames) snapFrames.push(part.msgs);
+          else this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: part.msgs, ...gx });
         }
       }
+    }
+    if (snapFrames) {
+      if (!snapFrames.length) snapFrames.push([]);       // the explicit empty snapshot
+      const of = snapFrames.length;
+      for (let i = 0; i < of; i++) {
+        this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: snapFrames[i], ...gx, snap: { id: snapId, part: i + 1, of, hw: snapHw } });
+      }
+      return;
+    }
+    if (snapBusy && !isSelf) {                         // v0.10: "later", said once per refused request
+      this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: [], ...gx, snap: { id: snapBusy, busy: true } });
+      return;
     }
     if (ping && !sent && !isSelf) {                    // repin even with no history
       this._route(subBig, T.DELIVER, { topicId: idHex(role.topicId), from: idHex(this.nodeId), msgs: [], ...gx });

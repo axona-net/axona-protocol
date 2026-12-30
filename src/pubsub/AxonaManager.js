@@ -53,6 +53,7 @@ import { RoleScopedDurability } from './durability.js';
 import { T, RENEW_MS, RENEW_FAST_MS, DROP_MS, ROOT_REPLICAS, CACHE_MAX,
          CACHE_BYTES, MAX_DIRECT, MAX_VIA, VIA_HOP_BUDGET, BEACON_MS,
          BEACON_FANOUT, BEACON_LAYERS, PENDING_PUB_TTL_MS, COLD_BURST_TRIES, HOLD_FIRST_MS, HOLD_REPEAT_MS,
+         SNAP_PER_WINDOW, SNAP_BYTES_PER_WINDOW, CATCHUP_DELAY_MIN_MS, CATCHUP_DELAY_MAX_MS, CATCHUP_WAIT_MS, CATCHUP_MAX_ATTEMPTS,
          COLD_BURST_INTERVAL_MS, COLD_BURST_SLOW_TRIES,
          COLD_BURST_SLOW_INTERVAL_MS, COLD_PEER_THRESHOLD,
          FIRST_PUBLISH_RESEND_MS, METRICS_LEASE_MS, METRICS_PUB_MS,
@@ -133,6 +134,8 @@ export class AxonaManager {
     frameRegistry = false,         // REF-1.1 S2: DEFAULT-OFF Boundary-1 frame-contract registry (shadow-wraps the 19 routed handlers; observe-only; byte-identical flag-off)
     replicateDelta = null,         // 4.160.0 (David 2026-11-20): eager cohort replicate sends only messages newer than each replica's last credited push. DEFAULT OFF; null = env REPLICATE_DELTA
     republishRefresh = null,       // David 2026-12-28: a refresh asked for by name renews a held message. OFF until the whole fleet carries it.
+    snapPerWindow = null, snapBytesPerWindow = null,   // v0.10: a root's budget for numbered snapshots (tests lower it)
+    catchUpDelayMs = null,                             // v0.10: [min, max) of a reader's random wait before it asks (tests set [0, 0])
     regionRoles = null,            // David 2026-11-13: a role goes only to a node in the topic's region (regionRoles.js). DEFAULT ON since 4.165.0 (David 2026-12-08: "arm the rule in production and testnet"); regionRoles:false or REGION_ROLES=0 turns it off; null = env REGION_ROLES
     cutover = null,
     hintRefresh = null,            // Closer-Born v0.6 3d hint refresh (David 2026-11-03): DEFAULT OFF; null = env HINT_REFRESH
@@ -438,6 +441,14 @@ export class AxonaManager {
     // refreshed copy, so a refresh is whole only once every node has this.
     // Off, pub(..., { refresh: true }) is a plain repeat: dup.
     this._republishRefresh = !!(republishRefresh ?? envNum('REPUBLISH_REFRESH', 0));
+    // READER CATCH-UP (Republish v0.10). A reader whose root changes asks the
+    // new root for a numbered snapshot and holds its position until it has all
+    // of it. No switch: it runs wherever the generation is known (topicLifetime).
+    this._snapPerWindow      = Number.isInteger(snapPerWindow) ? snapPerWindow : SNAP_PER_WINDOW;
+    this._snapBytesPerWindow = Number.isInteger(snapBytesPerWindow) ? snapBytesPerWindow : SNAP_BYTES_PER_WINDOW;
+    this._catchUpDelay       = (Array.isArray(catchUpDelayMs) && catchUpDelayMs.length === 2) ? catchUpDelayMs : [CATCHUP_DELAY_MIN_MS, CATCHUP_DELAY_MAX_MS];
+    this._catchUp            = new Map();              // topicIdBig -> the open catch-up (internal; never shown to an application)
+    this._catchUpStats       = { started: 0, completed: 0, failed: 0 };
     // 6b SUCCESSOR GATE (successorGate.js): an 'app' process holding a root
     // reports degraded: no-successor while no replica is current, and re-seats.
     this._successorGate   = !!(successorGate ?? envNum('SUCCESSOR_GATE', 0));
@@ -457,6 +468,9 @@ export class AxonaManager {
       this._hostTag = (typeof h === 'string' && h.length) ? h.slice(0, 32) : null; }
     this._retRoutes       = new Map();
     this._returnRouteStats = { recorded: 0, used: 0, delivered: 0, fellBack: 0 };
+    // r14 (Aster 9b66ab2e): counts kept at THIS node, sent to no one.
+    this._mergeStats   = { stagedUnresolved: 0 };          // staged repairs that ran out of sweeps (beside merge-staged-unresolved)
+    this._refreshStats = { unconfirmed: 0, warnedAt: 0 };  // this node's own refreshes that ended UNSEEN. "Unconfirmed" is NO EVIDENCE either way.
     // TOPIC LIFETIME (axona-docs architecture/Axona-Topic-Lifetime-v0.1.md v0.9
     // @ 11288d7; David "Build" 2026-10-20). OFF by default. Armed (option
     // `topicLifetime` or env TOPIC_LIFETIME=1): a standby appointment is a lease
@@ -1866,13 +1880,15 @@ export class AxonaManager {
       if (role.subscribers.size > 0) decl = { ...decl, demand: this._roleDemand(role) };
       else if (role.backupOf !== null || this._backupTopics.has(topicBig)) decl = { ...decl, standby: true, ...(role.standbyGen ? { gen: { ...role.standbyGen } } : {}) };
     }
+    const snapAsk = this._catchUpTakeAsk(topicBig);
     const sent = this._send(T.SUB, {
       topicId: idHex(topicBig), via, subscriberId: idHex(this.nodeId), ...decl,
       // THE SINCE-ALL REPLAY (dual-root 4(d) step 5): the first merge-bearing SUB
       // asks for everything, so the demoted loser converges to the winner's
       // state as its child — a child's ordinary since is its own high water, and
       // the winner's older unique history sits below it. One shot, then ordinary.
-      since: role?.merge?.completing?.sinceAll ? 0 : this._sinceFor(topicBig),
+      since: (role?.merge?.completing?.sinceAll || snapAsk) ? 0 : this._sinceFor(topicBig),
+      ...(snapAsk ? { snap: snapAsk } : {}),   // v0.10: a numbered snapshot of what the root retains, asked ONCE per attempt
       hw: role ? this._highWater(role) : 0,   // a cache-bearing relay advertises its history (§6)
       lw: role ? this._lowWater(role) : 0,    // …and its OLDEST stamp, so a root missing the pre-transition half pulls it
       latest,

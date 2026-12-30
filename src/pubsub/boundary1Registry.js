@@ -60,11 +60,11 @@ function rowDefs() {
       evidence: EvidenceLevel.ROUTED, proves: Proves.ROUTING, outcome: 'RoutingOutcome', terminalOutcome: 'LEASE_ESTABLISHED',
       retry: Retry.IDEMPOTENT, topicProfile: PROFILE, eventIdScheme: NA, replayCursorType: 'HIGHWATER', orderingModel: 'ARRIVAL',
       authGuard: NA, admissionGuard: NA, placementGuard: 'regionOk+admitRole+meshBareSelfRootGuard',
-      projection: { payload: ['topicId', 'subscriberId', 'since', 'latest', 'hw', 'lw', 'merge', 'standby', 'demand', 'gen', 'attach', 'unpinned', 'fd', 'standing'] },   // standing: 6c, the lease (ms) a standing subscription asks for   // fd: 6b, the sender's failure domain { kind, host } (successorGate only)   // unpinned: 3d, the sender holds no pin (attachEcho; Orion 3D-2)   // attach: the attachment nonce the reply echoes (Topic Lifetime 4.1, armed only)   // merge: the completion block while a loser is completing (dual-root 4(d)); standby/demand/gen: the seat declaration (Topic Lifetime 4.3, armed only)root 4(d))
-      schema: { require: ['topicId', 'subscriberId'], types: { topicId: 'string', subscriberId: 'string', standby: 'boolean', demand: 'number', gen: 'obj', attach: 'string', unpinned: 'boolean', fd: 'obj', standing: 'number' } },
+      projection: { payload: ['topicId', 'subscriberId', 'since', 'latest', 'hw', 'lw', 'merge', 'standby', 'demand', 'gen', 'attach', 'unpinned', 'fd', 'standing', 'snap'] },   // snap: OPTIONAL (Republish v0.10), 16 hex: a reader asks for a numbered snapshot of what the server retains   // standing: 6c, the lease (ms) a standing subscription asks for   // fd: 6b, the sender's failure domain { kind, host } (successorGate only)   // unpinned: 3d, the sender holds no pin (attachEcho; Orion 3D-2)   // attach: the attachment nonce the reply echoes (Topic Lifetime 4.1, armed only)   // merge: the completion block while a loser is completing (dual-root 4(d)); standby/demand/gen: the seat declaration (Topic Lifetime 4.3, armed only)root 4(d))
+      schema: { require: ['topicId', 'subscriberId'], types: { topicId: 'string', subscriberId: 'string', standby: 'boolean', demand: 'number', gen: 'obj', attach: 'string', unpinned: 'boolean', fd: 'obj', standing: 'number', snap: 'string' } },
       idempotency: { from: ['topicId', 'subscriberId'] },
       capabilityRange: { profile: PROFILE },
-      errorContract: ['refuse-region', 'refuse-role-budget', 'merge-stale', 'refuse-dismantling'], traceFields: ['topicId', 'subscriberId'], budget: budget(14),
+      errorContract: ['refuse-region', 'refuse-role-budget', 'merge-stale', 'refuse-dismantling'], traceFields: ['topicId', 'subscriberId'], budget: budget(15),
       note: 'establishes/renews a delivery lease routed toward topicId; advertises the subscriber replay cursor (hw/lw)',
     }),
     ({
@@ -180,10 +180,10 @@ function rowDefs() {
       evidence: EvidenceLevel.OBSERVED, proves: Proves.OBSERVATION, outcome: 'DeliveryOutcome', terminalOutcome: 'ENTRIES_DELIVERED_AT_MOST_ONCE',
       retry: Retry.NONE, topicProfile: PROFILE, eventIdScheme: 'MSGID_CONTENT_V1', replayCursorType: NA, orderingModel: 'UNION_IDEMPOTENT',
       authGuard: NA, admissionGuard: NA, placementGuard: NA,
-      projection: { payload: ['topicId', 'from', 'msgs', 'gen', 'attach', 'delegate'] },   // gen: the generation served; attach: the SUB nonce this reply answers; delegate: the selected parent hands the seat to this child (Topic Lifetime 4.1, armed only)
-      schema: { require: ['topicId', 'msgs'], types: { topicId: 'string', msgs: 'arr', gen: 'obj', attach: 'string', delegate: 'string' } },
+      projection: { payload: ['topicId', 'from', 'msgs', 'gen', 'attach', 'delegate', 'snap.id', 'snap.part', 'snap.of', 'snap.hw', 'snap.busy'] },   // snap: OPTIONAL (Republish v0.10): this frame is part `part` of `of` of snapshot `id`, cut at the server's high water `hw`; or { id, busy: true }, "later"   // gen: the generation served; attach: the SUB nonce this reply answers; delegate: the selected parent hands the seat to this child (Topic Lifetime 4.1, armed only)
+      schema: { require: ['topicId', 'msgs'], types: { topicId: 'string', msgs: 'arr', gen: 'obj', attach: 'string', delegate: 'string', 'snap.id': 'string', 'snap.part': 'number', 'snap.of': 'number', 'snap.hw': 'number', 'snap.busy': 'boolean' } },
       capabilityRange: { profile: PROFILE },
-      errorContract: ['drop-duplicate-msgid'], traceFields: ['topicId'], budget: budget(6),
+      errorContract: ['drop-duplicate-msgid'], traceFields: ['topicId'], budget: budget(11),
       note: 'fan-out down the tree; each entry keyed by its own msgId (per-entry idempotency, not a frame key)',
     }),
     ({

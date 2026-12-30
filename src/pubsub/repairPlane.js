@@ -112,6 +112,7 @@ export const repairPlaneMethods = {
     try { this._delegationSweep(now); } catch (e) { this._log('warn', 'delegation-sweep-error', { err: String(e?.message || e) }); }
     // A gate past MERGE_TIMEOUT_MS from its bind aborts its round (dual-root packet 4(d)).
     try { this._mergeSweep(now); } catch (e) { this._log('warn', 'merge-sweep-error', { err: String(e?.message || e) }); }
+    try { this._catchUpTick(now); } catch (e) { this._log('warn', 'catch-up-tick-error', { err: String(e?.message || e) }); }
 
     // REMOVED 2026-07-30 (D0 / M4). This loop stamped `lastServicedAt` on every
     // role here, at the top of the tick, before any work — and its own comment
@@ -242,7 +243,20 @@ export const repairPlaneMethods = {
       if (!map) continue;
       const isKill = map === this._pendingKill;
       for (const [key, p] of map) {                    // keyed by pendingKey(topic, msgId); p.topicBig is the topic
-        if (now - p.at > PENDING_PUB_TTL_MS || (p.tries || 0) >= PENDING_PUB_MAX_TRIES) { map.delete(key); continue; }
+        if (now - p.at > PENDING_PUB_TTL_MS || (p.tries || 0) >= PENDING_PUB_MAX_TRIES) {
+          map.delete(key);
+          // r14 (Aster 9b66ab2e; David 2026-12-30, no acknowledgement to a publisher): a
+          // refresh this node asked for and never SAW come back ends here. Counted
+          // and said at this node only, at most one line a minute. Nothing is sent.
+          if (!isKill && p.opId) {
+            this._refreshStats.unconfirmed++;
+            if (now - this._refreshStats.warnedAt >= 60_000 || !this._refreshStats.warnedAt) {
+              this._refreshStats.warnedAt = now;
+              this._log('warn', 'refresh-unconfirmed', { topic: idHex(p.topicBig).slice(0, 12), msgId: String(p.msgId).slice(0, 12), tries: p.tries || 0, total: this._refreshStats.unconfirmed });
+            }
+          }
+          continue;
+        }
         p.tries = (p.tries || 0) + 1;
         const tb = p.topicBig;
         // 4.154.0 (pubHintLive): the previous send was pinned and a full tick
