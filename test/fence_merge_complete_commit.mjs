@@ -127,5 +127,67 @@ async function adoptScene(name, atCompletion) {
   check('D2 W\'s byte count is that of its entries', S.wRole.cacheBytes === S.wRole.cache.reduce((t, c) => t + c.bytes, 0));
 }
 
+// r11 (Aster 6bc38555): COMPLETE-BATCH COVERAGE AT THE FINAL INSTALL. A staged batch is installed WHOLE or not
+// at all. A cache refusal or a cut change found at the install withholds the close: nothing of the batch is
+// left behind, nothing is shown, the round's record and pins stay, and L's next merge-bearing SUB completes it.
+const state = (S, x7, x8) => ({ j7: entry(S.wRole, x7)[0]?.json, j8: entry(S.wRole, x8)[0]?.json, t7: entry(S.wRole, x7)[0]?.publishTs, t8: entry(S.wRole, x8)[0]?.publishTs, n7: entry(S.wRole, x7).length, n8: entry(S.wRole, x8).length, lastTs: S.wRole.lastTs, seq: S.wRole.seq, bytes: S.wRole.cacheBytes, n: S.wRole.cache.length });
+const withheld = (S, tag, x7, x8, before, fan) => {
+  const now = state(S, x7, x8);
+  check(`${tag} NO close; the round did not complete`, closedSent(S.W).length === 0 && !evs(S.W).includes('merge-complete') && evs(S.W).includes('merge-complete-withheld'), JSON.stringify({ sent: closedSent(S.W).length, w: evs(S.W).filter((x) => /merge-complete/.test(x)) }));
+  check(`${tag} NOTHING of the batch is left: both ids at W's own copies and stamps, the counters where they were`, JSON.stringify(now) === JSON.stringify(before), JSON.stringify({ before, now }));
+  check(`${tag} nothing was passed down`, fan[x7] === 0 && fan[x8] === 0, JSON.stringify(Object.values(fan)));
+  check(`${tag} W's byte count is that of its entries`, S.wRole.cacheBytes === S.wRole.cache.reduce((t, c) => t + c.bytes, 0));
+  const p = [...S.wRole.sync.openPulls.values()][0];
+  check(`${tag} the round's record stands: the pull is open, acked, its staged copies and its pins kept`, S.wRole.sync.openPulls.size === 1 && p?.state === 'acked' && p?.staged?.size === 2 && [x7, x8].every((id) => S.wRole.merge?.pins?.has(id)), JSON.stringify({ pulls: S.wRole.sync.openPulls.size, state: p?.state, staged: p?.staged?.size, pins: [x7, x8].map((id) => !!S.wRole.merge?.pins?.has(id)) }));
+  check(`${tag} L has not closed and still holds what it exported`, !evs(S.Ln).includes('merge-closed') && !!S.lRole.merge?.completing && S.lRole.cacheIds.has(x7) && S.lRole.cacheIds.has(x8));
+};
+const completes = async (S, tag, x7, x8, l, fan, subJob) => {
+  const j = subJob();
+  if (j) { await S.W.handlers.get('pubsub:sub')(j.payload, j.meta); await S.fab.settle(); }
+  check(`${tag} L's merge-bearing SUB again: ONE close, L closed`, closedSent(S.W).length === 1 && evs(S.Ln).includes('merge-closed') && !S.lRole.merge?.completing, JSON.stringify({ sent: closedSent(S.W).length }));
+  check(`${tag} the WHOLE batch installed: one entry each, L's publications, each passed down once`, entry(S.wRole, x7).length === 1 && entry(S.wRole, x8).length === 1 && entry(S.wRole, x7)[0].json === l[7] && entry(S.wRole, x8)[0].json === l[8] && fan[x7] === 1 && fan[x8] === 1, JSON.stringify({ fan: Object.values(fan) }));
+  check(`${tag} the round's record is gone and its pins released`, S.wRole.sync.openPulls.size === 0 && ![x7, x8].some((id) => S.wRole.merge?.pins?.has(id)));
+};
+{ // E — the cache REFUSES the second entry of the batch at the install
+  let before = null, refuse = true;
+  const { S, x7, x8, l, fan, subJob } = await adoptScene('complete-commit-e', (S, { x7, x8 }) => {
+    before = state(S, x7, x8);
+    const push0 = S.W.am._cachePush.bind(S.W.am);
+    S.W.am._cachePush = (role, e, cut) => ((refuse && e.msgId === x8 && Number.isFinite(e.holdTs)) ? false : push0(role, e, cut));
+  });
+  withheld(S, 'E', x7, x8, before, fan);
+  refuse = false;
+  await completes(S, 'E', x7, x8, l, fan, subJob);
+}
+{ // F — the CUT changes between the preflight and the install
+  let before = null, cutGone = false;
+  const { S, x7, x8, l, fan, subJob } = await adoptScene('complete-commit-f', (S, { x7, x8 }) => {
+    before = state(S, x7, x8);
+    const pre0 = S.W.am._mergeStagedBlocked.bind(S.W.am), cut0 = S.W.am._cutHolds.bind(S.W.am);
+    let armed = true;
+    S.W.am._mergeStagedBlocked = (...a) => { const r = pre0(...a); if (armed) { armed = false; cutGone = true; } return r; };
+    S.W.am._cutHolds = (...a) => (cutGone ? false : cut0(...a));
+  });
+  withheld(S, 'F', x7, x8, before, fan);
+  cutGone = false;
+  await completes(S, 'F', x7, x8, l, fan, subJob);
+}
+{ // G — a STAGED W is promoted, then the install is withheld: the retry still completes, at the round's epoch
+  const S = await stagedScene('complete-commit-g');
+  const ids = [await S.stamp(S.L, 1), await S.stamp(S.L, 2)];
+  let once = true, subJob = null;
+  const c0 = S.W.am._mergeCommitStaged.bind(S.W.am);
+  S.W.am._mergeCommitStaged = (...a) => { if (once) { once = false; return { ok: false, why: 'test-withheld', msgId: ids[0] }; } return c0(...a); };
+  S.fab.tap = (j) => { if (j.type === 'pubsub:sub' && j.payload?.merge && !subJob) subJob = j; return j; };
+  await S.trigger();
+  const w = S.wr();
+  check('G W was promoted and is root; the install was withheld: NO close', !!w?.isRoot && evs(S.W).includes('merge-stage-promoted') && closedSent(S.W).length === 0 && !evs(S.W).includes('merge-complete'), JSON.stringify({ root: !!w?.isRoot, sent: closedSent(S.W).length }));
+  check('G the round\'s record stands and L has not closed', w.sync.openPulls.size === 1 && !evs(S.L).includes('merge-closed') && !!S.lRole.merge?.completing);
+  if (subJob) { await S.W.handlers.get('pubsub:sub')(subJob.payload, subJob.meta); await S.fab.settle(); }
+  const sent = closedSent(S.W);
+  check('G L\'s SAME merge-bearing SUB again, after the promotion raised W\'s epoch: it still matches, ONE close', sent.length === 1 && evs(S.W).includes('merge-complete'), JSON.stringify({ sent: sent.length, stale: evs(S.W).filter((x) => x === 'merge-stale').length }));
+  check('G the close carries the epoch the round was agreed at, and L accepts it', sent.length === 1 && (sent[0].payload.winnerEpoch | 0) < (w.epoch | 0) && evs(S.L).includes('merge-closed') && !S.lRole.merge?.completing, JSON.stringify({ closed: sent[0]?.payload?.winnerEpoch, epoch: w?.epoch }));
+}
+
 console.log(`\nfence_merge_complete_commit: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
