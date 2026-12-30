@@ -358,7 +358,7 @@ async function scene(name, { wExtra = {}, rExtra = {}, kill = false } = {}) {
   S.fab.tap = (j) => { if (j.type === 'pubsub:deliver' && j.payload?.snap) frames.push({ from: j.payload.from, to: j.to, snap: j.payload.snap, n: (j.payload.msgs || []).length }); return j; };
   await R.am._sendSubscribe(topic); await S.fab.settle();
   const live = await S.stamp(S.W, 20);                                                  // a live message comes down through the child, under W's generation
-  check('a live message reaches R through the CHILD, naming W: the attachment record is unchanged (no nonce) and a catch-up OPENS all the same', of(live) === 1 && !!R.am._catchUp.get(topic) && R.am._attach.get(topic)?.from === idHex(S.lId) && R.am._attach.get(topic)?.gen?.root === idHex(S.lId), JSON.stringify({ cu: !!R.am._catchUp.get(topic), from: R.am._attach.get(topic)?.from?.slice(0, 6) }));
+  check('R, still under the CHILD, has a catch-up open for W (since r22 its own renewal is answered when its parent\'s root changed; before, a live frame naming W opened it)', of(live) === 1 && !!R.am._catchUp.get(topic) && R.am._attach.get(topic)?.from === idHex(S.lId) && R.am._catchUp.get(topic).root === idHex(S.wId), JSON.stringify({ cu: !!R.am._catchUp.get(topic), from: R.am._attach.get(topic)?.from?.slice(0, 6) }));
   R.am._catchUpTick(S.fab.clock); await S.fab.settle();
   S.fab.tap = null;
   const cutBy = new Set(frames.filter((f) => Number.isInteger(f.snap.part)).map((f) => f.from));
@@ -647,7 +647,7 @@ async function relayOnlyScene(name) {
   check('the reader below recovers ONCE: 1 and 3 once each, one catch-up started and completed', of(x1) === 1 && of(x3) === 1 && R.am._catchUpStats.started === 1 && R.am._catchUpStats.completed === 1, JSON.stringify({ n1: of(x1), n3: of(x3), stats: R.am._catchUpStats }));
 }
 
-{ // rule 3 is a BEST-EFFORT push: one frame, once. A quiet reader that misses it has no bounded recovery.
+{ // rule 3 is a BEST-EFFORT push: one frame, once. Its loss is covered by the reader's next RENEWAL (r22), not by the push.
   console.log('\n— the one frame that names the confirmed generation is lost');
   const { S, topic, C, R, of, x1, x3 } = await relayOnlyScene('reader-catch-up-push-lost');
   let dropped = 0;
@@ -655,13 +655,61 @@ async function relayOnlyScene(name) {
   C.am._catchUpTick(S.fab.clock); await S.fab.settle();
   S.fab.tap = null;
   check('(setup) C revalidated and names W; the ONE frame it sent R was lost', C.am._attach.get(topic).gen.root === idHex(S.wId) && dropped === 1, String(dropped));
-  // time passes with NO frame to R: ticks at R, renewals from R (unanswered: nothing new, echo off)
-  for (let i = 0; i < 6; i++) { S.fab.clock += CATCHUP_RETRY_MS; R.am._catchUpTick(S.fab.clock); await R.am._sendSubscribe(topic); await S.fab.settle(); }
-  check('THE LIMIT: with no further frame, R is NOT told and does NOT recover, however long it waits', !R.am._catchUp.has(topic) && R.am._catchUpStats.started === 0 && of(x1) === 0 && of(x3) === 0, JSON.stringify({ started: R.am._catchUpStats.started, n1: of(x1) }));
-  // the next frame of any kind from C names the confirmed generation
-  const live = await S.stamp(S.W, 20);
+  // ticks alone, with NO renewal and no frame: nothing can tell R
+  for (let i = 0; i < 6; i++) { S.fab.clock += CATCHUP_RETRY_MS; R.am._catchUpTick(S.fab.clock); await S.fab.settle(); }
+  check('the push is NOT re-sent: with no renewal and no frame, R is not told, however long it waits', !R.am._catchUp.has(topic) && R.am._catchUpStats.started === 0 && of(x1) === 0 && of(x3) === 0, JSON.stringify({ started: R.am._catchUpStats.started, n1: of(x1) }));
+  // R's next ordinary renewal is what recovers it (r22): bounded by the renewal interval
+  await R.am._sendSubscribe(topic); await S.fab.settle();
   R.am._catchUpTick(S.fab.clock); await S.fab.settle();
-  check('the NEXT frame C sends names W: R is told then, and recovers 1 and 3 once each', of(live) === 1 && of(x1) === 1 && of(x3) === 1 && R.am._catchUpStats.completed === 1, JSON.stringify({ live: of(live), n1: of(x1), n3: of(x3) }));
+  check('R\'s next RENEWAL recovers it, on a quiet topic: 1 and 3 once each, one catch-up', of(x1) === 1 && of(x3) === 1 && R.am._catchUpStats.started === 1 && R.am._catchUpStats.completed === 1, JSON.stringify({ n1: of(x1), n3: of(x3), stats: R.am._catchUpStats }));
+}
+
+// ── r22 (Aster 253ce050): RECOVERY ON RENEWAL ─────────────────────────
+
+{ // the push is lost AND the first renewal's answer is lost, on a quiet topic
+  console.log('\n— recovery on renewal: lost push, lost first answer, quiet topic');
+  const { S, topic, C, R, rows, of, x1, x2, x3 } = await relayOnlyScene('reader-catch-up-renewal');
+  let pushDropped = 0;
+  S.fab.tap = (j) => { if (j.type === 'pubsub:deliver' && j.meta?.targetId === R.id && !j.payload?.attach && (j.payload?.msgs || []).length === 0) { pushDropped++; return null; } return j; };
+  C.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('(setup) C names W; the one push to R was lost; R is not told', C.am._attach.get(topic).gen.root === idHex(S.wId) && pushDropped === 1 && !R.am._catchUp.has(topic) && R.am._attach.get(topic).gen.root !== idHex(S.wId));
+  const pubs = S.frames('pubsub:pub').length;
+  // FIRST renewal: R reports the generation it last confirmed; the answer is LOST
+  const subs = []; let answerDropped = 0;
+  S.fab.tap = (j) => {
+    if (j.type === 'pubsub:sub' && j.payload?.subscriberId === idHex(R.id)) subs.push(j.payload);
+    if (j.type === 'pubsub:deliver' && j.meta?.targetId === R.id && j.payload?.attach && answerDropped === 0) { answerDropped++; return null; }
+    return j;
+  };
+  await R.am._sendSubscribe(topic); await S.fab.settle();
+  check('R\'s renewal REPORTS the root it last confirmed (L)', subs.length === 1 && subs[0].genSeen === idHex(S.lId), JSON.stringify(subs.map((p) => String(p.genSeen).slice(0, 6))));
+  check('C answered the mismatch; that answer was lost; R still is not told', answerDropped === 1 && !R.am._catchUp.has(topic) && of(x1) === 0);
+  // SECOND renewal: answered with the current generation and R's nonce
+  const answers = [];
+  S.fab.tap = (j) => { if (j.type === 'pubsub:deliver' && j.meta?.targetId === R.id) answers.push({ attach: j.payload.attach, root: j.payload.gen?.root, n: (j.payload.msgs || []).length, snap: !!j.payload.snap }); if (j.type === 'pubsub:sub' && j.payload?.subscriberId === idHex(R.id)) subs.push(j.payload); return j; };
+  await R.am._sendSubscribe(topic); await S.fab.settle();
+  const nonce2 = subs[1]?.attach;
+  check('the SECOND renewal is answered: the current generation, R\'s own nonce, no rows', answers.length === 1 && answers[0].root === idHex(S.wId) && answers[0].attach === nonce2 && typeof nonce2 === 'string' && answers[0].n === 0, JSON.stringify(answers));
+  check('R\'s attachment names W by that nonce-bearing answer, and ONE catch-up opened', R.am._attach.get(topic).gen.root === idHex(S.wId) && R.am._catchUpStats.started === 1 && !!R.am._catchUp.get(topic));
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('one catch-up: 1 and 3 once each, 2 not again, completed 1', of(x1) === 1 && of(x3) === 1 && of(x2) === 1 && R.am._catchUpStats.completed === 1 && R.am._catchUpStats.started === 1 && rows.length === 3, JSON.stringify({ rows: rows.length, stats: R.am._catchUpStats }));
+  // ONCE CURRENT: renewals report W, and are not answered
+  answers.length = 0; const n0 = subs.length;
+  for (let i = 0; i < 3; i++) { await R.am._sendSubscribe(topic); await S.fab.settle(); }
+  check('once current: three more renewals report W and get NO reply; no row repeats', subs.length === n0 + 3 && subs.slice(n0).every((p) => p.genSeen === idHex(S.wId)) && answers.length === 0 && rows.length === 3, JSON.stringify({ answers: answers.length, seen: subs.slice(n0).map((p) => String(p.genSeen).slice(0, 6)) }));
+  check('and the topic stayed quiet throughout: no publish frame after the merge', S.frames('pubsub:pub').length === pubs);
+  S.fab.tap = null;
+}
+
+{ // a renewal that reports the CURRENT generation costs nothing, at the root too
+  console.log('\n— a renewal that is current');
+  const { S, R, topic, tick } = await scene('reader-catch-up-renewal-current');
+  await tick();                                                                         // caught up under W
+  const replies = []; const subs = [];
+  S.fab.tap = (j) => { if (j.type === 'pubsub:deliver' && j.meta?.targetId === R.id) replies.push(j.payload); if (j.type === 'pubsub:sub' && j.payload?.subscriberId === idHex(R.id)) subs.push(j.payload); return j; };
+  for (let i = 0; i < 3; i++) { await R.am._sendSubscribe(topic); await S.fab.settle(); }
+  S.fab.tap = null;
+  check('three renewals at the root, each reporting W: no reply at all', subs.length === 3 && subs.every((p) => p.genSeen === idHex(S.wId)) && replies.length === 0, JSON.stringify({ replies: replies.length }));
 }
 
 console.log(`\nfence_reader_catch_up: ${passed} passed, ${failed} failed`);

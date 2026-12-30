@@ -769,11 +769,14 @@ export const topicStoreMethods = {
   //      root other than the one held before, the relay sends each of its
   //      subscribers ONE empty frame naming the confirmed generation.
   //      That frame is a BEST-EFFORT PUSH (Aster 19ef1423): sent once, not
-  //      repeated, not acknowledged. A reader that misses it is told by the
-  //      next frame the relay sends it, of any kind. A QUIET reader under a
-  //      quiet topic that misses it has NO BOUNDED RECOVERY: nothing reaches
-  //      it until something is published or its attachment changes. Fenced
-  //      in fence_reader_catch_up ("the one frame ... is lost").
+  //      repeated, not acknowledged, and NEVER taken as received.
+  //   4. What covers its loss is RECOVERY ON RENEWAL (r22, Aster 253ce050):
+  //      every SUB reports the root its sender last confirmed (`genSeen`),
+  //      and a parent whose generation names another root answers that
+  //      renewal with the current generation and the nonce. So a reader that
+  //      missed the push is told at its next renewal, quiet topic or not; a
+  //      lost answer is covered by the renewal after it. A reader that is
+  //      current gets no reply.
   _revalidateOnData(role, topicBig, gen, fromHex) {
     if (!role || role.isRoot || !gen || !gen.root) return;
     if (this._catchUp.has(topicBig) || this._revalidate.has(topicBig)) return;      // a catch-up's own request is answered with a nonce too

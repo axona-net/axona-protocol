@@ -1888,7 +1888,11 @@ export class AxonaManager {
         a.attempts.set(nonce, a.seq);
         while (a.attempts.size > this._attachWindow) a.attempts.delete(a.attempts.keys().next().value);   // the oldest attempt falls off
         this._attach.set(topicBig, a);
-        decl = { attach: nonce };
+        // r22 (Aster 253ce050): RECOVERY ON RENEWAL. The SUB reports the root this
+        // node last CONFIRMED by a nonce-bearing answer. A parent whose current
+        // generation names another root answers with this nonce even when nothing
+        // is new; one that agrees answers nothing, as before.
+        decl = { attach: nonce, ...(a.gen && typeof a.gen.root === 'string' ? { genSeen: a.gen.root } : {}) };
       }
     }
     if (this._topicLifetime && role && !role.isRoot && !sub && !this._hostedTopics.has(topicBig)) {

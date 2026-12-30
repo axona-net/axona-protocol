@@ -403,7 +403,8 @@ export const wireHandlersMethods = {
       if (sent !== false) this._log('info', 'split-union-pull', { topic: idHex(topicBig).slice(0, 12), from: subHex.slice(0, 12), policy: 'SPLIT_UNION', lw: payload.lw, myLw: this._lowWater(role) });
     }
     this._accept(role, subHex, since, !!payload.latest, seat, typeof payload.attach === 'string' ? payload.attach : null, payload.unpinned === true,
-      (typeof payload.snap === 'string' && /^[0-9a-f]{16}$/.test(payload.snap)) ? payload.snap : null, payload.revalidate === true);
+      (typeof payload.snap === 'string' && /^[0-9a-f]{16}$/.test(payload.snap)) ? payload.snap : null, payload.revalidate === true,
+      (typeof payload.genSeen === 'string' && isHexId(lc(payload.genSeen))) ? lc(payload.genSeen) : null);
     return 'consumed';
   },
 
@@ -457,7 +458,7 @@ export const wireHandlersMethods = {
     }
     return true;
   },
-  _accept(role, subHex, since, latest = false, seat = null, attach = null, unpinned = false, snap = null, revalidate = false) {
+  _accept(role, subHex, since, latest = false, seat = null, attach = null, unpinned = false, snap = null, revalidate = false, genSeen = null) {
     // v0.10: a snapshot request is served whole and numbered, or not as a
     // snapshot at all. Over the budget the SUB is still a renewal: it is
     // answered with no bodies and ONE small frame that says "later", so the
@@ -491,7 +492,14 @@ export const wireHandlersMethods = {
       // its attachment is answered with its nonce even when there is nothing
       // new to send. One empty frame. Without it a relay with no new rows never
       // learns that its parent's root changed (attachEcho is off by default).
-      const echo = (this._attachEcho && (!!attach || unpinned)) || (revalidate && !!attach);
+      // r22 (Aster 253ce050): RECOVERY ON RENEWAL. The subscriber reports the root
+      // it last confirmed. If that is not the root this node's generation names
+      // NOW, the renewal is answered with the current generation and the nonce.
+      // The one-shot push (r18) is never taken as received: this is what covers
+      // its loss. A subscriber that is current gets no reply, as before.
+      const genNow = (this._topicLifetime && attach && genSeen) ? this._genCarried(role) : null;
+      const stale = !!(genNow && typeof genNow.root === 'string' && lc(genNow.root) !== genSeen);
+      const echo = (this._attachEcho && (!!attach || unpinned)) || (revalidate && !!attach) || stale;
       this._replayTo(role, subHex, since, echo || !!snapId, latest, attach, snapId, snapBusy);
       return;
     }
