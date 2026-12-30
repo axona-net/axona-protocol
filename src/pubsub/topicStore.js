@@ -644,6 +644,7 @@ export const topicStoreMethods = {
     this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, frozen: cu.frozen, why: 'server-unnumbered' });
   },
   _catchUpTick(now) {
+    this._revalidateTick(now);
     for (const [topicBig, cu] of this._catchUp) {
       if (!this.mySubscriptions.has(topicBig)) { this._catchUp.delete(topicBig); this._catchUpRoot.delete(topicBig); this._catchUpHintAt.delete(topicBig); continue; }   // no longer a reader: nothing to catch up
       // r17: INCOMPLETE does not wait on an attachment answer that may never
@@ -752,6 +753,65 @@ export const topicStoreMethods = {
       const g = this._topicLifetime ? this._genCarried(role) : null;
       this._route(idBig(v.to), T.DELIVER, { topicId: idHex(topicBig), from: idHex(this.nodeId), msgs: [], ...(g ? { gen: g } : {}), snap: { id, legacy: true } });
     }
+  },
+
+  // ── r18: a RELAY ROLE revalidates its own attachment (Aster 3481ccc3, Orion 36b7670e) ──
+  // A relay carries its OWN attachment's generation down to its readers. A
+  // relay that reads nothing has no catch-up of its own to re-attach it, and a
+  // renewal with nothing new is not answered, so it went on naming the old
+  // root for ever. The rule:
+  //   1. Data from the attached parent naming another root is a PROMPT, not a
+  //      fact. It changes no attachment. At most one per topic per
+  //      CATCHUP_HINT_MIN_MS.
+  //   2. The relay asks its parent, with a nonce, to answer even when nothing
+  //      is new. A bounded number of times.
+  //   3. Only the nonce-bearing answer moves the attachment. When it names a
+  //      root other than the one held before, the relay sends each of its
+  //      subscribers ONE empty frame naming the confirmed generation.
+  _revalidateOnData(role, topicBig, gen, fromHex) {
+    if (!role || role.isRoot || !gen || !gen.root) return;
+    if (this._catchUp.has(topicBig) || this._revalidate.has(topicBig)) return;      // a catch-up's own request is answered with a nonce too
+    const a = this._attach.get(topicBig);
+    if (!a || !a.gen || a.from !== fromHex || a.gen.root === gen.root) return;
+    const now = this._now();
+    const last = this._revalidateHintAt.get(topicBig);
+    if (last !== undefined && now - last < CATCHUP_HINT_MIN_MS) { this._catchUpStats.hintsHeld++; return; }
+    this._revalidateHintAt.set(topicBig, now);
+    this._revalidate.set(topicBig, { state: 'waiting', dueAt: now + this._catchUpDelayDraw(), attempts: 0, askedAt: 0, ask: false });
+    this._catchUpStats.revalidations++;
+    this._log('info', 'relay-revalidate-start', { topic: idHex(topicBig).slice(0, 12) });
+  },
+  _revalidateTakeAsk(topicBig) {
+    const rv = this._revalidate.get(topicBig);
+    if (!rv || !rv.ask) return false;
+    rv.ask = false;
+    return true;
+  },
+  _revalidateTick(now) {
+    for (const [topicBig, rv] of this._revalidate) {
+      const role = this.axonRoles.get(topicBig);
+      if (!role || role.isRoot) { this._revalidate.delete(topicBig); continue; }
+      if (rv.state === 'waiting' && now >= rv.dueAt) {
+        rv.state = 'asked'; rv.askedAt = now; rv.attempts++; rv.ask = true;
+        this._sendSubscribe(topicBig);
+        if (rv.ask) rv.ask = false;
+      } else if (rv.state === 'asked' && now - rv.askedAt >= CATCHUP_WAIT_MS * (2 ** (rv.attempts - 1))) {
+        if (rv.attempts >= CATCHUP_MAX_ATTEMPTS) {
+          this._revalidate.delete(topicBig);
+          this._log('warn', 'relay-revalidate-failed', { topic: idHex(topicBig).slice(0, 12), attempts: rv.attempts });
+        } else { rv.state = 'waiting'; rv.dueAt = now + this._catchUpDelayDraw(); }
+      }
+    }
+  },
+  // Called at an ACCEPTED, nonce-bearing deliver, after the attachment moved.
+  _revalidateSettled(role, topicBig, rootWas, gen) {
+    this._revalidate.delete(topicBig);
+    if (!role || role.isRoot || !gen || !rootWas || rootWas === gen.root) return;
+    let n = 0;
+    for (const subHex of role.subscribers.keys()) {
+      try { this._route(idBig(subHex), T.DELIVER, { topicId: idHex(topicBig), from: idHex(this.nodeId), msgs: [], gen: { ...gen } }); n++; } catch { /* best-effort: the next frame names it too */ }
+    }
+    this._log('info', 'relay-generation-passed-down', { topic: idHex(topicBig).slice(0, 12), to: n });
   },
 };
 

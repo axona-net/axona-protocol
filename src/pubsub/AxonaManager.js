@@ -449,7 +449,9 @@ export class AxonaManager {
     this._catchUpDelay       = (Array.isArray(catchUpDelayMs) && catchUpDelayMs.length === 2) ? catchUpDelayMs : [CATCHUP_DELAY_MIN_MS, CATCHUP_DELAY_MAX_MS];
     this._catchUpRoot        = new Map();              // topicIdBig -> the root this reader last caught up to (or closed on)
     this._catchUp            = new Map();              // topicIdBig -> the open catch-up (internal; never shown to an application)
-    this._catchUpStats       = { started: 0, completed: 0, failed: 0, hintsHeld: 0 };
+    this._catchUpStats       = { started: 0, completed: 0, failed: 0, hintsHeld: 0, revalidations: 0 };
+    this._revalidate         = new Map();              // topicIdBig -> a relay role's open revalidation of its own attachment (r18)
+    this._revalidateHintAt   = new Map();
     this._catchUpHintAt      = new Map();              // topicIdBig -> when this reader last acted on an unconfirmed parent hint
     this._snapStats          = { served: 0, deferred: 0, bytes: 0, overshootMax: 0, proxied: 0 };   // a server's side of it; overshootMax = the most one window sent above its byte bound
     // 6b SUCCESSOR GATE (successorGate.js): an 'app' process holding a root
@@ -1883,6 +1885,7 @@ export class AxonaManager {
       if (role.subscribers.size > 0) decl = { ...decl, demand: this._roleDemand(role) };
       else if (role.backupOf !== null || this._backupTopics.has(topicBig)) decl = { ...decl, standby: true, ...(role.standbyGen ? { gen: { ...role.standbyGen } } : {}) };
     }
+    const revalAsk = this._revalidateTakeAsk(topicBig);
     const snapAsk = this._catchUpTakeAsk(topicBig, decl.attach || null) || this._snapProxyTakeAsk(topicBig, decl.attach || null);   // this node's own request, or one it passes up for a reader; remembers the nonce it left under
     const sent = this._send(T.SUB, {
       topicId: idHex(topicBig), via, subscriberId: idHex(this.nodeId), ...decl,
@@ -1891,7 +1894,8 @@ export class AxonaManager {
       // state as its child — a child's ordinary since is its own high water, and
       // the winner's older unique history sits below it. One shot, then ordinary.
       since: (role?.merge?.completing?.sinceAll || snapAsk) ? 0 : this._sinceFor(topicBig),
-      ...(snapAsk ? { snap: snapAsk } : {}),   // v0.10: a numbered snapshot of what the root retains, asked ONCE per attempt
+      ...(snapAsk ? { snap: snapAsk } : {}),
+      ...(revalAsk ? { revalidate: true } : {}),   // r18: answer with my nonce even when nothing is new   // v0.10: a numbered snapshot of what the root retains, asked ONCE per attempt
       hw: role ? this._highWater(role) : 0,   // a cache-bearing relay advertises its history (§6)
       lw: role ? this._lowWater(role) : 0,    // …and its OLDEST stamp, so a root missing the pre-transition half pulls it
       latest,

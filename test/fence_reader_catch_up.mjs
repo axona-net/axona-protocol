@@ -543,5 +543,68 @@ const holdSnaps = (S, R, held) => (j) => { if (j.type === 'pubsub:deliver' && j.
   check('and FIRST served the numbered snapshot ITSELF: every part from W, all of 1, 2 and 3', parts.length >= 1 && parts.every((j) => j.payload.from === idHex(S.wId) && Number.isInteger(j.payload.snap.part) && j.payload.snap.hw === S.W.am._highWater(S.wRole)) && [x1, x2, x3].every((id) => bodies.includes(id)) && S.W.am._snapStats.served === 1, JSON.stringify({ parts: parts.length, bodies: bodies.length }));
 }
 
+// ── r18 (Aster 3481ccc3, Orion 36b7670e) ──────────────────────────────
+
+{ // W <- L <- C <- R, C RELAY-ONLY, echo off (the default), NO new writes
+  console.log('\n— a relay-only child, and no new writes');
+  const S = await splitScene('reader-catch-up-relayonly', { wOpts: { ...TL }, lOpts: { ...TL, maxDirect: 2 } });
+  const topic = S.Lt.topicId;
+  const x1 = await S.stamp(S.W, 1), x3 = await S.stamp(S.W, 3), x2 = await S.stamp(S.Ln, 2);
+  const nodes = []; for (let i = 0; i < 4; i++) nodes.push(S.fab.addNode(await farId(S), { ...TL }));
+  const rowsOf = new Map();
+  for (const n of nodes) { const rows = []; rowsOf.set(n, rows); n.am.onPubsubDelivery((t, json, msgId) => rows.push(msgId)); n.am._upstream.set(topic, [idHex(S.lId)]); n.am._lastSeenTsByTopic.set(topic, 0); n.am.pubsubSubscribe(topic); await S.fab.settle(); }
+  const C = nodes.find((n) => n.am.axonRoles.get(topic) && !n.am.axonRoles.get(topic).isRoot);
+  const R = C && nodes.find((n) => n !== C && (n.am._upstream.get(topic) || [])[0] === idHex(C.id));
+  const rows = rowsOf.get(R); const of = (id) => rows.filter((m) => m === id).length;
+  C.am.mySubscriptions.delete(topic);                                                   // C stops reading: it only relays
+  const cRole = C.am.axonRoles.get(topic);
+  check('(setup) L <- C <- R; C is RELAY-ONLY (a role, no subscription); echo is off at every node', !!C && !!R && !C.am.mySubscriptions.has(topic) && cRole.subscribers.has(idHex(R.id)) && [S.W, S.Ln, C, R].every((n) => !n.am._attachEcho));
+  const oldGen = { ...C.am._attach.get(topic).gen };
+  for (const n of nodes) if (n !== C) n.alive = false;                                  // R is away for the merge; C stays up
+  await S.trigger();
+  for (const n of nodes) n.alive = true;
+  check('(setup) merged. C was told of W on data frames, and still carries L\'s generation down; R missed 1 and 3', S.lRole.isRoot === false && C.am._genCarried(cRole)?.root === idHex(S.lId) && of(x1) === 0 && of(x3) === 0 && of(x2) === 1, JSON.stringify({ gen: C.am._genCarried(cRole)?.root?.slice(0, 6), n1: of(x1) }));
+  check('C is scheduled to REVALIDATE its attachment, once', C.am._revalidate?.get(topic)?.state === 'waiting' && C.am._catchUpStats.revalidations === 1, JSON.stringify(C.am._revalidate?.get(topic) || null));
+  const pubs = S.frames('pubsub:pub').length;
+  const seen = [];
+  S.fab.tap = (j) => { if (j.type === 'pubsub:sub' && j.payload?.revalidate) seen.push('ask'); if (j.type === 'pubsub:deliver' && j.meta?.targetId === C.id && j.payload?.attach && !j.payload.snap) seen.push('answer:' + (j.payload.msgs || []).length); return j; };
+  // ordinary ticks, nothing else: C, then R
+  C.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('C asked with a nonce and "answer me even with nothing new"; L answered with a nonce and NO rows', seen.join(',') === 'ask,answer:0', seen.join(','));
+  check('C\'s attachment now names W, by a nonce-bearing answer; the revalidation is closed', C.am._attach.get(topic).gen.root === idHex(S.wId) && C.am._genCarried(cRole).root === idHex(S.wId) && !C.am._revalidate.has(topic));
+  check('C passed the CONFIRMED generation down: R, told by its parent, has a catch-up open', !!R.am._catchUp.get(topic), JSON.stringify({ cu: !!R.am._catchUp.get(topic) }));
+  S.fab.tap = null;
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('R AUTOMATICALLY recovers the rows it missed: 1 and 3 once each, cut by the ROOT', !R.am._catchUp.has(topic) && of(x1) === 1 && of(x3) === 1 && of(x2) === 1 && S.W.am._snapStats.served === 1 && C.am._snapStats.served === 0 && S.Ln.am._snapStats.served === 0, JSON.stringify({ n1: of(x1), n3: of(x3), state: R.am._catchUp.get(topic)?.state, w: S.W.am._snapStats.served }));
+  check('with NO new write anywhere', S.frames('pubsub:pub').length === pubs);
+  // a DELAYED frame of the former generation, at C and at R
+  const before = { rows: rows.length, cRoot: C.am._attach.get(topic).gen.root, rRoot: R.am._catchUpRoot.get(topic), reval: C.am._catchUpStats.revalidations, started: R.am._catchUpStats.started };
+  const meta = (n) => ({ targetId: n.id, isTerminal: true, hopCount: 1, fromId: idHex(S.lId) });
+  await C.handlers.get('pubsub:deliver')({ topicId: idHex(topic), from: idHex(S.lId), msgs: [], gen: { ...oldGen } }, meta(C)); await S.fab.settle();
+  await R.handlers.get('pubsub:deliver')({ topicId: idHex(topic), from: idHex(C.id), msgs: [], gen: { ...oldGen } }, meta(R)); await S.fab.settle();
+  C.am._catchUpTick(S.fab.clock); R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('a DELAYED frame of the former generation rolls nothing back: C and R still name W, no row lost or repeated', C.am._attach.get(topic).gen.root === before.cRoot && C.am._genCarried(cRole).root === idHex(S.wId) && R.am._catchUpRoot.get(topic) === before.rRoot && rows.length === before.rows, JSON.stringify({ c: C.am._attach.get(topic).gen.root.slice(0, 6), rows: rows.length }));
+  check('and inside the budget it starts no second revalidation and no second catch-up', C.am._catchUpStats.revalidations === before.reval && R.am._catchUpStats.started === before.started && !C.am._revalidate.has(topic) && !R.am._catchUp.has(topic), JSON.stringify({ reval: C.am._catchUpStats.revalidations, started: R.am._catchUpStats.started }));
+}
+
+{ // the revalidation's answer is LOST: bounded retries, then it gives up and says so
+  console.log('\n— the revalidation is not answered');
+  const S = await splitScene('reader-catch-up-reval-lost', { wOpts: { ...TL }, lOpts: { ...TL, maxDirect: 2 } });
+  const topic = S.Lt.topicId;
+  await S.stamp(S.W, 1); await S.stamp(S.Ln, 2);
+  const nodes = []; for (let i = 0; i < 4; i++) nodes.push(S.fab.addNode(await farId(S), { ...TL }));
+  for (const n of nodes) { n.am._upstream.set(topic, [idHex(S.lId)]); n.am._lastSeenTsByTopic.set(topic, 0); n.am.pubsubSubscribe(topic); await S.fab.settle(); }
+  const C = nodes.find((n) => n.am.axonRoles.get(topic) && !n.am.axonRoles.get(topic).isRoot);
+  C.am.mySubscriptions.delete(topic);
+  for (const n of nodes) if (n !== C) n.alive = false;
+  await S.trigger();
+  let asks = 0;
+  S.fab.tap = (j) => { if (j.type === 'pubsub:sub' && j.payload?.revalidate) { asks++; return null; } return j; };
+  for (let i = 0; i < CATCHUP_MAX_ATTEMPTS * 2 + 4; i++) { C.am._catchUpTick(S.fab.clock); await S.fab.settle(); S.fab.clock += CATCHUP_WAIT_MS * 16; }
+  S.fab.tap = null;
+  const warns = C.logs.filter((l) => l.ev === 'pubsub:relay-revalidate-failed');
+  check(`it asked ${CATCHUP_MAX_ATTEMPTS} times and stopped: one warn, the record gone, the attachment unchanged`, asks === CATCHUP_MAX_ATTEMPTS && warns.length === 1 && warns[0].lvl === 'warn' && !C.am._revalidate.has(topic) && C.am._attach.get(topic).gen.root === idHex(S.lId), JSON.stringify({ asks, warns: warns.length }));
+}
+
 console.log(`\nfence_reader_catch_up: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

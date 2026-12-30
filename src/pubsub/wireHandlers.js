@@ -403,7 +403,7 @@ export const wireHandlersMethods = {
       if (sent !== false) this._log('info', 'split-union-pull', { topic: idHex(topicBig).slice(0, 12), from: subHex.slice(0, 12), policy: 'SPLIT_UNION', lw: payload.lw, myLw: this._lowWater(role) });
     }
     this._accept(role, subHex, since, !!payload.latest, seat, typeof payload.attach === 'string' ? payload.attach : null, payload.unpinned === true,
-      (typeof payload.snap === 'string' && /^[0-9a-f]{16}$/.test(payload.snap)) ? payload.snap : null);
+      (typeof payload.snap === 'string' && /^[0-9a-f]{16}$/.test(payload.snap)) ? payload.snap : null, payload.revalidate === true);
     return 'consumed';
   },
 
@@ -457,7 +457,7 @@ export const wireHandlersMethods = {
     }
     return true;
   },
-  _accept(role, subHex, since, latest = false, seat = null, attach = null, unpinned = false, snap = null) {
+  _accept(role, subHex, since, latest = false, seat = null, attach = null, unpinned = false, snap = null, revalidate = false) {
     // v0.10: a snapshot request is served whole and numbered, or not as a
     // snapshot at all. Over the budget the SUB is still a renewal: it is
     // answered with no bodies and ONE small frame that says "later", so the
@@ -487,7 +487,11 @@ export const wireHandlersMethods = {
       if (stampsDemand) role.lastDemandAt = this._now();
       // 3d: an attach-bearing or unpinned renewal is always answered, so the
       // subscriber re-pins to the node actually serving it.
-      const echo = this._attachEcho && (!!attach || unpinned);
+      // r18 (Aster 3481ccc3, Orion 36b7670e): a seated node that asks to REVALIDATE
+      // its attachment is answered with its nonce even when there is nothing
+      // new to send. One empty frame. Without it a relay with no new rows never
+      // learns that its parent's root changed (attachEcho is off by default).
+      const echo = (this._attachEcho && (!!attach || unpinned)) || (revalidate && !!attach);
       this._replayTo(role, subHex, since, echo || !!snapId, latest, attach, snapId, snapBusy);
       return;
     }
@@ -1655,7 +1659,9 @@ export const wireHandlersMethods = {
         if (v === 'commit') a.committed = k;                               // this attempt's selection is committed; older replies are data only
         const changed = !a.gen || a.gen.root !== g.root || (a.gen.epoch | 0) !== (g.epoch | 0) || a.from !== fromHex;
         this._catchUpOnAttach(topicBig, a.gen, g, v);                       // v0.10: read the PREVIOUS generation before it is overwritten; a pure reader too
+        const rootWas = a.gen ? a.gen.root : null;
         a.gen = g; a.from = fromHex;
+        this._revalidateSettled(role, topicBig, rootWas, g);                // r18: a nonce-bearing answer closes a revalidation; a CONFIRMED new root is passed down
         this._attach.set(topicBig, a);
         if (role && !role.isRoot) {
           if (changed || role.upstreamHeldFrom !== fromHex) { role.upstreamHeld = new Set(); role.upstreamHeldFrom = fromHex; }
@@ -1663,6 +1669,7 @@ export const wireHandlersMethods = {
         }
       } else {
         this._catchUpOnData(topicBig, g, fromHex);                           // r16: the attached parent names another root; ask, change no attachment
+        this._revalidateOnData(role, topicBig, g, fromHex);                  // r18: a relay role does the same for its own attachment
         this._log('info', 'deliver-attachment-ignored', { topic: idHex(topicBig).slice(0, 12), from: fromHex.slice(0, 10), gen: g.root.slice(0, 10), epoch: g.epoch, nonce: typeof payload.attach === 'string', k, reader: this.mySubscriptions.has(topicBig) });
       }
     }
