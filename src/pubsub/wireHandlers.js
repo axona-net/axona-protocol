@@ -387,7 +387,7 @@ export const wireHandlersMethods = {
     this._noteProbeEvidence(role, subHex, payload);   // 3a: who this SUB says holds history (holderProbe only)
     // 3B-4 / 3B-4a (Orion 620dbf95): a role created only to stage seats no one,
     // whatever the SUB's shape. A completed round has already promoted it.
-    if (role.staging?.created && !role.isRoot) return 'consumed';
+    if ((role.staging?.created && !role.isRoot) || role.notReady) return 'consumed';   // r12: a promoted round whose install was withheld seats no one and replays nothing
     // 6c: a standing lease (standingLease only). After the staging return, so a
     // stager is not leased by an uncompleted SUB and a completing SUB is noted
     // on the promoted root (6C-3, Orion d8fe2183).

@@ -55,8 +55,9 @@ export const rootElectionMethods = {
   _emitRootBeacons(only = null) {
     if (typeof this.dht.neighbors !== 'function') return;
     const rooted = [];
-    if (only) { for (const t of only) { const r = this.axonRoles.get(t); if (r && r.isRoot && !r.dismantling) rooted.push(t); } }
-    else for (const [t, r] of this.axonRoles) if (r.isRoot && !r.dismantling) rooted.push(t);   // a dismantling root advertises nothing (Topic Lifetime 4.5)
+    // r12: a root promoted inside a merge round whose batch is not in yet (notReady) advertises nothing either.
+    if (only) { for (const t of only) { const r = this.axonRoles.get(t); if (r && r.isRoot && !r.dismantling && !r.notReady) rooted.push(t); } }
+    else for (const [t, r] of this.axonRoles) if (r.isRoot && !r.dismantling && !r.notReady) rooted.push(t);   // a dismantling root advertises nothing (Topic Lifetime 4.5)
     if (!rooted.length) return;
     const neigh = (this.dht.neighbors() || []).map(idBig).filter(n => n !== this.nodeId);
     if (!neigh.length) return;
@@ -208,6 +209,7 @@ export const rootElectionMethods = {
   // rate-limited per topic so a flapping promotion can't storm the basin.
   _announceRoot(topicBig) {
     if (typeof this.dht.neighbors !== 'function') return;
+    if (this.axonRoles.get(topicBig)?.notReady) return;                  // r12: not ready, not announced (and the rate limit is not spent)
     const now = this._now();
     if (!this._lastAnnounce) this._lastAnnounce = new Map();
     if (now - (this._lastAnnounce.get(topicBig) || 0) < BEACON_MS / 2) return;

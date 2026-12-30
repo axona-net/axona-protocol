@@ -24,7 +24,7 @@
 // =====================================================================
 import { splitScene, realTopic, Fabric, freshId, idHex, author } from './lib/mergeFixture.mjs';
 import { buildEnvelope } from '../src/pubsub/envelope.js';
-import { ROOT_VERIFY_FIRST_MS, T as PT } from '../src/pubsub/constants.js';
+import { ROOT_VERIFY_FIRST_MS, MERGE_RETENTION_MS, T as PT } from '../src/pubsub/constants.js';
 
 let passed = 0, failed = 0;
 const check = (label, ok, extra = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + extra}`); ok ? passed++ : failed++; };
@@ -187,6 +187,54 @@ const completes = async (S, tag, x7, x8, l, fan, subJob) => {
   const sent = closedSent(S.W);
   check('G L\'s SAME merge-bearing SUB again, after the promotion raised W\'s epoch: it still matches, ONE close', sent.length === 1 && evs(S.W).includes('merge-complete'), JSON.stringify({ sent: sent.length, stale: evs(S.W).filter((x) => x === 'merge-stale').length }));
   check('G the close carries the epoch the round was agreed at, and L accepts it', sent.length === 1 && (sent[0].payload.winnerEpoch | 0) < (w.epoch | 0) && evs(S.L).includes('merge-closed') && !S.lRole.merge?.completing, JSON.stringify({ closed: sent[0]?.payload?.winnerEpoch, epoch: w?.epoch }));
+}
+
+// r12 (Aster 974e3516): PROMOTED IS NOT READY. A staged W that took the root and whose install is withheld is
+// root inside and nothing outside: no beacon (immediate or periodic), no seat, no replay, no stamp, until the
+// batch is in. The matching SUB at the agreed epoch still completes it. Left alone, it recovers by itself.
+const beaconsOf = (n, topicHex) => n.routed.filter((r) => r.type === 'pubsub:rootbeacon' && (r.payload?.topics || []).includes(topicHex));
+const deliversOf = (n) => n.routed.filter((r) => r.type === 'pubsub:deliver');
+for (const mode of ['retry', 'abandon']) {
+  const S = await stagedScene('complete-commit-h-' + mode);
+  delete S.W.am._announceRoot;                                         // the REAL announcement (the scene stubs it)
+  const tHex = idHex(S.Lt.topicId);
+  const ids = [await S.stamp(S.L, 1), await S.stamp(S.L, 2)];
+  let refusals = mode === 'retry' ? 1 : Infinity, subJob = null;
+  const c0 = S.W.am._mergeCommitStaged.bind(S.W.am);
+  S.W.am._mergeCommitStaged = (...a) => { if (refusals > 0) { refusals--; return { ok: false, why: 'test-withheld', msgId: ids[0] }; } return c0(...a); };
+  S.fab.tap = (j) => { if (j.type === 'pubsub:sub' && j.payload?.merge && !subJob) subJob = j; return j; };
+  await S.trigger();
+  const w = S.wr(), tag = `H/${mode}`;
+  check(`${tag} W was promoted inside, the install withheld: NO close`, !!w?.isRoot && evs(S.W).includes('merge-stage-promoted') && closedSent(S.W).length === 0, JSON.stringify({ root: !!w?.isRoot, sent: closedSent(S.W).length }));
+  check(`${tag} NO beacon names the topic and NOTHING was replayed to anyone`, beaconsOf(S.W, tHex).length === 0 && deliversOf(S.W).length === 0, JSON.stringify({ beacons: beaconsOf(S.W, tHex).length, delivers: deliversOf(S.W).length }));
+  S.W.am._emitRootBeacons(); await S.fab.settle();
+  check(`${tag} the PERIODIC beacon leaves the topic out too`, beaconsOf(S.W, tHex).length === 0, String(beaconsOf(S.W, tHex).length));
+  // an ordinary reader and an ordinary write arrive while it is withheld
+  const reader = await freshId();
+  await S.W.handlers.get('pubsub:sub')({ topicId: tHex, subscriberId: idHex(reader), since: 0 }, { targetId: S.W.id, isTerminal: true, hopCount: 1, fromId: idHex(reader) }); await S.fab.settle();
+  const seqBefore = w.seq, nBefore = w.cache.length;
+  { S.fab.clock += 10; const env = await buildEnvelope({ topic: S.Lt.desc, message: { k: 77 }, seq: 77, identity: author, ts: S.fab.clock });
+    await S.W.handlers.get('pubsub:pub')({ topicId: tHex, json: JSON.stringify(env) }, { targetId: S.W.id, isTerminal: true, hopCount: 2, fromId: idHex(S.Lt.publisher) }); await S.fab.settle(); }
+  check(`${tag} it seats no reader and stamps no write`, !w.subscribers.has(idHex(reader)) && w.seq === seqBefore && w.cache.length === nBefore && deliversOf(S.W).length === 0, JSON.stringify({ seated: w.subscribers.has(idHex(reader)), seq: [seqBefore, w.seq], n: [nBefore, w.cache.length] }));
+  if (mode === 'retry') {
+    if (subJob) { await S.W.handlers.get('pubsub:sub')(subJob.payload, subJob.meta); await S.fab.settle(); }
+    check(`${tag} the matching SUB at the agreed epoch: READY, one close, L closed`, closedSent(S.W).length === 1 && evs(S.W).includes('merge-complete') && evs(S.L).includes('merge-closed') && !w.notReady, JSON.stringify({ sent: closedSent(S.W).length, notReady: !!w.notReady }));
+    check(`${tag} and only now is the root announced`, beaconsOf(S.W, tHex).length >= 1, String(beaconsOf(S.W, tHex).length));
+  } else {
+    S.fab.clock += MERGE_RETENTION_MS + 1000; S.W.am._mergeSweep(S.fab.clock); await S.fab.settle();
+    check(`${tag} left alone past the retention bound: the round's record ends and W is an ordinary READY root`, w.sync.openPulls.size === 0 && !w.notReady && !!w.isRoot && evs(S.W).includes('merge-withheld-abandoned'), JSON.stringify({ pulls: w.sync.openPulls.size, notReady: !!w.notReady }));
+    check(`${tag} it holds L's bodies, announces, and never sent a close`, ids.every((id) => w.cacheIds.has(id)) && beaconsOf(S.W, tHex).length >= 1 && closedSent(S.W).length === 0, JSON.stringify({ beacons: beaconsOf(S.W, tHex).length }));
+  }
+}
+{ // E2 — the advisory publish counter does not move on a rolled-back install
+  let before = null, refuse = true, pubs0 = null;
+  const { S, x7, x8 } = await adoptScene('complete-commit-e2', (S, { x7, x8 }) => {
+    pubs0 = S.wRole.publishes;
+    const push0 = S.W.am._cachePush.bind(S.W.am);
+    S.W.am._cachePush = (role, e, cut) => ((refuse && e.msgId === x8 && Number.isFinite(e.holdTs)) ? false : push0(role, e, cut));
+  });
+  check('E2 a rolled-back install leaves role.publishes where it was', S.wRole.publishes === pubs0, JSON.stringify({ before: pubs0, now: S.wRole.publishes }));
+  refuse = false; void before; void x7;
 }
 
 console.log(`\nfence_merge_complete_commit: ${passed} passed, ${failed} failed`);

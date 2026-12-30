@@ -270,6 +270,15 @@ export const mergeMachineMethods = {
           this._mergeReleasePins(role, p, 'retention-expired');
           role.sync.openPulls.delete(corr);
           this._stageEnd(role, corr, 'retention-expired');
+          // r12: BOUNDED RECOVERY. A stager promoted and never completed stops
+          // waiting when its record ends: the staged copies go, and it serves
+          // and is announced as an ordinary root with what it holds. No close
+          // was sent, so L still holds its export and brings it by ordinary sync.
+          if (role.notReady && role.notReady.corr === corr) {
+            role.notReady = null; p.staged = null;
+            this._log('warn', 'merge-withheld-abandoned', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), heldMs: now - p.tS });
+            if (role.isRoot) this._announceRoot(role.topicId);
+          }
           this._log('warn', 'merge-retention-expired', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: p.loser.slice(0, 10), heldMs: now - p.tS });
         } else if (p.state === 'pulling' && now - p.startedAt >= MERGE_TIMEOUT_MS) {
           this._mergeReleasePins(role, p, 'pull-timeout');
@@ -664,6 +673,15 @@ export const mergeMachineMethods = {
   /** 3b: a role created only to stage serves nothing; SUB and PUB go to the incumbent by name. The loser's own merge-bearing SUB passes (it completes the round). */
   _stagingIntercept(topicBig, type, payload) {
     const role = this.axonRoles.get(topicBig);
+    // r12 (Aster 974e3516): PROMOTED IS NOT READY. A stager that took the root
+    // and whose install is withheld seats no one and stamps nothing. Only the
+    // loser's merge-bearing SUB passes: it is the retry that completes the round.
+    // A write stopped here gets no ack; its publisher's flight brings it back.
+    if (role?.notReady) {
+      if (type === T.SUB && payload.merge && lc(payload.subscriberId) === role.notReady.loser) return false;
+      this._log('info', 'merge-not-ready', { topic: idHex(topicBig).slice(0, 12), type, corr: String(role.notReady.corr).slice(0, 8) });
+      return true;
+    }
     const st = role?.staging;
     if (!st || role.isRoot) return false;
     // 3B-1 (Orion 06b0739f): PUB and KILL stop at EVERY staged non-root role;
@@ -703,7 +721,9 @@ export const mergeMachineMethods = {
     role.epoch = Math.max(role.epoch | 0, (p.loserEpoch | 0) + 1);
     this._upstream.delete(role.topicId);
     role.formedAt = this._now(); role.lastVerify = 0;
-    this._announceRoot(role.topicId);
+    // r12: the root is taken INSIDE. It is announced by the caller once the
+    // round's batch is in (readiness), and until then the role is notReady.
+    role.notReady = { corr, loser: p.loser, at: this._now() };
     this._log('info', 'merge-stage-promoted', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), epoch: role.epoch, created: st.created });
     this._noteLoserSuccessor(role, p.loser);   // 6b: the loser served the whole pull (successorGate only)
     return true;
@@ -1332,6 +1352,8 @@ export const mergeMachineMethods = {
     if (inst && inst.ok === false) { this._log('warn', 'merge-complete-withheld', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), why: inst.why, msgId: String(inst.msgId).slice(0, 12) }); return false; }
     this._mergeReleasePins(role, p, 'completed');                 // pinned entries become ordinary custody
     role.sync.openPulls.delete(corr);
+    // r12: READINESS. A stager promoted for this round serves and is announced from here.
+    if (role.notReady && role.notReady.corr === corr) { role.notReady = null; this._announceRoot(role.topicId); }
     for (const m of (inst?.done || [])) { this._fanout(role, m, null); this._deliverToApp(role.topicId, m.json, m.msgId, m.publishTs, m.seq, m.req || null); }   // shown only once the whole batch is in
     this._route(idBig(subHex), T.MERGE_CLOSED, { topicId: idHex(role.topicId), corr, winnerEpoch: closedEpoch });
     this._log('info', 'merge-complete', { topic: idHex(role.topicId).slice(0, 12), corr: corr.slice(0, 8), loser: subHex.slice(0, 10), held: p.held, sent: p.sent, sinceAckMs: this._now() - p.tS });
@@ -1395,7 +1417,7 @@ export const mergeMachineMethods = {
     const cut = this._cutCapture(role);
     if (!this._cutHolds(role, cut)) return { ok: false, why: 'cut', msgId: todo[0].id };
     // INSTALL, keeping what is needed to put everything back.
-    const save = { lastTs: role.lastTs, seq: role.seq, holdBound: role.holdBound };
+    const save = { lastTs: role.lastTs, seq: role.seq, holdBound: role.holdBound, publishes: role.publishes };
     const undo = [];                                                     // [{ id, old, at }] in install order
     const done = [];
     let failed = null;
@@ -1419,7 +1441,7 @@ export const mergeMachineMethods = {
         if (role.cache.length && role.cache[role.cache.length - 1].msgId === id && role.cache[role.cache.length - 1] !== old) this._cacheDrop(role, id);
         if (old) { role.cache.splice(Math.min(at, role.cache.length), 0, old); role.cacheIds.add(id); role.cacheBytes += old.bytes; }
       }
-      role.lastTs = save.lastTs; role.seq = save.seq; role.holdBound = save.holdBound;
+      role.lastTs = save.lastTs; role.seq = save.seq; role.holdBound = save.holdBound; role.publishes = save.publishes;   // the advisory counter counts committed installs
       return { ok: false, ...failed };
     }
     p.staged = null;
