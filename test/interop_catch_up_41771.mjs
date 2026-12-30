@@ -83,5 +83,29 @@ async function scene(name, rootOpts, readerOpts) {
   check('the r14 server cut no snapshot and deferred none', !S.wRole.snapWin && S.logs(S.W, 'snapshot-deferred').length === 0);
 }
 
+{ // C — r18: a relay-only child on this branch under 4.177.1 roots
+  console.log('\n— C: 4.177.1 roots, a relay-only child of this branch');
+  const S = await splitScene('interop-catch-up-C', { wOpts: { ...OLD }, lOpts: { ...OLD, maxDirect: 2 } });
+  const topic = S.Lt.topicId;
+  await S.stamp(S.W, 1); await S.stamp(S.Ln, 2);
+  const nodes = []; for (let i = 0; i < 4; i++) nodes.push(S.fab.addNode(await farId(S), { ...TL, catchUpDelayMs: [0, 0] }));
+  for (const n of nodes) { n.am._upstream.set(topic, [idHex(S.lId)]); n.am._lastSeenTsByTopic.set(topic, 0); n.am.pubsubSubscribe(topic); await S.fab.settle(); }
+  const C = nodes.find((n) => n.am.axonRoles.get(topic) && !n.am.axonRoles.get(topic).isRoot);
+  check('(setup) the 4.177.1 root L promoted a child C of this branch', !!C && S.Ln.am instanceof Old && C.am instanceof New);
+  if (C) {
+    C.am.mySubscriptions.delete(topic);
+    for (const n of nodes) if (n !== C) n.alive = false;
+    await S.trigger();
+    check('(setup) merged; C was prompted to revalidate', S.lRole.isRoot === false && !!C.am._revalidate.get(topic), JSON.stringify({ rv: !!C.am._revalidate.get(topic) }));
+    let asks = 0, answers = 0;
+    S.fab.tap = (j) => { if (j.type === 'pubsub:sub' && j.payload?.revalidate) asks++; if (j.type === 'pubsub:deliver' && j.meta?.targetId === C.id && j.payload?.attach) answers++; return j; };
+    for (let i = 0; i < CATCHUP_MAX_ATTEMPTS * 2 + 4; i++) { C.am._catchUpTick(S.fab.clock); await S.fab.settle(); S.fab.clock += CATCHUP_WAIT_MS * 16; }
+    S.fab.tap = null;
+    const warns = C.logs.filter((l) => l.ev === 'pubsub:relay-revalidate-failed');
+    check(`a 4.177.1 parent does not answer a revalidation: ${CATCHUP_MAX_ATTEMPTS} asks, 0 nonce-bearing answers`, asks === CATCHUP_MAX_ATTEMPTS && answers === 0, JSON.stringify({ asks, answers }));
+    check('the relay STOPS and says so once; its attachment is as 4.177.1 leaves it', warns.length === 1 && !C.am._revalidate.has(topic) && C.am._attach.get(topic).gen.root === idHex(S.lId), JSON.stringify({ warns: warns.length }));
+  }
+}
+
 console.log(`\ninterop_catch_up_41771: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
