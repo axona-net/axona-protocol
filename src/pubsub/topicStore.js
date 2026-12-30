@@ -12,7 +12,7 @@ import {
   ROOT_REPLICAS, BACKUP_EVICT_MS, CACHE_MAX, CACHE_BYTES, MAX_DIRECT,
   DELEGATE_BATCH, MAX_VIA, VIA_HOP_BUDGET, TTL_MS, APP_DEDUP_MAX,
   PENDING_PUB_TTL_MS, PENDING_PUB_MAX_TRIES, COLD_BURST_TRIES,
-  CATCHUP_WAIT_MS, CATCHUP_MAX_ATTEMPTS, CATCHUP_MAX_DEFERS, SNAP_PROXY_TTL_MS, SNAP_PROXY_MAX,
+  CATCHUP_WAIT_MS, CATCHUP_MAX_ATTEMPTS, CATCHUP_MAX_DEFERS, CATCHUP_HINT_MIN_MS, CATCHUP_RETRY_MS, SNAP_PROXY_TTL_MS, SNAP_PROXY_MAX,
   COLD_BURST_INTERVAL_MS, COLD_BURST_SLOW_TRIES, COLD_BURST_SLOW_INTERVAL_MS,
   COLD_PEER_THRESHOLD, FIRST_PUBLISH_RESEND_MS, REPLAY_CHUNK_BYTES,
   FUTURE_TOLERANCE_MS, BEACON_MS, BEACON_TTL_MS, BEACON_SEEN_MS,
@@ -571,26 +571,55 @@ export const topicStoreMethods = {
   // generation on every frame it sends. That is enough to ASK; it changes no
   // attachment. Only the attached parent is heard.
   _catchUpOnData(topicBig, gen, fromHex) {
+    // r17 (Aster 4c464f28): a HINT. It schedules a check and nothing else.
+    //  - While a catch-up is open it is not heard at all: the record in
+    //    flight, its attempts, its deferrals and its parts are untouched. The
+    //    parent names its generation on every frame, so nothing is lost.
+    //  - At most one hint per topic per CATCHUP_HINT_MIN_MS is acted on (the
+    //    reader's own budget): old and new frames interleaved cannot make it
+    //    ask twice.
+    //  - What it opens is marked `hinted`. The answer to its request comes
+    //    through the ESTABLISHED attachment with a nonce; the root THAT names
+    //    is the root, and the record is corrected to it without being reset.
     const a = this._attach.get(topicBig);
     if (!gen || !gen.root || !a || !a.gen || a.from !== fromHex) return;
-    this._catchUpSeeRoot(topicBig, gen.root, a.gen.root, false);
+    if (!this.mySubscriptions.has(topicBig) || this._catchUp.has(topicBig)) return;
+    const known = this._catchUpRoot.get(topicBig) ?? a.gen.root;
+    if (known === gen.root) return;
+    const now = this._now();
+    const last = this._catchUpHintAt.get(topicBig);
+    if (last !== undefined && now - last < CATCHUP_HINT_MIN_MS) { this._catchUpStats.hintsHeld++; return; }
+    if (!(this._catchUpCursor(topicBig) > 0)) return;
+    this._catchUpHintAt.set(topicBig, now);
+    this._catchUpOpen(topicBig, gen.root, null, true);
   },
+  _catchUpOpen(topicBig, root, cu, hinted) {
+    const now = this._now();
+    const frozen = cu ? cu.frozen : this._catchUpCursor(topicBig);
+    this._catchUp.set(topicBig, { transition: (cu ? cu.transition : 0) + 1, root, hinted: !!hinted, frozen, state: 'waiting', dueAt: now + this._catchUpDelayDraw(), attempts: 0, defers: 0, snapId: null, ask: false, parts: null, of: 0, hw: null, askedAt: 0, since: cu ? cu.since : now });
+    this._catchUpStats.started++;
+    this._log('info', 'reader-catch-up-start', { topic: idHex(topicBig).slice(0, 12), transition: (cu ? cu.transition : 0) + 1, frozen, hinted: !!hinted });
+  },
+  // An attachment decision (a nonce-bearing answer) names `root`.
   _catchUpSeeRoot(topicBig, root, prevRoot, commit) {
     if (!this.mySubscriptions.has(topicBig) || !root) return;
     const cu = this._catchUp.get(topicBig);
     const now = this._now();
-    const known = cu ? cu.root : (this._catchUpRoot.get(topicBig) ?? prevRoot);
-    if (known && known !== root) {
-      const frozen = cu ? cu.frozen : this._catchUpCursor(topicBig);
-      if (!(frozen > 0)) { this._catchUpRoot.set(topicBig, root); return; }
-      this._catchUp.set(topicBig, { transition: (cu ? cu.transition : 0) + 1, root, frozen, state: 'waiting', dueAt: now + this._catchUpDelayDraw(), attempts: 0, defers: 0, snapId: null, ask: false, parts: null, of: 0, hw: null, askedAt: 0, since: cu ? cu.since : now });
-      this._catchUpStats.started++;
-      this._log('info', 'reader-catch-up-start', { topic: idHex(topicBig).slice(0, 12), transition: (cu ? cu.transition : 0) + 1, frozen });
+    if (cu && cu.hinted) {                             // the check a hint scheduled is answered: the attachment says which root
+      cu.hinted = false;
+      if (cu.root !== root) { this._log('info', 'reader-catch-up-hint-corrected', { topic: idHex(topicBig).slice(0, 12) }); cu.root = root; }
       return;
     }
-    if (cu && cu.state === 'incomplete' && commit) {
-      cu.state = 'waiting'; cu.attempts = CATCHUP_MAX_ATTEMPTS - 1; cu.defers = 0; cu.dueAt = now + this._catchUpDelayDraw();
+    const known = cu ? cu.root : (this._catchUpRoot.get(topicBig) ?? prevRoot);
+    if (known && known !== root) {
+      if (!cu && !(this._catchUpCursor(topicBig) > 0)) { this._catchUpRoot.set(topicBig, root); return; }
+      this._catchUpOpen(topicBig, root, cu, false);
+      return;
     }
+    if (cu && cu.state === 'incomplete' && commit) this._catchUpRearm(cu, now);
+  },
+  _catchUpRearm(cu, now) {
+    cu.state = 'waiting'; cu.attempts = CATCHUP_MAX_ATTEMPTS - 1; cu.defers = 0; cu.dueAt = now + this._catchUpDelayDraw();
   },
   // The snapshot id for the SUB about to leave, ONCE per attempt, or null.
   _catchUpTakeAsk(topicBig, nonce = null) {
@@ -616,7 +645,11 @@ export const topicStoreMethods = {
   },
   _catchUpTick(now) {
     for (const [topicBig, cu] of this._catchUp) {
-      if (!this.mySubscriptions.has(topicBig)) { this._catchUp.delete(topicBig); this._catchUpRoot.delete(topicBig); continue; }   // no longer a reader: nothing to catch up
+      if (!this.mySubscriptions.has(topicBig)) { this._catchUp.delete(topicBig); this._catchUpRoot.delete(topicBig); this._catchUpHintAt.delete(topicBig); continue; }   // no longer a reader: nothing to catch up
+      // r17: INCOMPLETE does not wait on an attachment answer that may never
+      // come (a renewal with nothing new is not answered). One more attempt
+      // every CATCHUP_RETRY_MS.
+      if (cu.state === 'incomplete' && now - (cu.incompleteAt ?? now) >= CATCHUP_RETRY_MS) this._catchUpRearm(cu, now);
       if (cu.state === 'waiting' && now >= cu.dueAt) {
         const b = new Uint8Array(8); globalThis.crypto.getRandomValues(b);
         cu.snapId = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
@@ -626,7 +659,7 @@ export const topicStoreMethods = {
       } else if (cu.state === 'asked' && now - cu.askedAt >= CATCHUP_WAIT_MS * (2 ** (cu.attempts - 1))) {
         if (cu.attempts >= CATCHUP_MAX_ATTEMPTS) {
           // INCOMPLETE, and kept: the number stays frozen, and frozen fetches nothing. The next attachment asks again.
-          cu.state = 'incomplete'; cu.snapId = null; cu.parts = null;
+          cu.state = 'incomplete'; cu.incompleteAt = this._now(); cu.snapId = null; cu.parts = null;
           this._catchUpStats.failed++;
           this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, frozen: cu.frozen });
         } else {
@@ -649,7 +682,7 @@ export const topicStoreMethods = {
       // wait a fresh random time and ask again, a bounded number of times.
       cu.attempts--; cu.defers++; cu.snapId = null; cu.parts = null;
       if (cu.defers > CATCHUP_MAX_DEFERS) {
-        cu.state = 'incomplete'; cu.attempts = CATCHUP_MAX_ATTEMPTS;
+        cu.state = 'incomplete'; cu.incompleteAt = this._now(); cu.attempts = CATCHUP_MAX_ATTEMPTS;
         this._catchUpStats.failed++;
         this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, defers: cu.defers, frozen: cu.frozen });
       } else { cu.state = 'waiting'; cu.dueAt = this._now() + this._catchUpDelayDraw(); }
@@ -664,7 +697,7 @@ export const topicStoreMethods = {
       this._log('info', 'reader-catch-up-inconsistent', { topic: idHex(topicBig).slice(0, 12), of: [cu.of, of], hw: [cu.hw, hw] });
       cu.state = 'waiting'; cu.snapId = null; cu.parts = null; cu.of = 0; cu.hw = null; cu.dueAt = this._now() + this._catchUpDelayDraw();
       if (cu.attempts >= CATCHUP_MAX_ATTEMPTS) {
-        cu.state = 'incomplete';
+        cu.state = 'incomplete'; cu.incompleteAt = this._now();
         this._catchUpStats.failed++;
         this._log('warn', 'reader-catch-up-incomplete', { topic: idHex(topicBig).slice(0, 12), transition: cu.transition, attempts: cu.attempts, frozen: cu.frozen, why: 'inconsistent' });
       }

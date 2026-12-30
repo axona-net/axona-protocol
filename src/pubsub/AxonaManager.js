@@ -449,7 +449,8 @@ export class AxonaManager {
     this._catchUpDelay       = (Array.isArray(catchUpDelayMs) && catchUpDelayMs.length === 2) ? catchUpDelayMs : [CATCHUP_DELAY_MIN_MS, CATCHUP_DELAY_MAX_MS];
     this._catchUpRoot        = new Map();              // topicIdBig -> the root this reader last caught up to (or closed on)
     this._catchUp            = new Map();              // topicIdBig -> the open catch-up (internal; never shown to an application)
-    this._catchUpStats       = { started: 0, completed: 0, failed: 0 };
+    this._catchUpStats       = { started: 0, completed: 0, failed: 0, hintsHeld: 0 };
+    this._catchUpHintAt      = new Map();              // topicIdBig -> when this reader last acted on an unconfirmed parent hint
     this._snapStats          = { served: 0, deferred: 0, bytes: 0, overshootMax: 0, proxied: 0 };   // a server's side of it; overshootMax = the most one window sent above its byte bound
     // 6b SUCCESSOR GATE (successorGate.js): an 'app' process holding a root
     // reports degraded: no-successor while no replica is current, and re-seats.

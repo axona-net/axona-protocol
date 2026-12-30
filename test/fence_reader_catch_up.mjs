@@ -22,7 +22,7 @@
 // =====================================================================
 import { splitScene, freshId, idHex, author } from './lib/mergeFixture.mjs';
 import { buildEnvelope } from '../src/pubsub/envelope.js';
-import { CATCHUP_WAIT_MS, CATCHUP_MAX_ATTEMPTS, CATCHUP_MAX_DEFERS, SNAP_WINDOW_MS } from '../src/pubsub/constants.js';
+import { CATCHUP_WAIT_MS, CATCHUP_MAX_ATTEMPTS, CATCHUP_MAX_DEFERS, CATCHUP_RETRY_MS, CATCHUP_HINT_MIN_MS, SNAP_WINDOW_MS } from '../src/pubsub/constants.js';
 
 let passed = 0, failed = 0;
 const check = (label, ok, x = '') => { console.log(`  ${ok ? '✓' : '✗'} ${label}${ok ? '' : ' ' + x}`); ok ? passed++ : failed++; };
@@ -167,7 +167,7 @@ async function scene(name, { wExtra = {}, rExtra = {}, kill = false } = {}) {
   console.log('\n— every attempt fails');
   const { S, R, topic, x1, x3, numberAtL, of } = await scene('reader-catch-up-fail');
   S.fab.tap = (j) => (j.type === 'pubsub:deliver' && j.payload?.snap ? null : j);       // no snapshot frame ever arrives
-  for (let i = 0; i < CATCHUP_MAX_ATTEMPTS * 2 + 2; i++) { R.am._catchUpTick(S.fab.clock); await S.fab.settle(); S.fab.clock += CATCHUP_WAIT_MS * 16; }
+  for (let i = 0; i < CATCHUP_MAX_ATTEMPTS * 2 + 2 && R.am._catchUp.get(topic)?.state !== 'incomplete'; i++) { R.am._catchUpTick(S.fab.clock); await S.fab.settle(); S.fab.clock += CATCHUP_WAIT_MS * 16; }
   const cu = R.am._catchUp.get(topic);
   const warns = R.logs.filter((l) => l.ev === 'pubsub:reader-catch-up-incomplete');
   check('10 after the last attempt the topic is INCOMPLETE and says so once', !!cu && cu.state === 'incomplete' && cu.attempts === CATCHUP_MAX_ATTEMPTS && warns.length === 1 && warns[0].lvl === 'warn' && R.am._catchUpStats.failed === 1, JSON.stringify({ state: cu?.state, attempts: cu?.attempts, warns: warns.length }));
@@ -317,6 +317,24 @@ async function scene(name, { wExtra = {}, rExtra = {}, kill = false } = {}) {
   check('NOTHING about it left this node: no frame names it', out.length === 0, JSON.stringify(out.map((j) => j.type)));
 }
 
+{ // r17 (Orion e1aa81f2 said "pick up on the next renewal"): a QUIET renewal is not answered; the retry is timed
+  console.log('\n— incomplete, and nothing new to renew');
+  const { S, R, topic, x1, x3, of } = await scene('reader-catch-up-retry');
+  S.fab.tap = (j) => (j.type === 'pubsub:deliver' && j.payload?.snap ? null : j);
+  for (let i = 0; i < CATCHUP_MAX_ATTEMPTS * 2 + 2 && R.am._catchUp.get(topic)?.state !== 'incomplete'; i++) { R.am._catchUpTick(S.fab.clock); await S.fab.settle(); S.fab.clock += CATCHUP_WAIT_MS * 16; }
+  S.fab.tap = null;
+  check('(setup) incomplete', R.am._catchUp.get(topic)?.state === 'incomplete');
+  const t0 = R.am._catchUp.get(topic).incompleteAt; S.fab.clock = t0 + 1000;
+  const got = []; S.fab.tap = (j) => { if (j.type === 'pubsub:deliver' && j.meta?.targetId === R.id) got.push(j); return j; };
+  await R.am._sendSubscribe(topic); await S.fab.settle(); R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('a renewal with nothing new is NOT answered, so it re-arms nothing', R.am._catchUp.get(topic)?.state === 'incomplete' && of(x1) === 0, JSON.stringify({ state: R.am._catchUp.get(topic)?.state, answers: got.length }));
+  S.fab.tap = null;
+  S.fab.clock = t0 + CATCHUP_RETRY_MS - 1; R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('just short of the retry time: still nothing asked', R.am._catchUp.get(topic)?.state === 'incomplete');
+  S.fab.clock = t0 + CATCHUP_RETRY_MS + CATCHUP_WAIT_MS * 16; R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('at the retry time it asks ONCE more by itself, and completes', !R.am._catchUp.has(topic) && of(x1) === 1 && of(x3) === 1 && R.am._catchUpStats.completed === 1, JSON.stringify({ state: R.am._catchUp.get(topic)?.state, n1: of(x1) }));
+}
+
 // ── r16 (Aster 9048bd49) ──────────────────────────────────────────────
 
 { // ONLY THE ROOT cuts a snapshot: a child missing a MIDDLE row, its last stamp equal to the root's
@@ -406,6 +424,123 @@ async function scene(name, { wExtra = {}, rExtra = {}, kill = false } = {}) {
   R.am._catchUpTick(S.fab.clock); await S.fab.settle();                                 // the answer names W: one more change of root, and that attempt is abandoned
   R.am._catchUpTick(S.fab.clock); await S.fab.settle();                                 // asked of W as W
   check('a later change to a root that numbers: asked, numbered, COMPLETE; nothing delivered twice', !R.am._catchUp.has(topic) && R.am._catchUpStats.completed === 1 && R.am._lastSeenTsByTopic.get(topic) === S.W.am._highWater(S.wRole) && of(x1) === 1 && of(x3) === 1, JSON.stringify({ stats: R.am._catchUpStats, cu: R.am._catchUp.get(topic)?.state }));
+}
+
+// ── r17 (Aster 4c464f28) ──────────────────────────────────────────────
+
+// R reads L; the roots merge while R is away; L stays up as W's child; R is back, still pinned to L.
+async function childScene(name, lExtra = {}) {
+  const S = await splitScene(name, { wOpts: { ...TL }, lOpts: { ...TL, ...lExtra } });
+  const topic = S.Lt.topicId;
+  const x1 = await S.stamp(S.W, 1), x3 = await S.stamp(S.W, 3), x2 = await S.stamp(S.Ln, 2);
+  const R = S.fab.addNode(await farId(S), { ...TL });
+  const rows = []; R.am.onPubsubDelivery((t, json, msgId) => rows.push(msgId));
+  const of = (id) => rows.filter((m) => m === id).length;
+  R.am._upstream.set(topic, [idHex(S.lId)]); R.am._lastSeenTsByTopic.set(topic, 0);
+  R.am.pubsubSubscribe(topic); await S.fab.settle();
+  const oldGen = { ...R.am._attach.get(topic).gen };
+  R.alive = false; await S.trigger(); R.alive = true;
+  return { S, R, topic, x1, x2, x3, rows, of, oldGen };
+}
+const holdSnaps = (S, R, held) => (j) => { if (j.type === 'pubsub:deliver' && j.meta?.targetId === R.id && j.payload?.snap && Number.isInteger(j.payload.snap.part)) { held.push(j); return null; } return j; };
+
+{ // a hint schedules a check; it never replaces work in flight
+  console.log('\n— delayed old-parent data during an active catch-up');
+  const { S, R, topic, x1, x3, of, oldGen } = await childScene('reader-catch-up-hint');
+  await S.stamp(S.W, 20);                                                               // the parent names W: the hint
+  const cu0 = R.am._catchUp.get(topic);
+  check('(setup) the hint opened ONE catch-up, marked as a hint', cu0?.hinted === true && cu0.transition === 1 && R.am._catchUpStats.started === 1, JSON.stringify({ hinted: cu0?.hinted }));
+  const held = []; S.fab.tap = holdSnaps(S, R, held);
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  S.fab.tap = null;
+  const cu1 = R.am._catchUp.get(topic);
+  const mark = { id: cu1.snapId, attempts: cu1.attempts, transition: cu1.transition };
+  check('(setup) asked; the answer came through the attachment and CONFIRMED the root; the parts are held back', cu1.state === 'asked' && cu1.hinted === false && cu1.root === idHex(S.wId) && held.length >= 1 && R.am._attach.get(topic).gen.root === idHex(S.wId), JSON.stringify({ state: cu1.state, hinted: cu1.hinted, held: held.length }));
+  // a DELAYED frame from the same parent, cut before the merge: it names the OLD root
+  const oldFrame = () => R.handlers.get('pubsub:deliver')({ topicId: idHex(topic), from: idHex(S.lId), msgs: [], gen: { ...oldGen } }, held[0].meta);
+  await oldFrame(); await S.fab.settle();
+  const cu2 = R.am._catchUp.get(topic);
+  check('the delayed old-parent frame REPLACES NOTHING: same record, same request, same attempts', cu2 === cu1 && cu2.snapId === mark.id && cu2.attempts === mark.attempts && cu2.transition === mark.transition && cu2.state === 'asked' && R.am._catchUpStats.started === 1, JSON.stringify({ t: cu2?.transition, state: cu2?.state, started: R.am._catchUpStats.started }));
+  for (const j of held) { await R.handlers.get('pubsub:deliver')(j.payload, j.meta); await S.fab.settle(); }
+  check('the held parts then complete it: 1 and 3 once each', !R.am._catchUp.has(topic) && of(x1) === 1 && of(x3) === 1 && R.am._catchUpStats.completed === 1);
+  // after it: old and new frames interleaved
+  for (let i = 0; i < 5; i++) { await oldFrame(); await S.stamp(S.W, 30 + i); }
+  check('old and new frames interleaved afterwards open NOTHING inside the reader\'s hint budget', !R.am._catchUp.has(topic) && R.am._catchUpStats.started === 1 && R.am._catchUpStats.hintsHeld >= 1, JSON.stringify(R.am._catchUpStats));
+  // past the budget a FALSE hint costs one check, corrected through the attachment
+  S.fab.clock += CATCHUP_HINT_MIN_MS + 1;
+  await oldFrame(); await S.fab.settle();
+  const cu3 = R.am._catchUp.get(topic);
+  check('past the budget a false hint schedules ONE check', cu3?.hinted === true && cu3.root === oldGen.root && R.am._catchUpStats.started === 2);
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('the attachment answers W: the record is corrected, not reset, and the check completes; nothing delivered twice', !R.am._catchUp.has(topic) && R.am._catchUpRoot.get(topic) === idHex(S.wId) && R.am._catchUpStats.completed === 2 && of(x1) === 1 && of(x3) === 1 && R.logs.filter((l) => l.ev === 'pubsub:reader-catch-up-hint-corrected').length === 1, JSON.stringify({ stats: R.am._catchUpStats, root: R.am._catchUpRoot.get(topic)?.slice(0, 6) }));
+}
+
+{ // the request a child passed up is LOST above it
+  console.log('\n— the passed-up request is lost above the child');
+  const { S, R, topic, x1, x3, of } = await childScene('reader-catch-up-uploss');
+  await S.stamp(S.W, 20);
+  let dropped = 0;
+  S.fab.tap = (j) => { if (j.type === 'pubsub:sub' && j.payload?.snap && j.payload.subscriberId === idHex(S.lId) && dropped === 0) { dropped++; return null; } return j; };
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('the child said "passed up"; its request to the root was lost; nothing completes', dropped === 1 && R.am._catchUp.get(topic)?.state === 'asked' && S.W.am._snapStats.served === 0 && of(x1) === 0);
+  S.fab.clock += CATCHUP_WAIT_MS + 1; R.am._catchUpTick(S.fab.clock); await S.fab.settle();   // times out: waiting
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();                                       // asks again, a new id
+  S.fab.tap = null;
+  check('the reader\'s own retry brings it back: second attempt, root cut once, complete', !R.am._catchUp.has(topic) && of(x1) === 1 && of(x3) === 1 && S.W.am._snapStats.served === 1 && S.Ln.am._snapStats.proxied === 2 && R.logs.find((l) => l.ev === 'pubsub:reader-catch-up-complete')?.ctx.attempts === 2, JSON.stringify({ state: R.am._catchUp.get(topic)?.state, served: S.W.am._snapStats.served, proxied: S.Ln.am._snapStats.proxied }));
+}
+
+{ // TWO child levels: W <- L <- C <- R
+  console.log('\n— two child levels');
+  const S = await splitScene('reader-catch-up-chain', { wOpts: { ...TL }, lOpts: { ...TL, maxDirect: 2 } });
+  const topic = S.Lt.topicId;
+  const x1 = await S.stamp(S.W, 1), x3 = await S.stamp(S.W, 3), x2 = await S.stamp(S.Ln, 2);
+  const nodes = []; for (let i = 0; i < 4; i++) nodes.push(S.fab.addNode(await farId(S), { ...TL }));
+  const rowsOf = new Map();
+  for (const n of nodes) { const rows = []; rowsOf.set(n, rows); n.am.onPubsubDelivery((t, json, msgId) => rows.push(msgId)); n.am._upstream.set(topic, [idHex(S.lId)]); n.am._lastSeenTsByTopic.set(topic, 0); n.am.pubsubSubscribe(topic); await S.fab.settle(); }
+  const C = nodes.find((n) => n.am.axonRoles.get(topic) && !n.am.axonRoles.get(topic).isRoot);
+  const R = C && nodes.find((n) => n !== C && (n.am._upstream.get(topic) || [])[0] === idHex(C.id));
+  check('(setup) L promoted a child C, and a reader R sits under C: L <- C <- R', !!C && !!R && S.lRole.children.has(idHex(C.id)) && R.am._attach.get(topic)?.from === idHex(C.id), JSON.stringify({ C: !!C, R: !!R }));
+  const rows = rowsOf.get(R); const of = (id) => rows.filter((m) => m === id).length;
+  check('(setup) R read 2 and has a number', of(x2) === 1 && R.am._lastSeenTsByTopic.get(topic) > 0);
+  for (const n of nodes) if (n !== C) n.alive = false;
+  await S.trigger();
+  for (const n of nodes) n.alive = true;
+  check('(setup) the roots merged; L is W\'s child; R did not get 1 or 3', S.logs(S.W, 'merge-complete').length === 1 && S.lRole.isRoot === false && of(x1) === 0 && of(x3) === 0, JSON.stringify({ n1: of(x1), n3: of(x3) }));
+  const live = await S.stamp(S.W, 20);
+  check('a live message comes down W -> L -> C -> R. C still carries L\'s generation, so R is told nothing yet', of(live) === 1 && !R.am._catchUp.get(topic) && C.am._genCarried(C.am.axonRoles.get(topic))?.root === idHex(S.lId), JSON.stringify({ live: of(live), cu: !!R.am._catchUp.get(topic) }));
+  // C reads the topic too: ITS parent named W, so its own catch-up opened; its request is answered through its attachment
+  check('C, one level down, was told by L and has its own catch-up open', !!C.am._catchUp.get(topic));
+  C.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  check('C\'s request re-attached it under W\'s generation, and completed from the root', !C.am._catchUp.has(topic) && C.am._genCarried(C.am.axonRoles.get(topic))?.root === idHex(S.wId) && S.W.am._snapStats.served === 1, JSON.stringify({ gen: C.am._genCarried(C.am.axonRoles.get(topic))?.root?.slice(0, 6), served: S.W.am._snapStats.served }));
+  const live2 = await S.stamp(S.W, 21);
+  check('the next live message reaches R under W\'s name: a catch-up opens at R', of(live2) === 1 && !!R.am._catchUp.get(topic), JSON.stringify({ live: of(live2), cu: !!R.am._catchUp.get(topic) }));
+  S.fab.clock += SNAP_WINDOW_MS;
+  const before = { w: S.W.am._snapStats.served, l: S.Ln.am._snapStats.proxied, c: C.am._snapStats.proxied };
+  R.am._catchUpTick(S.fab.clock); await S.fab.settle();
+  const cRole = C.am.axonRoles.get(topic);
+  check('R\'s request went UP two levels and the ROOT cut it; neither child cut one', S.W.am._snapStats.served === before.w + 1 && S.Ln.am._snapStats.served === 0 && C.am._snapStats.served === 0 && C.am._snapStats.proxied === before.c + 1 && S.Ln.am._snapStats.proxied === before.l + 1, JSON.stringify({ w: S.W.am._snapStats, l: S.Ln.am._snapStats, c: C.am._snapStats }));
+  check('R has 1 and 3 once each, complete, at the root\'s high water', !R.am._catchUp.has(topic) && of(x1) === 1 && of(x3) === 1 && of(x2) === 1 && R.am._lastSeenTsByTopic.get(topic) === S.W.am._highWater(S.wRole), JSON.stringify({ n1: of(x1), n3: of(x3), state: R.am._catchUp.get(topic)?.state, croleSubs: cRole?.subscribers.size }));
+}
+
+{ // an OVERLOADED root hands the new seat to a child: the snapshot is the root's all the same
+  console.log('\n— an overloaded root hands the seat off');
+  const S = await splitScene('reader-catch-up-handoff', { wOpts: { ...TL, maxDirect: 1 }, lOpts: { ...TL } });
+  const topic = S.Lt.topicId;
+  const x1 = await S.stamp(S.W, 1), x3 = await S.stamp(S.W, 3), x2 = await S.stamp(S.Ln, 2);
+  await S.trigger();
+  if (!S.wRole.children.has(idHex(S.lId))) S.wRole.children.add(idHex(S.lId));              // L is W's one seat, and a child relay
+  check('(setup) W is full: one seat, L, a child relay', S.wRole.subscribers.size === 1 && S.wRole.subscribers.has(idHex(S.lId)) && S.wRole.children.has(idHex(S.lId)));
+  const N = S.fab.addNode(await farId(S), { ...TL });
+  const out = [];
+  S.fab.tap = (j) => { if (j.meta?.targetId === N.id || j.type === 'pubsub:delegate' || j.type === 'pubsub:adopt') out.push(j); return j; };
+  const snapId = 'ab'.repeat(8);
+  await S.W.handlers.get('pubsub:sub')({ topicId: idHex(topic), subscriberId: idHex(N.id), since: 0, snap: snapId, attach: 'cd'.repeat(8) }, S.meta(S.W));
+  await S.fab.settle();
+  S.fab.tap = null;
+  const parts = out.filter((j) => j.type === 'pubsub:deliver' && j.payload?.snap?.id === snapId);
+  const bodies = parts.flatMap((j) => j.payload.msgs.filter((m) => !m.del).map((m) => m.msgId));
+  check('W did NOT seat the newcomer: it handed it to its child', !S.wRole.subscribers.has(idHex(N.id)) && out.some((j) => j.type === 'pubsub:deliver' && j.payload?.delegate === idHex(S.lId)), JSON.stringify(out.map((j) => [j.type, j.payload?.delegate?.slice(0, 4), j.payload?.snap])));
+  check('and FIRST served the numbered snapshot ITSELF: every part from W, all of 1, 2 and 3', parts.length >= 1 && parts.every((j) => j.payload.from === idHex(S.wId) && Number.isInteger(j.payload.snap.part) && j.payload.snap.hw === S.W.am._highWater(S.wRole)) && [x1, x2, x3].every((id) => bodies.includes(id)) && S.W.am._snapStats.served === 1, JSON.stringify({ parts: parts.length, bodies: bodies.length }));
 }
 
 console.log(`\nfence_reader_catch_up: ${passed} passed, ${failed} failed`);
