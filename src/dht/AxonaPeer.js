@@ -1739,7 +1739,47 @@ export class AxonaPeer extends DHT {
     try { this._brTrial?.onBound?.(false); } catch { /* ending */ }
   }
 
-  async stop({ keepTransport = false } = {}) {
+  /**
+   * Stop this peer. Retires the pub/sub manager, halts local timers, and STOPS
+   * THE TRANSPORT: a stopped peer is not a neighbour.
+   *
+   * Through 4.177.1 stop() left the transport open, so the node stayed
+   * connected at its own position while serving nothing it should (it kept
+   * seating subscribers from routed frames: fence_stopped_manager_serves).
+   * Closing the handlers alone made that worse: measured on 337b3f1, a newcomer
+   * root stopped this way left NO root for 420 s and a fresh publish reached 0
+   * of 3 readers, because SUB and PUB still terminated at the dead node and
+   * were dropped. With the transport stopped the same scene stands a root in
+   * 6.4 s (council d95c5bd6; Orion d9bde17a chose this form). join() brings the
+   * transport up again on a restart.
+   *
+   * Returns { closed, closeError? }. A transport that will not stop is not
+   * thrown (a bare stop() has always been safe to call while shutting down);
+   * it is REPORTED, remembered, and tried again by the next stop() or
+   * closeUrgent(), so a failed close is never read as a clean one.
+   *
+   * @returns {Promise<{closed: boolean, closeError?: string}>}
+   */
+  async stop() {
+    await this._stopCore();
+    return this._stopTransport();
+  }
+
+  /** Stop the transport and report it. One place, so stop() and closeUrgent() cannot disagree. */
+  async _stopTransport() {
+    const transport = this._transport ?? this._node?.transport;
+    try { await transport?.stop?.(); return { closed: true }; }
+    catch (e) { return { closed: false, closeError: String(e?.message || e) }; }
+  }
+
+  /**
+   * Everything stop() does EXCEPT the transport. Internal to teardown: urgent
+   * close calls this and then stops the transport itself so it can carry the
+   * result in its own report. Not an option of stop(): a caller that could ask
+   * stop() to keep the transport could recreate the open-transport failure
+   * (Aster d1fb2fad).
+   */
+  async _stopCore() {
     if (!this._started) return;
     this._clearGracePending();
     this._settleWalksPending();
@@ -1779,23 +1819,6 @@ export class AxonaPeer extends DHT {
       try { this._axonaManager._verifyInflight?.clear?.(); } catch { /* */ }
     }
     try { await this._flushDirtyToPersist(); } catch { /* ending */ }   // what the cleared debounce timer would have written
-    // A STOPPED PEER IS NOT A NEIGHBOUR. Through 4.177.1 stop() retired the
-    // manager and left the transport open, so the node stayed connected at its
-    // own position while serving nothing it should (it kept seating subscribers
-    // from routed frames: fence_stopped_manager_serves). Closing the handlers
-    // alone made that worse: measured on 337b3f1, a newcomer root stopped this
-    // way left NO root for 420 s and a fresh publish reached 0 of 3 readers,
-    // because SUB and PUB still terminated at the dead node and were dropped.
-    // With the transport stopped the same scene stands a root in 6.4 s (council
-    // d95c5bd6; Orion d9bde17a chose this form). join() brings the transport
-    // up again on a restart. closeUrgent() passes keepTransport: it stops the
-    // transport itself, on the next line, and REPORTS a stop that fails
-    // (closed false, closeError); a stop swallowed here would have hidden that
-    // (fence_leave_shutdown G1 caught it).
-    if (!keepTransport) {
-      const transport = this._transport ?? this._node?.transport;
-      try { await transport?.stop?.(); } catch { /* ending: a bare stop() has no report to carry it */ }
-    }
     this._started = false;
   }
 
@@ -3577,10 +3600,9 @@ export class AxonaPeer extends DHT {
     // and the local timers are retired here regardless (Orion eb617ade 3d).
     try { am?.stop?.(); } catch { /* ending */ }
     this._haltLocalTimers();
-    try { await this.stop({ keepTransport: true }); } catch { /* ending */ }
-    const t = this._transport ?? this._node?.transport;
-    let closed = true, closeError = null;
-    try { await t?.stop?.(); } catch (e) { closed = false; closeError = String(e?.message || e); }
+    try { await this._stopCore(); } catch { /* ending */ }
+    const stopped = await this._stopTransport();
+    const closed = stopped.closed, closeError = stopped.closeError ?? null;
     return { handoff: 'skipped-urgent', rolesAtStart, pullsAborted, closed, ...(closed ? {} : { closeError }), elapsedMs: Date.now() - startedAt };
   }
 

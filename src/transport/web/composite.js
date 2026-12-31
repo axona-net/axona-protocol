@@ -527,14 +527,43 @@ export class CompositeTransport extends Transport {
   async start(localNodeId) {
     if (localNodeId !== undefined) this._localNodeId = localNodeId;
     if (this._started) return;
+    // A composite whose last stop() left a sub running is neither started nor
+    // stopped. Starting it would hand the kernel a transport with a sub in an
+    // unknown state; the caller retries stop() first.
+    if (this.closureIncomplete) throw new Error('CompositeTransport.start: closure incomplete; a sub-transport has not stopped');
     for (const t of this._subs) await t.start(this._localNodeId);
     this._started = true;
   }
 
+  /**
+   * True from a stop() that could not stop every sub-transport until a later
+   * stop() does. While true the composite routes nothing and refuses start().
+   */
+  get closureIncomplete() { return !!(this._stopPending && this._stopPending.size > 0); }
+
+  /**
+   * Stop every sub-transport. EVERY sub is attempted even when one throws
+   * (Aster d1fb2fad: before this a throwing sub ended the loop, the subs after
+   * it stayed up, and the composite still read started). The first error is
+   * rethrown after the pass. A sub that failed is RETAINED and is the only
+   * thing a later stop() attempts, so a retry reports failure for as long as
+   * the failure lasts and success only once the remaining stops succeed. A
+   * stop() on a fully stopped composite is a no-op.
+   */
   async stop() {
-    if (!this._started) return;
-    for (const t of this._subs) await t.stop();
-    this._started = false;
+    if (this._started) {
+      this._started = false;                       // unavailable from the first instant of shutdown
+      this._stopPending = new Set(this._subs);
+    } else if (!this.closureIncomplete) {
+      return;
+    }
+    let first = null;
+    for (const t of [...this._stopPending]) {
+      try { await t.stop(); this._stopPending.delete(t); }
+      catch (e) { if (first === null) first = e; }
+    }
+    if (this._stopPending.size === 0) this._stopPending = null;
+    if (first !== null) throw first;
   }
 
   getLocalNodeId() { return this._localNodeId; }
@@ -548,6 +577,7 @@ export class CompositeTransport extends Transport {
   // single-peer BridgeTransport) and fall back to isConnected.
 
   _routeFor(nodeId) {
+    if (this.closureIncomplete) return null;       // shutting down with a sub still up: route nothing
     for (const t of this._subs) {
       // Socket-is-bootstrap v0.5: a superseded route is never routable again.
       if (this._isSuperseded(t, nodeId)) continue;

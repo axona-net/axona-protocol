@@ -439,6 +439,16 @@ async function scenarioEphemeral(rep, death = 'stop') {
   const rootsAfter = rootsOf(peers, topicBig).filter(p => p !== interloper);
   console.log(`  · c3 live roots after joiner death (${death}): ${rootsAfter.length} after ${c3Ticks} more ticks`);
   check(`c3. exactly one survivor holds the root after the joiner dies by ${death}`, rootsAfter.length === 1, `roots ${rootsAfter.length}`);
+  if (rootsAfter.length !== 1) {
+    // On failure, say who could have taken it and what each survivor holds (Aster d1fb2fad).
+    const region = (big) => Number(big >> 256n);
+    const rows = peers.filter(p => p !== interloper).map(p => {
+      const r = p.peer._axonaManager?.axonRoles?.get(topicBig);
+      return { hex: p.hex.slice(0, 8), sameRegion: region(p.big) === region(topicBig), role: r ? (r.isRoot ? 'ROOT' : (r.backupOf != null ? 'BACKUP' : 'CHILD')) : '-', subs: r?.subscribers?.size ?? 0 };
+    });
+    console.log(`    · eligible survivors (same region as the topic): ${rows.filter(x => x.sameRegion).length} of ${rows.length}`);
+    console.log(`    · roles held: ${rows.filter(x => x.role !== '-').map(x => `${x.hex}:${x.role}:${x.subs}`).join(' ') || '(none)'}`);
+  }
   await publisher.peer.pub(topic, 'm7', { signWith: author });
   let c4Ticks = 0;
   const fresh = () => subsPeers.every(s => recv.get(s.hex).has('m7')) && lateRecv.has('m7');
