@@ -1007,6 +1007,15 @@ export class AxonaPeer extends DHT {
       });
     }
 
+    // A RESTART BRINGS THE MANAGER BACK. stop() retires it; since 337b3f1 a
+    // retired manager refuses every routed frame, so a peer restarted with
+    // start() alone could publish and never receive (found by scenario D of
+    // smoke_interloper_convergence: a fresh subscription replayed nothing).
+    if (this._managerRetiredByStop && this._axonaManager) {
+      const was = this._managerRetiredByStop;
+      this._managerRetiredByStop = null;
+      try { if (was.ticking) this._axonaManager.start?.(); else this._axonaManager._stopped = false; } catch { /* */ }
+    }
     this._started = true;
     this._halted = false;
 
@@ -1759,6 +1768,10 @@ export class AxonaPeer extends DHT {
     // must not keep ticking, retrying pendings, or verifying roots (see the
     // matching teardown in leave() step 2c for the field incident).
     if (this._axonaManager) {
+      // Remembered for start(): a manager this stop() retired is the one a
+      // restart must bring back, ticking only if it was ticking (the sim/engine
+      // path injects a manager it drives by hand, with no timer).
+      this._managerRetiredByStop = { ticking: !!this._axonaManager._timer };
       try { this._axonaManager.stop?.(); } catch { /* */ }
       try { this._axonaManager._pendingPub?.clear?.(); } catch { /* */ }
       try { this._axonaManager._durability?.clear?.(); } catch { /* */ }

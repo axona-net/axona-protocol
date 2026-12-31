@@ -448,11 +448,77 @@ async function scenarioEphemeral(rep, death = 'stop') {
   for (const p of peers) { try { await p.peer.stop?.(); } catch { /* */ } }
 }
 
+// D. STOP TWICE, RESTART, JOIN, PUBLISH (Aster 37aa357b). Since r2 stop()
+// stops the transport, so a restart has to bring it back: start(), the
+// transport up again, channels reopened, then the peer must both receive and
+// publish. Nothing here is specific to the interloper; it lives in this file
+// for its real peers on the sim network.
+async function scenarioRestart(rep) {
+  console.log(`\n── D. stop twice, restart, join, publish — rep ${rep + 1}/${REPS} ──`);
+  const network = new SimNetwork();
+  const domain = new AxonaDomain({ k: K });
+  const topic = { region: 'useast', name: `restart-${rep}-${Math.floor(Math.random() * 1e9)}` };
+  const topicBig = BigInt('0x' + await deriveTopicId(topic));
+  const { peerIdentities } = await mintPool(topicBig, N);
+  const peers = [];
+  for (const id of peerIdentities) peers.push(await makePeer(network, domain, id));
+  const byBig = new Map(peers.map(p => [p.big, p]));
+  linkTables(peers, K);
+  await openChannels(peers, byBig);
+  await wait(150);
+  const author = await createAuthorIdentity();
+  const byDist = peers.slice().sort((a, b) => ((a.big ^ topicBig) < (b.big ^ topicBig) ? -1 : 1));
+  const x = byDist[byDist.length - 1];             // the farthest peer: never the root
+  const other = byDist[byDist.length - 2];
+  const publisher = byDist[Math.floor(N / 2)];
+  const xRecv = new Set(), oRecv = new Set();
+  await x.peer.sub(topic, (env) => xRecv.add(env.message ?? env.msgId));
+  await other.peer.sub(topic, (env) => oRecv.add(env.message ?? env.msgId));
+  await drive(peers, 4);
+  await publisher.peer.pub(topic, 'd1', { signWith: author });
+  for (let i = 0; i < 20 && !(xRecv.has('d1') && oRecv.has('d1')); i++) await drive(peers, 1);
+  check('d0. before the stop both readers hold d1', xRecv.has('d1') && oRecv.has('d1'), `x ${[...xRecv]}, other ${[...oRecv]}`);
+
+  let threw = null;
+  try { await x.peer.stop(); await x.peer.stop(); } catch (e) { threw = e; }
+  check('d1. stop() twice does not throw', threw === null, String(threw?.message));
+  check('d1. the stopped peer is off the network (its transport is unregistered)', !network._transports.has(x.hex));
+  const others = peers.filter(p => p !== x);
+  await publisher.peer.pub(topic, 'd2', { signWith: author });
+  for (let i = 0; i < 20 && !oRecv.has('d2'); i++) await drive(others, 1);
+  check('d2. while it is stopped the topic still delivers to the other reader', oRecv.has('d2'), `other ${[...oRecv]}`);
+  check('d2. and the stopped peer received nothing', !xRecv.has('d2'));
+
+  // Restart: the same peer object, the same identity (this is a test of the
+  // object's restart, not of the never-persist-a-transport-id rule a host keeps).
+  let rethrew = null;
+  try {
+    await x.peer.start();
+    await x.peer._transport.start(x.hex);
+    for (const peerBig of x.node.synaptome.keys()) {
+      const t = byBig.get(peerBig);
+      if (t) { try { await x.peer._transport.openConnection(t.hex); } catch { /* */ } }
+    }
+  } catch (e) { rethrew = e; }
+  check('d3. start() and the transport come back without throwing', rethrew === null, String(rethrew?.message));
+  check('d3. the peer is on the network again', network._transports.has(x.hex));
+  const xAgain = new Set();
+  await x.peer.sub(topic, (env) => xAgain.add(env.message ?? env.msgId), { since: 'all' });
+  for (let i = 0; i < 40 && !(xAgain.has('d1') && xAgain.has('d2')); i++) await drive(peers, 1);
+  check('d4. after the restart a fresh subscription replays d1 and d2', xAgain.has('d1') && xAgain.has('d2'), `got ${[...xAgain]}`);
+  await x.peer.pub(topic, 'd3', { signWith: author });
+  for (let i = 0; i < 40 && !(oRecv.has('d3') && xAgain.has('d3')); i++) await drive(peers, 1);
+  check('d5. the restarted peer publishes: the other reader and itself hold d3', oRecv.has('d3') && xAgain.has('d3'), `other ${[...oRecv]}, x ${[...xAgain]}`);
+  check('d5. exactly one root for the topic', rootsOf(peers, topicBig).length === 1, `roots ${rootsOf(peers, topicBig).length}`);
+  for (const p of peers) { try { await p.peer.stop?.(); } catch { /* */ } }
+}
+
 for (let rep = 0; rep < REPS; rep++) {
   await scenarioWarm(rep);
   await scenarioCold(rep);
   await scenarioEphemeral(rep, 'stop');
   await scenarioEphemeral(rep, 'disconnect');
+  await scenarioRestart(rep);
 }
 console.log(`\n${failed === 0 ? 'PASS' : 'FAIL'}  (${passed} passed, ${failed} failed)`);
 process.exit(failed === 0 ? 0 : 1);
