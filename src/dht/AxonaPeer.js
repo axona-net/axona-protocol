@@ -1765,11 +1765,33 @@ export class AxonaPeer extends DHT {
     return this._stopTransport();
   }
 
+  /**
+   * Record, ONCE, that teardown is retiring the manager and whether it was
+   * ticking, so start() can bring it back as it was. Called before the FIRST
+   * thing that stops the manager on either path: closeUrgent() stops it before
+   * _stopCore() runs, and a record taken afterwards read a ticking manager as
+   * one with no timer (Aster c9924a53).
+   */
+  _noteManagerRetired() {
+    const am = this._axonaManager;
+    if (!am || this._managerRetiredByStop) return;
+    this._managerRetiredByStop = { ticking: !!am._timer };
+  }
+
   /** Stop the transport and report it. One place, so stop() and closeUrgent() cannot disagree. */
   async _stopTransport() {
     const transport = this._transport ?? this._node?.transport;
-    try { await transport?.stop?.(); return { closed: true }; }
-    catch (e) { return { closed: false, closeError: String(e?.message || e) }; }
+    try { await transport?.stop?.(); }
+    catch (e) {
+      // ANY rejection is a failed close, whatever was thrown (a sub may reject
+      // with null). The text is for the report; the verdict does not read it.
+      const text = (e && typeof e.message === 'string' && e.message) ? e.message : `transport stop rejected with ${e === undefined ? 'undefined' : String(e)}`;
+      return { closed: false, closeError: text };
+    }
+    // A transport that says its closure is incomplete has not closed, even if
+    // this stop() call returned.
+    if (transport?.closureIncomplete === true) return { closed: false, closeError: 'transport closure incomplete' };
+    return { closed: true };
   }
 
   /**
@@ -1811,7 +1833,7 @@ export class AxonaPeer extends DHT {
       // Remembered for start(): a manager this stop() retired is the one a
       // restart must bring back, ticking only if it was ticking (the sim/engine
       // path injects a manager it drives by hand, with no timer).
-      this._managerRetiredByStop = { ticking: !!this._axonaManager._timer };
+      this._noteManagerRetired();
       try { this._axonaManager.stop?.(); } catch { /* */ }
       try { this._axonaManager._pendingPub?.clear?.(); } catch { /* */ }
       try { this._axonaManager._durability?.clear?.(); } catch { /* */ }
@@ -3598,6 +3620,7 @@ export class AxonaPeer extends DHT {
     }
     // stop() returns early on a peer that never finished start(). The manager
     // and the local timers are retired here regardless (Orion eb617ade 3d).
+    this._noteManagerRetired();                    // before the manager is stopped, on this path too
     try { am?.stop?.(); } catch { /* ending */ }
     this._haltLocalTimers();
     try { await this._stopCore(); } catch { /* ending */ }

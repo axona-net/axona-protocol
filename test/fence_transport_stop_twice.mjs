@@ -169,6 +169,94 @@ const sub = (name, { tolerant = false } = {}) => {
     try { await real.stop(); } catch { /* */ }
   }
 
+  // 5. OVERLAPPING stop() CALLS SHARE ONE PASS (Aster c9924a53). Before r6 two
+  // concurrent stops each walked the subs: the sub was stopped twice and one
+  // caller threw "Cannot read properties of null (reading 'size')".
+  {
+    const mk = () => new CompositeTransport({ localNodeId: BigInt('0x' + id.id), log: () => {} });
+    // success held on a promise
+    let c = mk(); const slow = sub('slow'); let release; const gate = new Promise(r => { release = r; });
+    slow.stop = async () => { slow.stops++; await gate; slow.started = false; };
+    c.addSubtransport(slow); await c.start(BigInt('0x' + id.id));
+    const p1 = c.stop().then(() => 'ok', e => 'threw ' + e?.message);
+    const p2 = c.stop().then(() => 'ok', e => 'threw ' + e?.message);
+    release();
+    const [o1, o2] = await Promise.all([p1, p2]);
+    check('5 two overlapping stops: the sub was stopped once', slow.stops === 1, `stops ${slow.stops}`);
+    check('5 both callers got the same outcome (success)', o1 === 'ok' && o2 === 'ok', `${o1} / ${o2}`);
+    // failure held on a promise, then a retry
+    c = mk(); const bad = sub('bad'); let fail; const gate2 = new Promise((_, rej) => { fail = rej; }); let canStop = false;
+    bad.stop = async () => { bad.stops++; if (!canStop) { await gate2; } bad.started = false; };
+    c.addSubtransport(bad); await c.start(BigInt('0x' + id.id));
+    const q1 = c.stop().then(() => 'ok', e => 'threw ' + e?.message);
+    const q2 = c.stop().then(() => 'ok', e => 'threw ' + e?.message);
+    fail(new Error('bad: will not stop'));
+    const [f1, f2] = await Promise.all([q1, q2]);
+    check('5 two overlapping stops that fail: one call to the sub, the same error to both callers', bad.stops === 1 && f1 === 'threw bad: will not stop' && f2 === f1, `stops ${bad.stops}; ${f1} / ${f2}`);
+    check('5 closure reads incomplete after the shared failure', c.closureIncomplete === true);
+    canStop = true;
+    let e = null; try { await c.stop(); } catch (x) { e = x; }
+    check('5 a later retry stops the retained sub and completes', e === null && bad.stops === 2 && c.closureIncomplete === false, `e ${e?.message}, stops ${bad.stops}`);
+  }
+
+  // 6. A SUB THAT REJECTS WITH null IS STILL A FAILURE (Aster c9924a53). null
+  // was also the "no error yet" sentinel, so the pass ended without throwing
+  // and the peer reported closed true over an incomplete closure.
+  {
+    const { AxonaPeer } = await import('../src/dht/AxonaPeer.js');
+    const c = new CompositeTransport({ localNodeId: BigInt('0x' + id.id), log: () => {} });
+    const nul = sub('nul'); let canStop = false;
+    nul.stop = () => { nul.stops++; if (!canStop) return Promise.reject(null); nul.started = false; return Promise.resolve(); };
+    c.addSubtransport(nul); await c.start(BigInt('0x' + id.id));
+    let e = 'none'; try { await c.stop(); } catch (x) { e = x; }
+    check('6 composite.stop() throws an Error when a sub rejects with null', e instanceof Error, `threw ${e === 'none' ? 'nothing' : String(e)}`);
+    check('6 closure is incomplete', c.closureIncomplete === true);
+    const r1 = await AxonaPeer.prototype._stopTransport.call({ _transport: c, _node: null });
+    check('6 the peer reports closed false with a readable error, not closed true', r1?.closed === false && typeof r1.closeError === 'string' && r1.closeError.length > 0, JSON.stringify(r1));
+    canStop = true;
+    const r2 = await AxonaPeer.prototype._stopTransport.call({ _transport: c, _node: null });
+    check('6 closed true only after the sub stops on retry', r2?.closed === true && c.closureIncomplete === false, JSON.stringify(r2));
+  }
+
+  // 7. closeUrgent THEN start(): THE MANAGER COMES BACK AS IT WAS (Aster
+  // c9924a53). closeUrgent stopped the manager before the restart record was
+  // taken, so a ticking manager came back with no timer.
+  {
+    const { AxonaPeer } = await import('../src/dht/AxonaPeer.js');
+    const { AxonaDomain, NeuronNode } = await import('../src/index.js');
+    const { simTransport, SimNetwork } = await import('../src/transport/sim/index.js');
+    const build = async () => {
+      const network = new SimNetwork();
+      const ident = await createNodeIdentity({ lat: 38, lng: -77 });
+      const t = simTransport({ network, identity: ident, heartbeatMs: 0 });
+      await t.start(ident.id);
+      const node = new NeuronNode({ id: BigInt('0x' + ident.id), lat: 38, lng: -77 });
+      node.transport = t;
+      const peer = new AxonaPeer({ domain: new AxonaDomain({ k: 8 }), node, nodeIdentity: ident, transport: t });
+      await peer.start();
+      return { peer, am: peer._requireAxonaManager('fence-stop-twice') };
+    };
+    // a ticking manager (the default one arms its timer)
+    for (const how of ['stop', 'closeUrgent']) {
+      const { peer, am } = await build();
+      const ticking = !!am._timer;
+      if (how === 'stop') await peer.stop(); else await peer.closeUrgent();
+      const stoppedNow = am._stopped === true && !am._timer;
+      await peer.start();
+      check(`7 timed manager, ${how} then start(): it was ticking, it stopped, and it ticks again`, ticking && stoppedNow && am._stopped === false && !!am._timer, `ticking ${ticking}, stopped ${stoppedNow}, after: _stopped ${am._stopped}, timer ${!!am._timer}`);
+      await peer.closeUrgent();
+    }
+    // a manually driven manager (no timer, as the engine path uses)
+    for (const how of ['stop', 'closeUrgent']) {
+      const { peer, am } = await build();
+      am.stop(); am._stopped = false;               // driven by hand: no timer, not stopped
+      if (how === 'stop') await peer.stop(); else await peer.closeUrgent();
+      await peer.start();
+      check(`7 manual manager, ${how} then start(): serving again and still no timer`, am._stopped === false && !am._timer, `_stopped ${am._stopped}, timer ${!!am._timer}`);
+      await peer.closeUrgent();
+    }
+  }
+
   // 2. webTransport on a fake socket.
   {
     const before = FakeWebSocket.made;

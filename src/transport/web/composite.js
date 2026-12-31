@@ -551,19 +551,34 @@ export class CompositeTransport extends Transport {
    * stop() on a fully stopped composite is a no-op.
    */
   async stop() {
+    // OVERLAPPING CALLS SHARE ONE PASS (Aster c9924a53). Two concurrent stops
+    // used to walk the subs separately: each sub was stopped twice and the
+    // second caller read a pending set the first had already cleared. Every
+    // caller that arrives during a pass awaits that pass and gets its outcome.
+    if (this._stopInflight) return this._stopInflight;
     if (this._started) {
       this._started = false;                       // unavailable from the first instant of shutdown
       this._stopPending = new Set(this._subs);
     } else if (!this.closureIncomplete) {
       return;
     }
-    let first = null;
-    for (const t of [...this._stopPending]) {
-      try { await t.stop(); this._stopPending.delete(t); }
-      catch (e) { if (first === null) first = e; }
-    }
-    if (this._stopPending.size === 0) this._stopPending = null;
-    if (first !== null) throw first;
+    const pass = (async () => {
+      // "Did anything fail" is tracked APART from the thrown value: a sub may
+      // reject with null or undefined, and a sentinel of null read that as no
+      // failure, ending the pass without a throw over an incomplete closure.
+      let failed = false, first;
+      for (const t of [...this._stopPending]) {
+        try { await t.stop(); this._stopPending.delete(t); }
+        catch (e) { if (!failed) { failed = true; first = e; } }
+      }
+      if (this._stopPending.size === 0) this._stopPending = null;
+      if (failed) {
+        throw (first instanceof Error) ? first
+          : new Error(`CompositeTransport.stop: a sub-transport did not stop (rejected with ${first === undefined ? 'undefined' : String(first)})`);
+      }
+    })();
+    this._stopInflight = pass;
+    try { await pass; } finally { if (this._stopInflight === pass) this._stopInflight = null; }
   }
 
   getLocalNodeId() { return this._localNodeId; }
