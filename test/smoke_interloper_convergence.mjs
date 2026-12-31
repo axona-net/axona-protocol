@@ -333,8 +333,8 @@ async function scenarioCold(rep) {
 // standing root — which requires the cohort to come from the ITERATIVE view,
 // not the joiner's thin local table. Then the joiner DIES; history must
 // survive at the incumbent.
-async function scenarioEphemeral(rep) {
-  console.log(`\n── C. ephemeral interloper, eager-push heal (#353) — rep ${rep + 1}/${REPS} ──`);
+async function scenarioEphemeral(rep, death = 'stop') {
+  console.log(`\n── C. ephemeral interloper, eager-push heal (#353), joiner dies by ${death} — rep ${rep + 1}/${REPS} ──`);
   const network = new SimNetwork();
   const domain = new AxonaDomain({ k: K });
   // topic first: mintPool needs it to pick the closest identity
@@ -403,6 +403,11 @@ async function scenarioEphemeral(rep) {
 
   // Ephemeral death: the joiner disappears. Full history must survive.
   try { await interloper.peer.stop?.(); } catch { /* */ }
+  // TWO WAYS TO DIE (Aster 5d7812d5): bare stop(), and an actual disconnect
+  // where the host also stops the transport itself. Both must leave the topic
+  // with a live root. On 337b3f1 the bare stop did not: the stopped joiner
+  // stayed connected at the closest position and swallowed SUB and PUB.
+  if (death === 'disconnect') { try { await interloper.peer._transport.stop?.(); } catch { /* */ } }
   await drive(peers, 2);
   const late = byDist.slice(-4, -3)[0];
   const lateRecv = new Set();
@@ -425,13 +430,29 @@ async function scenarioEphemeral(rep) {
   check('c2. after joiner death a late subscriber replays 6/6',
     ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'].every(m => lateRecv.has(m)),
     `got ${[...lateRecv].join(',')}`);
+  // c3/c4: THE TOPIC HAS A ROOT AGAIN, AND A NEW PUBLISH ARRIVES. c2 proves
+  // history is available; it passed on 337b3f1 with no root anywhere. These two
+  // read what a user needs next. Measured with the transport stopped: a root
+  // at 6.4 s. The bound is 120 ticks (30 s); the count is printed.
+  let c3Ticks = 0;
+  while (rootsOf(peers, topicBig).length === 0 && c3Ticks < 120) { await drive(peers, 1); c3Ticks++; }
+  const rootsAfter = rootsOf(peers, topicBig).filter(p => p !== interloper);
+  console.log(`  · c3 live roots after joiner death (${death}): ${rootsAfter.length} after ${c3Ticks} more ticks`);
+  check(`c3. exactly one survivor holds the root after the joiner dies by ${death}`, rootsAfter.length === 1, `roots ${rootsAfter.length}`);
+  await publisher.peer.pub(topic, 'm7', { signWith: author });
+  let c4Ticks = 0;
+  const fresh = () => subsPeers.every(s => recv.get(s.hex).has('m7')) && lateRecv.has('m7');
+  while (!fresh() && c4Ticks < 40) { await drive(peers, 1); c4Ticks++; }
+  check(`c4. a publish after the joiner's death (${death}) reaches the three seated readers and the late reader`, fresh(),
+    `seated ${subsPeers.filter(s => recv.get(s.hex).has('m7')).length}/3, late ${lateRecv.has('m7')}, ticks ${c4Ticks}`);
   for (const p of peers) { try { await p.peer.stop?.(); } catch { /* */ } }
 }
 
 for (let rep = 0; rep < REPS; rep++) {
   await scenarioWarm(rep);
   await scenarioCold(rep);
-  await scenarioEphemeral(rep);
+  await scenarioEphemeral(rep, 'stop');
+  await scenarioEphemeral(rep, 'disconnect');
 }
 console.log(`\n${failed === 0 ? 'PASS' : 'FAIL'}  (${passed} passed, ${failed} failed)`);
 process.exit(failed === 0 ? 0 : 1);
