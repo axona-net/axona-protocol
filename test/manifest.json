@@ -462,6 +462,11 @@
       "note": "A STOPPED MANAGER SERVES NOTHING (council 38ca83aa, 56a05677; Orion caefd7bb). stop() set _stopped and cleared timers while every routed handler stayed live: after a bare stop() with the transport up, a root still seated subscribers and stamped publishes and maintained nothing (found through smoke_interloper_convergence c2). All routed pub/sub handlers register through _countIn, which now returns undefined when stopped. Control: a running root seats and consumes. Stopped: SUB not seated, PUB not stamped, UNSUB changes nothing, none consumed. start() serves again. Red on v4.177.1: three checks."
     },
     {
+      "file": "fence_transport_stop_twice.mjs",
+      "class": "default",
+      "note": "A TRANSPORT STOPPED TWICE IS STOPPED ONCE (council 0fa002fc, d7bbe0f1). Since r2, AxonaPeer.stop() stops the peer's transport, so a host that also stops it (the bridge's node wrapper: uplink, then the peer, then the browser transport) stops it twice. Composite: two stops, each sub stopped once. Bridge order: owner stops a sub, then the composite; no throw, the other sub stopped. webTransport on a fake socket: two stops, no throw, socket closed once, no reconnect after. Printed, not asserted: composite.stop() does not catch, so a sub that throws on a second stop ends the loop."
+    },
+    {
       "file": "fence_health_role_projection.mjs",
       "class": "default"
     },
