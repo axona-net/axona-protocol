@@ -15,11 +15,15 @@
 //   2. Only the bridge's channel is bound, allowBridgeOnly false: connect()
 //      waits the deadline out and throws MESH_UNREACHABLE.
 //   3. Only the bridge's channel is bound, allowBridgeOnly true: connect()
-//      waits the SAME deadline, then resolves marked initialBridgeOnly.
-//   4. A non-bridge peer binds inside the deadline: connect() resolves on that
-//      bind, before the deadline, not bridge-only, with or without the option.
+//      resolves AT ONCE (the 2026-08-07 bypass is kept) and is marked
+//      initialBridgeOnly, which it was not while the bridge's channel counted.
+//   4. An ordinary peer already bound passes at once, not bridge-only, with or
+//      without the option; one that binds inside the deadline resolves
+//      connect() on that bind.
 //   5. A transport that does not offer meshPeerBoundCount is read as before.
-//   6. ready:false still measures nothing and waits for nothing.
+//   6. ready:false measures nothing: no wait, and ZERO reads of either count.
+//   Times are taken with ready { minPeers: 0 }, so peer.ready() resolves at
+//   its first look and what is measured is the gate's wait alone.
 //
 // Run: node test/fence_connect_gate_non_bridge.mjs
 // =====================================================================
@@ -49,10 +53,11 @@ const PEER   = idIn(0x89, 0x77n);
 // Stub transport for the gate cases. `bridgeBound` and `peerBound` are the two
 // counts the real transport derives from one list. `peerBindAfterMs` binds a
 // non-bridge peer later and fires the bind listeners, as DTLS completion does.
+// `reads` counts every call to either count, for the ready:false case.
 function stubTransport({ bridgeBound = 1, peerBound = 0, peerBindAfterMs = null, withPeerCount = true } = {}) {
   const t = {
-    stopped: 0, bridgeBound, peerBound, listeners: new Set(),
-    meshBoundCount() { return t.bridgeBound + t.peerBound; },
+    stopped: 0, bridgeBound, peerBound, reads: 0, listeners: new Set(),
+    meshBoundCount() { t.reads++; return t.bridgeBound + t.peerBound; },
     async start() {}, async stop() { t.stopped++; },
     openConnection: async () => false, closeConnection: async () => {},
     isConnected: () => false, boundPeers: () => [], getLatency: () => 0, nodeIdFor: () => null,
@@ -61,13 +66,17 @@ function stubTransport({ bridgeBound = 1, peerBound = 0, peerBindAfterMs = null,
     onPeerBound(cb) { t.listeners.add(cb); return () => t.listeners.delete(cb); },
     deliverMeshSignal() {},
   };
-  if (withPeerCount) t.meshPeerBoundCount = () => t.peerBound;
+  if (withPeerCount) t.meshPeerBoundCount = () => { t.reads++; return t.peerBound; };
   if (peerBindAfterMs != null) setTimeout(() => { t.peerBound = 1; for (const cb of [...t.listeners]) { try { cb(PEER); } catch {} } }, peerBindAfterMs);
   return sealByOwnMethods(t);
 }
 
 const LOC = { lat: 40.71, lng: -74.0 };
-const READY = { minPeers: 1, timeoutMs: 500, stableMs: 100, pollMs: 25 };
+// EARLY READINESS (Aster 674e60a5): minPeers 0 makes peer.ready() resolve at
+// its first look, so every time measured below is the GATE's own wait and
+// nothing of ready()'s.
+const READY = { minPeers: 0, timeoutMs: 600, stableMs: 100, pollMs: 25 };
+const FAST = 200;                       // "at once": well under the 600 ms deadline
 
 (async () => {
   console.log('fence_connect_gate_non_bridge: a bound bridge channel does not satisfy connect()\'s mesh gate');
@@ -104,46 +113,62 @@ const READY = { minPeers: 1, timeoutMs: 500, stableMs: 100, pollMs: 25 };
     try { await res?.disconnect?.(); } catch {}
   }
 
-  // 3. Only the bridge bound, allowBridgeOnly: the same wait, then bridge-only.
+  // 3. Only the bridge bound, allowBridgeOnly: the 2026-08-07 bypass holds.
+  // It resolves AT ONCE, and is marked bridge-only: the bridge's channel being
+  // bound does not make it read as meshed.
   {
     const tr = stubTransport({ bridgeBound: 1, peerBound: 0 });
     const t0 = Date.now(); let threw = null, res = null;
     try { res = await connect({ location: LOC, author: false, transport: tr, ready: READY, allowBridgeOnly: true }); } catch (e) { threw = e; }
     const ms = Date.now() - t0;
     check('3 allowBridgeOnly: connect() resolves', !threw && !!res, String(threw?.message));
-    check('3 it waited the deadline before accepting bridge-only', ms >= READY.timeoutMs - 60, `${ms} ms`);
-    check('3 status.initialBridgeOnly is true', res?.status?.initialBridgeOnly === true, String(res?.status?.initialBridgeOnly));
+    check('3 at once: the bind wait is bypassed', ms < FAST, `${ms} ms`);
+    check('3 status.initialBridgeOnly is true with only the bridge bound', res?.status?.initialBridgeOnly === true, String(res?.status?.initialBridgeOnly));
     check('3 the node is not torn down', tr.stopped === 0, `stopped ${tr.stopped}`);
     try { await res?.disconnect?.(); } catch {}
   }
 
-  // 4. A non-bridge peer binds inside the deadline: resolve on the bind.
+  // 4. An ordinary peer. Already bound: passes at once, not bridge-only, with
+  // or without the option. Binding inside the deadline, no option: resolves on
+  // that bind, before the deadline.
   for (const allow of [false, true]) {
-    const tr = stubTransport({ bridgeBound: 1, peerBound: 0, peerBindAfterMs: 150 });
+    const tr = stubTransport({ bridgeBound: 1, peerBound: 1 });
     const t0 = Date.now(); let threw = null, res = null;
     try { res = await connect({ location: LOC, author: false, transport: tr, ready: READY, allowBridgeOnly: allow }); } catch (e) { threw = e; }
     const ms = Date.now() - t0;
-    check(`4 allowBridgeOnly ${allow}: resolves when a peer binds`, !threw && !!res, String(threw?.message));
-    check(`4 allowBridgeOnly ${allow}: on the bind, not at the deadline`, ms >= 120 && ms < READY.timeoutMs - 60, `${ms} ms`);
+    check(`4 allowBridgeOnly ${allow}: a bound ordinary peer passes at once`, !threw && !!res && ms < FAST, `${ms} ms ${threw?.message ?? ''}`);
     check(`4 allowBridgeOnly ${allow}: not marked bridge-only`, res?.status?.initialBridgeOnly === false, String(res?.status?.initialBridgeOnly));
+    try { await res?.disconnect?.(); } catch {}
+  }
+  {
+    const tr = stubTransport({ bridgeBound: 1, peerBound: 0, peerBindAfterMs: 200 });
+    const t0 = Date.now(); let threw = null, res = null;
+    try { res = await connect({ location: LOC, author: false, transport: tr, ready: READY }); } catch (e) { threw = e; }
+    const ms = Date.now() - t0;
+    check('4 a peer binding inside the deadline: resolves', !threw && !!res, String(threw?.message));
+    check('4 on the bind, not at the deadline', ms >= 170 && ms < READY.timeoutMs - 60, `${ms} ms`);
+    check('4 not marked bridge-only', res?.status?.initialBridgeOnly === false, String(res?.status?.initialBridgeOnly));
     try { await res?.disconnect?.(); } catch {}
   }
 
   // 5. A transport without meshPeerBoundCount is read as before.
   {
     const tr = stubTransport({ bridgeBound: 1, peerBound: 0, withPeerCount: false });
-    let threw = null, res = null;
+    const t0 = Date.now(); let threw = null, res = null;
     try { res = await connect({ location: LOC, author: false, transport: tr, ready: READY }); } catch (e) { threw = e; }
-    check('5 no meshPeerBoundCount: meshBoundCount 1 still passes, not bridge-only', !threw && !!res && res?.status?.initialBridgeOnly === false, String(threw?.message ?? res?.status?.initialBridgeOnly));
+    check('5 no meshPeerBoundCount: meshBoundCount 1 still passes at once, not bridge-only',
+      !threw && !!res && Date.now() - t0 < FAST && res?.status?.initialBridgeOnly === false, String(threw?.message ?? res?.status?.initialBridgeOnly));
     try { await res?.disconnect?.(); } catch {}
   }
 
-  // 6. ready:false measures nothing.
+  // 6. ready:false measures NOTHING: no wait, no throw, and neither count is
+  // read even once.
   {
     const tr = stubTransport({ bridgeBound: 1, peerBound: 0 });
     const t0 = Date.now(); let threw = null, res = null;
     try { res = await connect({ location: LOC, author: false, transport: tr, ready: false }); } catch (e) { threw = e; }
-    check('6 ready:false: no wait and no throw', !threw && !!res && Date.now() - t0 < 300, String(threw?.message));
+    check('6 ready:false: no wait and no throw', !threw && !!res && Date.now() - t0 < FAST, String(threw?.message));
+    check('6 ready:false: zero reads of either count', tr.reads === 0, `reads ${tr.reads}`);
     try { await res?.disconnect?.(); } catch {}
   }
 
