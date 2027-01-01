@@ -562,7 +562,14 @@ export class CompositeTransport extends Transport {
     } else if (!this.closureIncomplete) {
       return;
     }
-    const pass = (async () => {
+    // THE SHARED PROMISE EXISTS BEFORE ANY SUB IS INVOKED (Aster 2a536e8a). An
+    // async function runs synchronously up to its first await, so calling the
+    // pass body directly reached the first sub's stop() before _stopInflight
+    // was assigned below: a sub that called composite.stop() from inside its
+    // own stop() found no pass in flight and started a second one. The body is
+    // therefore scheduled a microtask later; the state changes above stay
+    // immediate, and the assignment below happens in this same turn.
+    const pass = Promise.resolve().then(async () => {
       // "Did anything fail" is tracked APART from the thrown value: a sub may
       // reject with null or undefined, and a sentinel of null read that as no
       // failure, ending the pass without a throw over an incomplete closure.
@@ -576,7 +583,7 @@ export class CompositeTransport extends Transport {
         throw (first instanceof Error) ? first
           : new Error(`CompositeTransport.stop: a sub-transport did not stop (rejected with ${first === undefined ? 'undefined' : String(first)})`);
       }
-    })();
+    });
     this._stopInflight = pass;
     try { await pass; } finally { if (this._stopInflight === pass) this._stopInflight = null; }
   }

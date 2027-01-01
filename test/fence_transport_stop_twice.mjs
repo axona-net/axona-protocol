@@ -199,6 +199,37 @@ const sub = (name, { tolerant = false } = {}) => {
     check('5 a later retry stops the retained sub and completes', e === null && bad.stops === 2 && c.closureIncomplete === false, `e ${e?.message}, stops ${bad.stops}`);
   }
 
+  // 5b. A stop() RE-ENTERED FROM INSIDE A SUB'S stop() (Aster 2a536e8a). On r6
+  // the shared promise was assigned only after the pass body had begun, and the
+  // body runs synchronously up to its first await: a sub whose stop() called
+  // composite.stop() in the same turn found no in-flight pass, started a second
+  // one, the sub was stopped twice, and the outer caller threw "Cannot read
+  // properties of null (reading 'size')". Required: the shared promise exists
+  // before any sub is invoked.
+  {
+    const mk = () => new CompositeTransport({ localNodeId: BigInt('0x' + id.id), log: () => {} });
+    // success
+    let c = mk(); const re = sub('re'); let nested = null;
+    re.stop = async () => { re.stops++; if (re.stops === 1) nested = c.stop().then(() => 'ok', e => 'threw ' + e?.message); re.started = false; };
+    c.addSubtransport(re); await c.start(BigInt('0x' + id.id));
+    const outer = await c.stop().then(() => 'ok', e => 'threw ' + e?.message);
+    const inner = nested ? await nested : 'never called';
+    check('5b a stop() re-entered from a sub\'s stop(): the sub was stopped once', re.stops === 1, `stops ${re.stops}`);
+    check('5b the outer and the nested caller both succeed', outer === 'ok' && inner === 'ok', `${outer} / ${inner}`);
+    check('5b closure is complete', c.closureIncomplete === false && c._started === false);
+    // failure, then a retry
+    c = mk(); const rf = sub('rf'); let nestedF = null; let canStop = false;
+    rf.stop = async () => { rf.stops++; if (rf.stops === 1) nestedF = c.stop().then(() => 'ok', e => 'threw ' + e?.message); if (!canStop) throw new Error('rf: will not stop'); rf.started = false; };
+    c.addSubtransport(rf); await c.start(BigInt('0x' + id.id));
+    const outerF = await c.stop().then(() => 'ok', e => 'threw ' + e?.message);
+    const innerF = nestedF ? await nestedF : 'never called';
+    check('5b re-entered and failing: one call to the sub, the same error to both callers', rf.stops === 1 && outerF === 'threw rf: will not stop' && innerF === outerF, `stops ${rf.stops}; ${outerF} / ${innerF}`);
+    check('5b closure reads incomplete after that failure', c.closureIncomplete === true);
+    canStop = true;
+    let e = null; try { await c.stop(); } catch (x) { e = x; }
+    check('5b the failed sub closes on retry', e === null && rf.stops === 2 && c.closureIncomplete === false, `e ${e?.message}, stops ${rf.stops}`);
+  }
+
   // 6. A SUB THAT REJECTS WITH null IS STILL A FAILURE (Aster c9924a53). null
   // was also the "no error yet" sentinel, so the pass ended without throwing
   // and the peer reported closed true over an incomplete closure.
