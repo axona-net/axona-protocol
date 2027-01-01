@@ -37,7 +37,7 @@ import { MeshUnreachableError, ErrorCodes } from './errors.js';
 // fallback poll; meshBoundCount() is re-read on every wake, never cached.
 // All listeners and timers are released on exit regardless of outcome — a
 // bind that fires after the deadline finds no listener and does nothing.
-async function waitForLiveBind(transport, deadline, pollMs = 250, signal = undefined) {
+async function waitForLiveBind(transport, deadline, pollMs = 250, signal = undefined, count = () => transport.meshBoundCount()) {
   let unsub = null, poller = null, timer = null, onAbort = null;
   try {
     return await new Promise((resolve) => {
@@ -45,7 +45,7 @@ async function waitForLiveBind(transport, deadline, pollMs = 250, signal = undef
       const check = () => {
         if (done) return;
         if (signal?.aborted)        { done = true; resolve(0); return; }
-        const n = transport.meshBoundCount() ?? 0;
+        const n = count() ?? 0;
         if (n > 0)                  { done = true; resolve(n); }
         else if (Date.now() >= deadline) { done = true; resolve(0); }
       };
@@ -115,6 +115,17 @@ async function waitForLiveBind(transport, deadline, pollMs = 250, signal = undef
  *                                       networks); the returned status then carries
  *                                       `initialBridgeOnly: true` and the node runs
  *                                       with reduced resilience. Ignored when
+ *                                       `ready: false`.
+ *
+ *                                       "WebRTC peers" means peers that are NOT
+ *                                       bridges. The bridge's own WebRTC channel
+ *                                       does not count (4.177.3): a node whose only
+ *                                       bound channel is its bridge has reached the
+ *                                       bridge and nothing else. And `true` is a
+ *                                       FALLBACK, not a shortcut: connect() waits
+ *                                       the same deadline for a first non-bridge
+ *                                       channel and comes up bridge-only only when
+ *                                       none forms. To skip the wait, pass
  *                                       `ready: false`.
  *
  *                                       NOTE the threshold is exactly ZERO and is
@@ -317,12 +328,28 @@ async function connectBuilt({
   //     live channel exists OR the single shared deadline expires. minPeers
   //     remains a synaptome target; live-mesh admission is the independent
   //     "at least one live bind" condition on top of it.
-  const canCountLive = (typeof transport.meshBoundCount === 'function');
+  //     A BRIDGE IS NOT THE MESH (Howard, #axona.dev 0abf4479, 2027-01-01). The
+  //     bridge holds a WebRTC channel to the node as well as the WebSocket, and
+  //     meshBoundCount() counts it. Until this change the gate read 1 the
+  //     moment the bridge's own channel bound: connect() returned a node whose
+  //     only link was its bridge, with allowBridgeOnly false, and the node's
+  //     first subscribes walked a one-entry table. The gate now reads
+  //     meshPeerBoundCount(), the bound channels to NON-bridge peers, where
+  //     the transport has it (the web composite); a transport without it is
+  //     read as before.
+  //     allowBridgeOnly IS A FALLBACK, NOT A SHORTCUT: it no longer skips the
+  //     wait. The node waits the same single deadline for a first non-bridge
+  //     channel and only then comes up bridge-only, marked as such. A caller
+  //     that wants no wait at all passes ready:false, as before.
+  const countLive = (typeof transport.meshPeerBoundCount === 'function')
+    ? () => transport.meshPeerBoundCount()
+    : (typeof transport.meshBoundCount === 'function') ? () => transport.meshBoundCount() : null;
+  const canCountLive = countLive !== null;
   let liveMesh = canCountLive
-    ? (transport.meshBoundCount() ?? 0)
+    ? (countLive() ?? 0)
     : (status ? status.peers : 0);
-  if (status && liveMesh === 0 && canCountLive && !allowBridgeOnly) {
-    liveMesh = await live(waitForLiveBind(transport, deadline, 250, signal));
+  if (status && liveMesh === 0 && canCountLive) {
+    liveMesh = await live(waitForLiveBind(transport, deadline, 250, signal, countLive));
   }
   if (status && liveMesh === 0) {
     if (!allowBridgeOnly) {

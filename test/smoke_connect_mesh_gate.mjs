@@ -19,8 +19,10 @@
 // The contract this pins (council regression set, replacing old case E):
 //   A  0 live peers, none bind by deadline → throws MeshUnreachableError at
 //      ~deadline (not at 0ms), and tears down (no leaked socket)
-//   B  0 live peers + allowBridgeOnly → resolves immediately (bypass — no
-//      admission wait); status.initialBridgeOnly true
+//   B  0 live peers + allowBridgeOnly → resolves bridge-only, with
+//      status.initialBridgeOnly true. Since the connect-gate change it waits
+//      the same deadline first (a fallback, not a shortcut); the timing of
+//      that wait is fenced in fence_connect_gate_non_bridge.mjs case 3.
 //   C  ready:false (opted out) → no gate (nothing measured), no throw
 //   D  already bound at gate time, EMPTY synaptome → immediate pass. Proof the
 //      gate reads LIVE channels, never node.synaptome.size.
@@ -120,7 +122,7 @@ async function main() {
     check('A: tore down the transport (no leaked socket)', tr.stopped >= 1);
   }
 
-  // ── B. allowBridgeOnly: bypass — resolves without the admission wait ─
+  // ── B. allowBridgeOnly: resolves bridge-only, no throw ──────────────
   {
     const tr = stubTransport({ meshBound: 0 });
     const t0 = Date.now();
@@ -133,7 +135,7 @@ async function main() {
     } catch (e) { threw = e; }
     check('B: did NOT throw under allowBridgeOnly', !threw);
     check('B: status.initialBridgeOnly === true', res?.status?.initialBridgeOnly === true);
-    check('B: bypass did not sit out the admission deadline',
+    check('B: resolved by the deadline (plus slack), not later',
       Date.now() - t0 < FAST_READY.timeoutMs + 400);
     check('B: did NOT tear down (peer is usable)', tr.stopped === 0);
     await res?.disconnect?.();

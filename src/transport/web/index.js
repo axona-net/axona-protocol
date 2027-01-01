@@ -40,6 +40,7 @@ import { WebRTCTransport }   from './webrtc.js';
 import { BridgeTransport, BRIDGE_CONN_ID_EXPORT as BRIDGE_CONN_ID } from './bridge.js';
 import { CompositeTransport } from './composite.js';
 import { isHexId, toHex, fromHex } from '../../utils/hexid.js';
+import { SYSTEM_REGION_BRIDGE } from '../../utils/s2.js';
 import { bigintReplacer, bigintReviver } from '../wire.js';
 import { TransportError, ErrorCodes, UpgradeRequiredError } from '../../errors.js';
 import { KERNEL_VERSION, WIRE_VERSION } from '../handshake.js';
@@ -994,6 +995,22 @@ export function webTransport({
   function meshBoundCount() {
     try { return webrtc.boundPeers().length; } catch { return 0; }
   }
+  /** Authenticated WebRTC channels to peers that are NOT bridges. A bridge
+   *  holds a WebRTC channel to the node as well as the WebSocket, and that
+   *  channel is in boundPeers(): meshBoundCount() reads 1 on a node whose only
+   *  link is its bridge. connect()'s reachability gate (GH #46: "reached the
+   *  bridge and nothing else") must not be satisfied by it, so the gate reads
+   *  this count. A bridge is an id in the bridge system region (0xff). */
+  function meshPeerBoundCount() {
+    try {
+      let n = 0;
+      for (const p of webrtc.boundPeers()) {
+        if (typeof p === 'bigint' && Number(p >> 256n) === SYSTEM_REGION_BRIDGE) continue;
+        n++;
+      }
+      return n;
+    } catch { return 0; }
+  }
   /** Is the authenticated WebRTC channel to `id` (a bridge) bound right now? */
   function bridgeChannelBound(id) {
     if (typeof id !== 'bigint') return false;
@@ -1799,6 +1816,9 @@ export function webTransport({
    * key on this rather than the routing table's count. 0 ⇒ bridge-only.
    */
   composite.meshBoundCount = () => meshBoundCount();
+  /** Bound WebRTC channels to NON-BRIDGE peers: what connect()'s mesh gate
+   *  waits for. meshBoundCount() above also counts the bridge's own channel. */
+  composite.meshPeerBoundCount = () => meshPeerBoundCount();
   /**
    * R4 (Routed-Walk-Terminals v0.6): can this node SERVE — hold a root, answer
    * a lookup, deliver to subscribers? True when the live mesh holds at least
